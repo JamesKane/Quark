@@ -903,9 +903,9 @@ QTEST(cap_insert_exhaustion_rollback) {
   Kernel k = move(booted->kernel);
   const BootHandles h = booted->handles;
 
-  // Boot used 3 live caps (self_domain, root_region, root_sched) in the 16-slot chunk.
-  // Fill the remaining 13 slots with SchedCreate so the cap_chunks arena is 100% full!
-  for (u32 i = 0; i < 13u; ++i) {
+  // Boot used 4 live caps (self_domain, root_region, root_sched, root_lease) in the 16-slot chunk.
+  // Fill the remaining 12 slots with SchedCreate so the cap_chunks arena is 100% full!
+  for (u32 i = 0; i < 12u; ++i) {
     auto sc = invoke_syscall(k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
     QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
   }

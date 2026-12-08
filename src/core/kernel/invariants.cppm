@@ -46,12 +46,20 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       if (!mr->max_ceiling.allows(mr->prot)) {
         return qstd::Unexpected{InvariantError::WxViolation};
       }
-      const auto* mem = arenas_.memories.get_idx(mr->memory);
-      if (mem == nullptr || !page_prot_permitted_by(mr->prot, mem->max_prot)) {
-        return qstd::Unexpected{InvariantError::WxViolation};
+      if (const auto* wb = mr->backing.get_if<MapBackingWindow>()) {
+        if (page_prot_is_executable(mr->prot) ||
+            (page_prot_is_writable(mr->prot) && wb->max_access == DeviceAccess::ReadOnly) ||
+            !arenas_.windows.get_idx(wb->window)) {
+          return qstd::Unexpected{InvariantError::WxViolation};
+        }
+      } else if (const auto* mb = mr->backing.get_if<MapBackingMemory>()) {
+        const auto* mem = arenas_.memories.get_idx(mb->memory);
+        if (mem == nullptr || !page_prot_permitted_by(mr->prot, mem->max_prot)) {
+          return qstd::Unexpected{InvariantError::WxViolation};
+        }
       }
     }
-    // Recompute MemoryRecord::map_refs from live MappingRecords
+    // Recompute MemoryRecord::map_refs and dma_loans from live records
     for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
       auto midx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
       const auto* mem = arenas_.memories.get_idx(midx);
@@ -59,12 +67,24 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       u32 actual_maps = 0;
       for (usize j = 0; j < arenas_.mappings.high_water(); ++j) {
         auto map_idx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(j));
-        if (const auto* mr = arenas_.mappings.get_idx(map_idx); mr != nullptr && mr->memory == midx) {
-          ++actual_maps;
+        if (const auto* mr = arenas_.mappings.get_idx(map_idx); mr != nullptr) {
+          if (const auto* mb = mr->backing.get_if<MapBackingMemory>(); mb && mb->memory == midx) {
+            ++actual_maps;
+          }
         }
       }
       if (actual_maps != mem->map_refs) {
         return qstd::Unexpected{InvariantError::MemoryMapRefsMismatch};
+      }
+      u32 actual_mem_loans = 0;
+      for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
+        auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
+        if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->memory == midx) {
+          ++actual_mem_loans;
+        }
+      }
+      if (actual_mem_loans != mem->dma_loans) {
+        return qstd::Unexpected{InvariantError::DmaLoanMismatch};
       }
     }
     // Recompute DomainRecord::live_threads and bounded quotas from live records
@@ -107,7 +127,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
         for (usize j = 0; j < arenas_.memories.high_water(); ++j) {
           auto midx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(j));
-          if (const auto* m = arenas_.memories.get_idx(midx); m != nullptr && m->owner.idx == didx) {
+          if (const auto* m = arenas_.memories.get_idx(midx); m != nullptr && m->owner == didx) {
             ++actual_objects;
             actual_frames += m->page_count.raw();
           }
@@ -166,6 +186,49 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         for (usize j = 0; j < arenas_.suspends.high_water(); ++j) {
           auto sidx = *SlotIdx<SuspendTag>::from_raw(static_cast<u32>(j));
           if (const auto* sr = arenas_.suspends.get_idx(sidx); sr != nullptr && sr->charged == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
+          auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
+          if (const auto* lr = arenas_.leases.get_idx(lidx);
+              lr != nullptr && lr->parent.has_value() && lr->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.windows.high_water(); ++j) {
+          auto widx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(j));
+          if (const auto* wr = arenas_.windows.get_idx(widx); wr != nullptr && wr->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.lines.high_water(); ++j) {
+          auto lidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(j));
+          if (const auto* lr = arenas_.lines.get_idx(lidx); lr != nullptr && lr->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.streams.high_water(); ++j) {
+          auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(j));
+          if (const auto* sr = arenas_.streams.get_idx(sidx); sr != nullptr && sr->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
+          auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.traps.high_water(); ++j) {
+          auto tidx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(j));
+          if (const auto* tr = arenas_.traps.get_idx(tidx); tr != nullptr && tr->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.parts.high_water(); ++j) {
+          auto pidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(j));
+          if (const auto* pr = arenas_.parts.get_idx(pidx); pr != nullptr && pr->owner.idx == didx) {
             ++actual_objects;
           }
         }
@@ -298,7 +361,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         bool has_mem = false;
         for (usize j = 0; j < arenas_.memories.high_water(); ++j) {
           auto midx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(j));
-          if (const auto* m = arenas_.memories.get_idx(midx); m != nullptr && m->owner.idx == didx) {
+          if (const auto* m = arenas_.memories.get_idx(midx); m != nullptr && m->owner == didx) {
             has_mem = true;
             break;
           }
@@ -369,6 +432,92 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           return wc != nullptr && wc->id.idx == idx && arenas_.waitsets.names(wc->id);
         });
         if (actual != ws->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
+    // Verify LeaseRecord tree & handle counts, and StreamRecord::dma_loans
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      if (const auto* lr = arenas_.leases.get_idx(idx)) {
+        if (lr->parent && !arenas_.leases.get_idx(*lr->parent)) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
+        u32 actual_children = 0;
+        for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
+          auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ch = arenas_.leases.get_idx(cidx); ch != nullptr && ch->parent == idx) {
+            ++actual_children;
+          }
+        }
+        if (actual_children != lr->children) return qstd::Unexpected{InvariantError::LeaseMalformed};
+        const u32 actual_total = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* lc = cap.get_if<LeaseCap>();
+          return lc != nullptr && lc->id.idx == idx && arenas_.leases.names(lc->id);
+        });
+        const u32 actual_holders = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* lc = cap.get_if<LeaseCap>();
+          return lc != nullptr && lc->id.idx == idx && arenas_.leases.names(lc->id) &&
+                 lc->rights.contains(LeaseRight::Hold);
+        });
+        if (actual_total != lr->total_handles || actual_holders != lr->holder_handles) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
+      }
+    }
+    // Verify sibling non-Ended leases never overlap
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto idx_a = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* la = arenas_.leases.get_idx(idx_a);
+      if (la == nullptr || !la->parent || la->state == LeaseState::Ended) continue;
+      for (usize j = i + 1; j < arenas_.leases.high_water(); ++j) {
+        auto idx_b = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
+        const auto* lb = arenas_.leases.get_idx(idx_b);
+        if (lb == nullptr || lb->parent != la->parent || lb->state == LeaseState::Ended) continue;
+        if (leases_overlap(*la, *lb)) {
+          return qstd::Unexpected{InvariantError::LeaseOverlap};
+        }
+      }
+    }
+    // Verify every LoanRecord's memory is live & stream dma_loans + FrameAllocated::dma_loans match
+    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+      auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
+      if (const auto* ln = arenas_.loans.get_idx(lidx)) {
+        if (!arenas_.memories.get_idx(ln->memory)) {
+          return qstd::Unexpected{InvariantError::DmaLoanMismatch};
+        }
+      }
+    }
+    for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
+      auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+      if (const auto* sr = arenas_.streams.get_idx(idx)) {
+        u32 actual_loans = 0;
+        for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
+          auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->stream == idx) {
+            ++actual_loans;
+          }
+        }
+        if (actual_loans != sr->dma_loans) return qstd::Unexpected{InvariantError::DmaLoanMismatch};
+      }
+    }
+    for (usize f = 0; f < arenas_.frames.capacity(); ++f) {
+      auto fidx = *SlotIdx<FrameTag>::from_raw(static_cast<u32>(f));
+      auto view = arenas_.frames.get(fidx);
+      if (!view) continue;
+      const auto* fa = view->get_if<FrameAllocated>();
+      if (fa == nullptr) continue;
+      u32 actual_frame_loans = 0;
+      for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
+        auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
+        const auto* ln = arenas_.loans.get_idx(lidx);
+        if (ln == nullptr) continue;
+        for (u32 p = 0; p < ln->pages.raw(); ++p) {
+          if (auto lf = mem_get_frame(ln->memory, ln->mem_page.raw + p); lf && *lf == fidx) {
+            ++actual_frame_loans;
+          }
+        }
+      }
+      if (actual_frame_loans != fa->dma_loans) {
+        return qstd::Unexpected{InvariantError::FrameLoanMismatch};
       }
     }
     return {};

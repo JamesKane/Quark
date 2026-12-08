@@ -11,12 +11,13 @@ import :records;
 import :kernel_state;
 import :kernel_mem;
 import :kernel_ipc;
+import :kernel_hw;
 
 export namespace quark::core {
 
-class KernelLifecycleBase : protected KernelIpcBase {
+class KernelLifecycleBase : protected KernelHwBase {
  protected:
-  using KernelIpcBase::KernelIpcBase;
+  using KernelHwBase::KernelHwBase;
 
   static constexpr usize kStateImageMax = 704;
 
@@ -237,12 +238,12 @@ class KernelLifecycleBase : protected KernelIpcBase {
     const auto* m = arenas_.memories.get_idx(mid);
     if (m == nullptr) return;
     arenas_.memories.revoke_handles(mid);
-    if (m->handle_refs == 0 && m->map_refs == 0) {
+    if (m->handle_refs == 0 && m->map_refs == 0 && m->dma_loans == 0) {
       release_memory_if_unreferenced(hw, mid);
       return;
     }
-    // Another domain still holds a handle or mapping: hand ownership up the ancestor chain
-    // (walking through any already-Dead parents whose handles were revoked) and shed quota.
+    // Another domain or DMA loan still holds a reference: hand ownership up the ancestor chain
+    // (walking through any already-Dead parents) and shed quota.
     const u32 pages = m->page_count.raw();
     SlotIdx<DomainTag> cur_dom = dying_dom;
     while (true) {
@@ -252,11 +253,7 @@ class KernelLifecycleBase : protected KernelIpcBase {
       const auto* parent_dom = arenas_.domains.get_idx(*parent_idx);
       if (parent_dom == nullptr) break;
       if (auto* mm = arenas_.memories.get_idx_mut(mid)) {
-        if (auto parent_gid = arenas_.domains.gen_id(*parent_idx)) {
-          mm->owner = *parent_gid;
-        } else {
-          mm->owner = GenId<DomainTag>{*parent_idx, Gen<DomainTag>::initial()};
-        }
+        mm->owner = *parent_idx;
       }
       if (auto* dm = arenas_.domains.get_idx_mut(cur_dom)) {
         if (auto qf = dm->budget.frames.shed(FrameCount{pages})) dm->budget.frames = *qf;
@@ -392,6 +389,64 @@ class KernelLifecycleBase : protected KernelIpcBase {
         --budget;
       }
     }
+    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
+      if (const auto* ln = arenas_.loans.get_idx(idx); ln != nullptr && ln->owner.idx == dom_idx) {
+        detach_dma_loan(hw, idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
+      if (const auto* pr = arenas_.parts.get_idx(idx); pr != nullptr && pr->owner.idx == dom_idx) {
+        destroy_part(hw, idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
+      if (const auto* tr = arenas_.traps.get_idx(idx); tr != nullptr && tr->owner.idx == dom_idx) {
+        destroy_trap(idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+      if (const auto* sr = arenas_.streams.get_idx(idx); sr != nullptr && sr->owner.idx == dom_idx) {
+        destroy_stream(hw, idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+      if (const auto* lr = arenas_.lines.get_idx(idx); lr != nullptr && lr->owner.idx == dom_idx) {
+        destroy_line(hw, idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.windows.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
+      if (const auto* wr = arenas_.windows.get_idx(idx); wr != nullptr && wr->owner.idx == dom_idx) {
+        destroy_window(hw, idx);
+        --budget;
+      }
+    }
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      if (budget == 0) return;
+      auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      if (const auto* lr = arenas_.leases.get_idx(idx);
+          lr != nullptr && lr->owner.idx == dom_idx && lr->parent.has_value()) {
+        force_end_lease(hw, idx);
+        destroy_lease_if_unreferenced(hw, idx);
+        --budget;
+      }
+    }
 
     // 4. Unmap address space & release root region
     if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->root_region) {
@@ -407,7 +462,7 @@ class KernelLifecycleBase : protected KernelIpcBase {
     for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
       if (budget == 0) return;
       auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
-      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner.idx == dom_idx) {
+      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner == dom_idx) {
         orphan_or_reap_owned_memory(hw, dom_idx, idx);
         --budget;
       }
@@ -620,6 +675,28 @@ class KernelLifecycleBase : protected KernelIpcBase {
       close_suspend_token(su->id);
     } else if (const auto* fc = cap.get_if<FaultCap>()) {
       close_fault_token(hw, fc->id);
+    } else if (const auto* lnc = cap.get_if<LoanCap>()) {
+      if (arenas_.loans.names(lnc->id)) detach_dma_loan(hw, lnc->id.idx);
+    } else if (const auto* pc = cap.get_if<PartCap>()) {
+      if (arenas_.parts.names(pc->id)) destroy_part(hw, pc->id.idx);
+    } else if (const auto* lc = cap.get_if<LeaseCap>()) {
+      if (arenas_.leases.names(lc->id)) destroy_lease_if_unreferenced(hw, lc->id.idx);
+    } else if (const auto* winc = cap.get_if<WindowCap>()) {
+      if (auto w = arenas_.windows.get(winc->id); w && (*w)->handle_refs == 0 && (*w)->map_refs == 0) {
+        destroy_window(hw, winc->id.idx);
+      }
+    } else if (const auto* lic = cap.get_if<LineCap>()) {
+      if (auto ln = arenas_.lines.get(lic->id); ln && (*ln)->handle_refs == 0) {
+        destroy_line(hw, lic->id.idx);
+      }
+    } else if (const auto* stc = cap.get_if<StreamCap>()) {
+      if (auto st = arenas_.streams.get(stc->id); st && (*st)->handle_refs == 0) {
+        destroy_stream(hw, stc->id.idx);
+      }
+    } else if (const auto* trc = cap.get_if<TrapCap>()) {
+      if (auto tr = arenas_.traps.get(trc->id); tr && (*tr)->handle_refs == 0) {
+        destroy_trap(trc->id.idx);
+      }
     }
   }
 

@@ -166,6 +166,19 @@ class KernelStateBase {
       if (auto* s = arenas_.signals.named_mut(sc->id)) ++s->handle_refs;
     } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
       if (auto* w = arenas_.waitsets.named_mut(wc->id)) ++w->handle_refs;
+    } else if (const auto* lc = cap.get_if<LeaseCap>()) {
+      if (auto* l = arenas_.leases.named_mut(lc->id)) {
+        ++l->total_handles;
+        if (lc->rights.contains(LeaseRight::Hold)) ++l->holder_handles;
+      }
+    } else if (const auto* winc = cap.get_if<WindowCap>()) {
+      if (auto* w = arenas_.windows.named_mut(winc->id)) ++w->handle_refs;
+    } else if (const auto* lnc = cap.get_if<LineCap>()) {
+      if (auto* l = arenas_.lines.named_mut(lnc->id)) ++l->handle_refs;
+    } else if (const auto* stc = cap.get_if<StreamCap>()) {
+      if (auto* s = arenas_.streams.named_mut(stc->id)) ++s->handle_refs;
+    } else if (const auto* trc = cap.get_if<TrapCap>()) {
+      if (auto* t = arenas_.traps.named_mut(trc->id)) ++t->handle_refs;
     }
   }
 
@@ -178,6 +191,19 @@ class KernelStateBase {
       if (auto* s = arenas_.signals.named_mut(sc->id); s && s->handle_refs > 0) --s->handle_refs;
     } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
       if (auto* w = arenas_.waitsets.named_mut(wc->id); w && w->handle_refs > 0) --w->handle_refs;
+    } else if (const auto* lc = cap.get_if<LeaseCap>()) {
+      if (auto* l = arenas_.leases.named_mut(lc->id)) {
+        if (l->total_handles > 0) --l->total_handles;
+        if (lc->rights.contains(LeaseRight::Hold) && l->holder_handles > 0) --l->holder_handles;
+      }
+    } else if (const auto* winc = cap.get_if<WindowCap>()) {
+      if (auto* w = arenas_.windows.named_mut(winc->id); w && w->handle_refs > 0) --w->handle_refs;
+    } else if (const auto* lnc = cap.get_if<LineCap>()) {
+      if (auto* l = arenas_.lines.named_mut(lnc->id); l && l->handle_refs > 0) --l->handle_refs;
+    } else if (const auto* stc = cap.get_if<StreamCap>()) {
+      if (auto* s = arenas_.streams.named_mut(stc->id); s && s->handle_refs > 0) --s->handle_refs;
+    } else if (const auto* trc = cap.get_if<TrapCap>()) {
+      if (auto* t = arenas_.traps.named_mut(trc->id); t && t->handle_refs > 0) --t->handle_refs;
     }
   }
 
@@ -342,6 +368,83 @@ class KernelStateBase {
     return ResolvedCap<FaultTag, FaultRights>{c->id, c->rights};
   }
 
+  qstd::Expected<ResolvedCap<LeaseTag, LeaseRights>, SyscallError> resolve_lease(
+      SlotIdx<DomainTag> dom_idx, HandleId h, LeaseRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<LeaseCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.leases.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<LeaseTag, LeaseRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<WindowTag, WindowRights>, SyscallError> resolve_window(
+      SlotIdx<DomainTag> dom_idx, HandleId h, WindowRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<WindowCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.windows.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<WindowTag, WindowRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<LineTag, LineRights>, SyscallError> resolve_line(
+      SlotIdx<DomainTag> dom_idx, HandleId h, LineRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<LineCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.lines.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<LineTag, LineRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<StreamTag, StreamRights>, SyscallError> resolve_stream(
+      SlotIdx<DomainTag> dom_idx, HandleId h, StreamRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<StreamCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.streams.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<StreamTag, StreamRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<LoanTag, LoanRights>, SyscallError> resolve_loan(
+      SlotIdx<DomainTag> dom_idx, HandleId h, LoanRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<LoanCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.loans.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<LoanTag, LoanRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<TrapTag, TrapRights>, SyscallError> resolve_trap(
+      SlotIdx<DomainTag> dom_idx, HandleId h, TrapRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<TrapCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.traps.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<TrapTag, TrapRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<PartTag, PartRights>, SyscallError> resolve_part(
+      SlotIdx<DomainTag> dom_idx, HandleId h, PartRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<PartCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.parts.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<PartTag, PartRights>{c->id, c->rights};
+  }
+
   static constexpr MemoryRights memory_rights_for(PageProt max_prot) noexcept {
     MemoryRights r = MemoryRights(MemoryRight::Copy) |
                      MemoryRights(MemoryRight::Read) |
@@ -413,6 +516,14 @@ class KernelStateBase {
         earliest = *blk->deadline;
       }
     }
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* lr = arenas_.leases.get_idx(lidx);
+      if (lr == nullptr || lr->state != LeaseState::Ending || !lr->grace_deadline) continue;
+      if (!earliest || *lr->grace_deadline < *earliest) {
+        earliest = *lr->grace_deadline;
+      }
+    }
     hw.set_timer(cpu, earliest);
   }
 
@@ -457,7 +568,7 @@ class KernelStateBase {
     // Don't reap while another domain still holds a live MemoryRecord owned by this domain
     for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
       auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
-      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner.idx == dom_idx) {
+      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner == dom_idx) {
         return;
       }
     }
@@ -556,6 +667,7 @@ class KernelStateBase {
   Instant now_{Instant::zero()};
   qstd::Optional<u8> halted_{};
   u32 dying_domains_{0};
+  u32 draining_loans_{0};
 };
 
 

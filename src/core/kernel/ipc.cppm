@@ -653,11 +653,15 @@ class KernelIpcBase : protected KernelMemBase {
       const auto* reg = arenas_.regions.get_idx(m->region);
       if (reg == nullptr || reg->owner.idx != dom_idx || !m->va_range.contains_addr(va)) continue;
       if (scope == AddrScope::Shared) {
-        u64 base_off = 0;
-        if (qstd::mul_overflow(static_cast<u64>(m->page_offset.raw), gran, base_off)) {
+        const auto* mb = m->backing.get_if<MapBackingMemory>();
+        if (mb == nullptr) {
           return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
         }
-        return AddrKey{AddrKeyShared{m->memory, base_off + (va.raw - m->va_range.base.raw)}};
+        u64 base_off = 0;
+        if (qstd::mul_overflow(static_cast<u64>(mb->page_offset.raw), gran, base_off)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        }
+        return AddrKey{AddrKeyShared{mb->memory, base_off + (va.raw - m->va_range.base.raw)}};
       }
       return AddrKey{AddrKeyPrivate{dom_idx, va}};
     }
@@ -1176,6 +1180,31 @@ class KernelIpcBase : protected KernelMemBase {
                         if (!dc->rights.contains(DomainRight::Watch)) st = Status::NoRights;
                         else if (!arenas_.domains.get(dc->id)) st = Status::Revoked;
                         else { src = WaitSource{WaitSourceDomain{dc->id}}; }
+                      } else if (const auto* lc = cap->get_if<LeaseCap>()) {
+                        if (!lc->rights.contains(LeaseRight::Watch)) st = Status::NoRights;
+                        else if (auto l = arenas_.leases.get(lc->id); !l) st = Status::Revoked;
+                        else {
+                          src = WaitSource{WaitSourceLease{lc->id}};
+                          if ((*l)->state == LeaseState::Ending) {
+                            init_bits = EventBits::lease_quiescing().intersect(wi.mask);
+                          } else if ((*l)->state == LeaseState::Ended) {
+                            init_bits = EventBits::lease_clear().intersect(wi.mask);
+                          }
+                        }
+                      } else if (const auto* lnc = cap->get_if<LineCap>()) {
+                        if (!lnc->rights.contains(LineRight::Watch)) st = Status::NoRights;
+                        else if (auto ln = arenas_.lines.get(lnc->id); !ln) st = Status::Revoked;
+                        else {
+                          src = WaitSource{WaitSourceLine{lnc->id}};
+                          if ((*ln)->pending) init_bits = EventBits::line().intersect(wi.mask);
+                        }
+                      } else if (const auto* stc = cap->get_if<StreamCap>()) {
+                        if (!stc->rights.contains(StreamRight::Watch)) st = Status::NoRights;
+                        else if (auto sr = arenas_.streams.get(stc->id); !sr) st = Status::Revoked;
+                        else {
+                          src = WaitSource{WaitSourceStream{stc->id}};
+                          if ((*sr)->quarantined) init_bits = EventBits::stream_fault().intersect(wi.mask);
+                        }
                       } else {
                         st = Status::KindMismatch;
                       }

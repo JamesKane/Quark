@@ -35,6 +35,13 @@ constinit Array<Slot<RegRecord, RegTag>, 8> g_regs{};
 constinit Array<Slot<AddrRec, AddrRecTag>, 8> g_addr_recs{};
 constinit Array<Slot<SuspendRecord, SuspendTag>, 8> g_suspends{};
 constinit Array<Slot<FaultRecord, FaultTag>, 8> g_faults{};
+constinit Array<Slot<LeaseRecord, LeaseTag>, 4> g_leases{};
+constinit Array<Slot<WindowRecord, WindowTag>, 4> g_windows{};
+constinit Array<Slot<LineRecord, LineTag>, 4> g_lines{};
+constinit Array<Slot<StreamRecord, StreamTag>, 4> g_streams{};
+constinit Array<Slot<LoanRecord, LoanTag>, 4> g_loans{};
+constinit Array<Slot<TrapRecord, TrapTag>, 4> g_traps{};
+constinit Array<Slot<PartRecord, PartTag>, 4> g_parts{};
 constinit Array<FrameView, 32> g_frames{};
 
 struct BareMetalConsole {
@@ -131,6 +138,13 @@ KernelArenas init_bare_metal_arenas() noexcept {
   a.addr_recs = Arena<AddrRec, AddrRecTag>::init(g_addr_recs);
   a.suspends = Arena<SuspendRecord, SuspendTag>::init(g_suspends);
   a.faults = Arena<FaultRecord, FaultTag>::init(g_faults);
+  a.leases = Arena<LeaseRecord, LeaseTag>::init(g_leases);
+  a.windows = Arena<WindowRecord, WindowTag>::init(g_windows);
+  a.lines = Arena<LineRecord, LineTag>::init(g_lines);
+  a.streams = Arena<StreamRecord, StreamTag>::init(g_streams);
+  a.loans = Arena<LoanRecord, LoanTag>::init(g_loans);
+  a.traps = Arena<TrapRecord, TrapTag>::init(g_traps);
+  a.parts = Arena<PartRecord, PartTag>::init(g_parts);
   a.frames = FrameTable::init(g_frames, Granule::K4);
   return a;
 }

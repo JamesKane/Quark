@@ -41,8 +41,8 @@ class KernelMemBase : protected KernelStateBase {
   void release_memory_if_unreferenced(
       const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
     auto* m = arenas_.memories.get_idx_mut(mem_idx);
-    if (m == nullptr || m->handle_refs > 0 || m->map_refs > 0) return;
-    const auto owner = m->owner;
+    if (m == nullptr || m->handle_refs > 0 || m->map_refs > 0 || m->dma_loans > 0) return;
+    const SlotIdx<DomainTag> owner = m->owner;
     const u32 pages = m->page_count.raw();
     auto cur = m->pages_head;
     while (cur) {
@@ -69,9 +69,19 @@ class KernelMemBase : protected KernelStateBase {
       cur = next;
     }
     arenas_.memories.release(mem_idx);
-    refund_frames(owner.idx, pages);
-    refund_objects(owner.idx, 1u);
-    try_reap_dead_domain(owner.idx);
+    refund_frames(owner, pages);
+    refund_objects(owner, 1u);
+    try_reap_dead_domain(owner);
+  }
+
+  void release_window_if_unreferenced(SlotIdx<WindowTag> widx) noexcept {
+    const auto* w = arenas_.windows.get_idx(widx);
+    if (w == nullptr || w->handle_refs > 0 || w->map_refs > 0) return;
+    const SlotIdx<DomainTag> owner = w->owner.idx;
+    const SlotIdx<LeaseTag> lease = w->lease;
+    arenas_.windows.release(widx);
+    if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
+    refund_objects(owner, 1u);
   }
 
 
@@ -164,13 +174,14 @@ class KernelMemBase : protected KernelStateBase {
     }
 
     auto mid = arenas_.memories.alloc(MemoryRecord{
-        .owner = owner_dom,
+        .owner = owner_dom.idx,
         .page_count = pages,
         .max_prot = prot,
         .coherence = coh,
         .pages_head = head,
         .handle_refs = 0,
         .map_refs = 0,
+        .dma_loans = 0,
     });
     if (!mid) {
       rollback_chunks();
@@ -250,6 +261,90 @@ class KernelMemBase : protected KernelStateBase {
     if (!reg_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
     const RegionRecord reg_copy = **reg_res;
 
+    // Support MMIO device mapping when backing handle is a WindowCap
+    if (auto raw_cap = cap_lookup(dom.idx, mem_h); raw_cap && raw_cap->template holds<WindowCap>()) {
+      if (page_prot_is_executable(prot)) {
+        return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+      }
+      const WindowRights wreq = page_prot_is_writable(prot)
+                                    ? WindowRights(WindowRight::MapRw)
+                                    : WindowRights(WindowRight::MapRo);
+      auto wres = resolve_window(dom.idx, mem_h, wreq);
+      if (!wres) return qstd::Unexpected{wres.error()};
+      auto w_ptr = arenas_.windows.get(wres->id);
+      if (!w_ptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+      const WindowRecord win = **w_ptr;
+      const u64 gran = granule_bytes(config_.granule);
+      u64 byte_off = 0, byte_len = 0;
+      if (qstd::mul_overflow(static_cast<u64>(backing_page.raw), gran, byte_off) ||
+          qstd::mul_overflow(static_cast<u64>(pages.raw()), gran, byte_len)) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      if (byte_off + byte_len > win.range.len() || byte_off + byte_len < byte_off) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      if (!reg_copy.ceiling.allows(prot)) {
+        return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+      }
+      KernelRangeStore rstore{&arenas_, config_.granule};
+      qstd::Optional<VaRange> target_range{};
+      if (va_page) {
+        u64 va_off = 0;
+        if (qstd::mul_overflow(va_page->raw, gran, va_off)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        }
+        auto start = reg_copy.range.base.checked_add(va_off);
+        if (!start) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        target_range = VaRange::create(*start, byte_len);
+        if (!target_range || !reg_copy.range.contains(*target_range)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        }
+        if (range_has_overlap(rstore, rres->id.idx, *target_range)) {
+          return qstd::Unexpected{SyscallError{ValidationError::Conflict}};
+        }
+      } else {
+        target_range = range_find_gap(rstore, rres->id.idx, byte_len);
+        if (!target_range) return qstd::Unexpected{SyscallError{ValidationError::Conflict}};
+      }
+      if (auto c = charge_objects(reg_copy.owner.idx, 1u); !c) {
+        return qstd::Unexpected{c.error()};
+      }
+      const DeviceAccess max_acc =
+          wres->rights.contains(WindowRight::MapRw) ? DeviceAccess::ReadWrite : DeviceAccess::ReadOnly;
+      const ProtSet win_ceiling =
+          reg_copy.ceiling.intersect(max_acc == DeviceAccess::ReadWrite
+                                         ? (ProtSet::read() | ProtSet::write())
+                                         : ProtSet::read());
+      auto mid_rec = arenas_.mappings.alloc(MappingRecord{
+          .region = rres->id.idx,
+          .va_range = *target_range,
+          .link = RangeLink::empty(),
+          .backing = MapBackingWindow{wres->id.idx, byte_off, max_acc},
+          .prot = prot,
+          .max_ceiling = win_ceiling,
+      });
+      if (!mid_rec) {
+        refund_objects(reg_copy.owner.idx, 1u);
+        return qstd::Unexpected{SyscallError{mid_rec.error()}};
+      }
+      const DeviceAccess dacc = page_prot_is_writable(prot) ? DeviceAccess::ReadWrite : DeviceAccess::ReadOnly;
+      for (u32 i = 0; i < pages.raw(); ++i) {
+        const Va page_va{target_range->base.raw + static_cast<u64>(i) * gran};
+        const PhysFrame pframe{PhysAddr{win.range.base.raw + byte_off + static_cast<u64>(i) * gran}};
+        if (auto mr = hw.map_device(reg_copy.owner.idx, page_va, pframe, dacc); !mr) {
+          for (u32 j = 0; j < i; ++j) {
+            hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
+          }
+          arenas_.mappings.release(mid_rec->idx);
+          refund_objects(reg_copy.owner.idx, 1u);
+          return qstd::Unexpected{SyscallError{mr.error()}};
+        }
+      }
+      range_insert_entry(rstore, rres->id.idx, RangeEntryMapping{mid_rec->idx});
+      if (auto* wm = arenas_.windows.get_idx_mut(wres->id.idx)) ++wm->map_refs;
+      return target_range->base;
+    }
+
     MemoryRights req_mem = MemoryRights(MemoryRight::Read);
     if (page_prot_is_writable(prot)) req_mem = req_mem | MemoryRights(MemoryRight::Write);
     if (page_prot_is_executable(prot)) req_mem = req_mem | MemoryRights(MemoryRight::Exec);
@@ -312,8 +407,7 @@ class KernelMemBase : protected KernelStateBase {
         .region = rres->id.idx,
         .va_range = *target_range,
         .link = RangeLink::empty(),
-        .memory = mres->id.idx,
-        .page_offset = backing_page,
+        .backing = MapBackingMemory{mres->id.idx, backing_page},
         .prot = prot,
         .max_ceiling = max_ceiling,
     });
@@ -400,9 +494,17 @@ class KernelMemBase : protected KernelStateBase {
     if (!mr->max_ceiling.allows(prot)) {
       return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
     }
-    const auto* mem = arenas_.memories.get_idx(mr->memory);
-    if (mem == nullptr || !page_prot_permitted_by(prot, mem->max_prot)) {
-      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+    if (const auto* wb = mr->backing.get_if<MapBackingWindow>()) {
+      if (page_prot_is_executable(prot) ||
+          (page_prot_is_writable(prot) && wb->max_access == DeviceAccess::ReadOnly) ||
+          !arenas_.windows.get_idx(wb->window)) {
+        return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+      }
+    } else if (const auto* mb = mr->backing.get_if<MapBackingMemory>()) {
+      const auto* mem = arenas_.memories.get_idx(mb->memory);
+      if (mem == nullptr || !page_prot_permitted_by(prot, mem->max_prot)) {
+        return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+      }
     }
     mr->prot = prot;
     for (u32 i = 0; i < pages.raw(); ++i) {
@@ -444,26 +546,32 @@ class KernelMemBase : protected KernelStateBase {
     if (mr == nullptr || mr->va_range != *req_range) {
       return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
     }
-    const auto mem_idx = mr->memory;
-    const auto backing_page = mr->page_offset;
+    const MappingBacking backing = mr->backing;
 
     for (u32 i = 0; i < pages.raw(); ++i) {
       hw.unmap(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran});
     }
     const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
-    for (u32 i = 0; i < pages.raw(); ++i) {
-      if (auto pf = mem_get_frame(mem_idx, backing_page.raw + i)) {
-        arenas_.frames.record_pending_flush(*pf, ep);
-        arenas_.frames.dec_map_ref(*pf);
+    if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+      for (u32 i = 0; i < pages.raw(); ++i) {
+        if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
+          arenas_.frames.record_pending_flush(*pf, ep);
+          arenas_.frames.dec_map_ref(*pf);
+        }
       }
     }
     range_remove_entry(rstore, rres->id.idx, RangeEntryMapping{map_idx});
     arenas_.mappings.release(map_idx);
     refund_objects(reg_copy.owner.idx, 1u);
-    if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
-      if (m->map_refs > 0) --m->map_refs;
+    if (const auto* wb = backing.get_if<MapBackingWindow>()) {
+      if (auto* wm = arenas_.windows.get_idx_mut(wb->window); wm && wm->map_refs > 0) --wm->map_refs;
+      release_window_if_unreferenced(wb->window);
+    } else if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+      if (auto* m = arenas_.memories.get_idx_mut(mb->memory)) {
+        if (m->map_refs > 0) --m->map_refs;
+      }
+      release_memory_if_unreferenced(hw, mb->memory);
     }
-    release_memory_if_unreferenced(hw, mem_idx);
     return {};
   }
 
@@ -474,8 +582,7 @@ class KernelMemBase : protected KernelStateBase {
     const auto* mr = arenas_.mappings.get_idx(map_idx);
     if (mr == nullptr) return;
     const VaRange vr = mr->va_range;
-    const SlotIdx<MemoryTag> mem_idx = mr->memory;
-    const MemPage backing_page = mr->page_offset;
+    const MappingBacking backing = mr->backing;
     const u64 gran = granule_bytes(config_.granule);
     const u32 pages = static_cast<u32>(vr.len() / gran);
 
@@ -483,18 +590,25 @@ class KernelMemBase : protected KernelStateBase {
       hw.unmap(space, Va{vr.base.raw + static_cast<u64>(i) * gran});
     }
     const FlushEpoch ep = hw.flush(space);
-    for (u32 i = 0; i < pages; ++i) {
-      if (auto pf = mem_get_frame(mem_idx, backing_page.raw + i)) {
-        arenas_.frames.record_pending_flush(*pf, ep);
-        arenas_.frames.dec_map_ref(*pf);
+    if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+      for (u32 i = 0; i < pages; ++i) {
+        if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
+          arenas_.frames.record_pending_flush(*pf, ep);
+          arenas_.frames.dec_map_ref(*pf);
+        }
       }
     }
     arenas_.mappings.release(map_idx);
     refund_objects(space, 1u);
-    if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
-      if (m->map_refs > 0) --m->map_refs;
+    if (const auto* wb = backing.get_if<MapBackingWindow>()) {
+      if (auto* wm = arenas_.windows.get_idx_mut(wb->window); wm && wm->map_refs > 0) --wm->map_refs;
+      release_window_if_unreferenced(wb->window);
+    } else if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+      if (auto* m = arenas_.memories.get_idx_mut(mb->memory)) {
+        if (m->map_refs > 0) --m->map_refs;
+      }
+      release_memory_if_unreferenced(hw, mb->memory);
     }
-    release_memory_if_unreferenced(hw, mem_idx);
   }
 
   template <HwDevice H>

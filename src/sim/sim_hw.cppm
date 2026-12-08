@@ -81,6 +81,13 @@ struct HostKernelCapacities {
   usize addr_recs{32};
   usize suspends{32};
   usize faults{32};
+  usize leases{32};
+  usize windows{32};
+  usize lines{32};
+  usize streams{32};
+  usize loans{64};
+  usize traps{32};
+  usize parts{32};
   usize frames{256};
 };
 
@@ -104,6 +111,13 @@ class HostKernelBacking {
         addr_recs_(caps.addr_recs),
         suspends_(caps.suspends),
         faults_(caps.faults),
+        leases_(caps.leases),
+        windows_(caps.windows),
+        lines_(caps.lines),
+        streams_(caps.streams),
+        loans_(caps.loans),
+        traps_(caps.traps),
+        parts_(caps.parts),
         frames_(caps.frames) {}
 
   HostKernelBacking(const HostKernelBacking&) = delete;
@@ -147,6 +161,20 @@ class HostKernelBacking {
         qstd::Span<Slot<SuspendRecord, SuspendTag>>(suspends_.data(), suspends_.size()));
     a.faults = Arena<FaultRecord, FaultTag>::init(
         qstd::Span<Slot<FaultRecord, FaultTag>>(faults_.data(), faults_.size()));
+    a.leases = Arena<LeaseRecord, LeaseTag>::init(
+        qstd::Span<Slot<LeaseRecord, LeaseTag>>(leases_.data(), leases_.size()));
+    a.windows = Arena<WindowRecord, WindowTag>::init(
+        qstd::Span<Slot<WindowRecord, WindowTag>>(windows_.data(), windows_.size()));
+    a.lines = Arena<LineRecord, LineTag>::init(
+        qstd::Span<Slot<LineRecord, LineTag>>(lines_.data(), lines_.size()));
+    a.streams = Arena<StreamRecord, StreamTag>::init(
+        qstd::Span<Slot<StreamRecord, StreamTag>>(streams_.data(), streams_.size()));
+    a.loans = Arena<LoanRecord, LoanTag>::init(
+        qstd::Span<Slot<LoanRecord, LoanTag>>(loans_.data(), loans_.size()));
+    a.traps = Arena<TrapRecord, TrapTag>::init(
+        qstd::Span<Slot<TrapRecord, TrapTag>>(traps_.data(), traps_.size()));
+    a.parts = Arena<PartRecord, PartTag>::init(
+        qstd::Span<Slot<PartRecord, PartTag>>(parts_.data(), parts_.size()));
     a.frames = FrameTable::init(
         qstd::Span<FrameView>(frames_.data(), frames_.size()), granule);
     return a;
@@ -170,6 +198,13 @@ class HostKernelBacking {
   std::vector<Slot<AddrRec, AddrRecTag>> addr_recs_;
   std::vector<Slot<SuspendRecord, SuspendTag>> suspends_;
   std::vector<Slot<FaultRecord, FaultTag>> faults_;
+  std::vector<Slot<LeaseRecord, LeaseTag>> leases_;
+  std::vector<Slot<WindowRecord, WindowTag>> windows_;
+  std::vector<Slot<LineRecord, LineTag>> lines_;
+  std::vector<Slot<StreamRecord, StreamTag>> streams_;
+  std::vector<Slot<LoanRecord, LoanTag>> loans_;
+  std::vector<Slot<TrapRecord, TrapTag>> traps_;
+  std::vector<Slot<PartRecord, PartTag>> parts_;
   std::vector<FrameView> frames_;
 };
 

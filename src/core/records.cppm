@@ -422,12 +422,29 @@ struct WaitSourceDomain {
   GenId<DomainTag> id;
   constexpr bool operator==(const WaitSourceDomain&) const noexcept = default;
 };
-using WaitSource = qstd::Variant<WaitSourceSignal, WaitSourceEndpoint, WaitSourceDomain>;
+struct WaitSourceLease {
+  GenId<LeaseTag> id;
+  constexpr bool operator==(const WaitSourceLease&) const noexcept = default;
+};
+struct WaitSourceLine {
+  GenId<LineTag> id;
+  constexpr bool operator==(const WaitSourceLine&) const noexcept = default;
+};
+struct WaitSourceStream {
+  GenId<StreamTag> id;
+  constexpr bool operator==(const WaitSourceStream&) const noexcept = default;
+};
+using WaitSource = qstd::Variant<
+    WaitSourceSignal, WaitSourceEndpoint, WaitSourceDomain,
+    WaitSourceLease, WaitSourceLine, WaitSourceStream>;
 
 constexpr Kind wait_source_kind(const WaitSource& s) noexcept {
   if (s.holds<WaitSourceSignal>()) return Kind::Signal;
   if (s.holds<WaitSourceEndpoint>()) return Kind::Endpoint;
-  return Kind::Domain;
+  if (s.holds<WaitSourceDomain>()) return Kind::Domain;
+  if (s.holds<WaitSourceLease>()) return Kind::Lease;
+  if (s.holds<WaitSourceLine>()) return Kind::Line;
+  return Kind::Stream;
 }
 
 struct ReadyLink {
@@ -486,13 +503,14 @@ struct PageChunkRecord {
 };
 
 struct MemoryRecord {
-  GenId<DomainTag> owner;
+  SlotIdx<DomainTag> owner;
   NonZeroU32 page_count;
   PageProt max_prot{PageProt::ReadWrite};
   CoherenceClass coherence{CoherenceClass::Cached};
   qstd::Optional<SlotIdx<PageChunkTag>> pages_head{};
   u32 handle_refs{0};
   u32 map_refs{0};
+  u32 dma_loans{0};
   constexpr bool operator==(const MemoryRecord&) const noexcept = default;
 };
 
@@ -507,15 +525,172 @@ struct RegionRecord {
   constexpr bool operator==(const RegionRecord&) const noexcept = default;
 };
 
+struct MapBackingMemory {
+  SlotIdx<MemoryTag> memory;
+  MemPage page_offset{0};
+  constexpr bool operator==(const MapBackingMemory&) const noexcept = default;
+};
+
+struct MapBackingWindow {
+  SlotIdx<WindowTag> window;
+  u64 byte_offset{0};
+  DeviceAccess max_access{DeviceAccess::ReadOnly};
+  constexpr bool operator==(const MapBackingWindow&) const noexcept = default;
+};
+
+using MappingBacking = qstd::Variant<MapBackingMemory, MapBackingWindow>;
+
 struct MappingRecord {
   SlotIdx<RegionTag> region;
   VaRange va_range;
   RangeLink link{RangeLink::empty()};
-  SlotIdx<MemoryTag> memory;
-  MemPage page_offset{0};
+  MappingBacking backing;
   PageProt prot{PageProt::None};
   ProtSet max_ceiling{ProtSet::empty()};
   constexpr bool operator==(const MappingRecord&) const noexcept = default;
+};
+
+// ---------------------------------------------------------------------------
+// Hardware Capability Records (Lease, Window, Line, Stream, Loan, Trap, Part)
+// ---------------------------------------------------------------------------
+enum class LeaseState : u8 {
+  Active = 0,
+  Ending = 1,
+  Ended = 2,
+};
+
+struct RidRange {
+  u16 lo{0};
+  u16 hi{0};
+  constexpr bool contains(u16 v) const noexcept { return v >= lo && v <= hi; }
+  constexpr bool contains_range(RidRange o) const noexcept { return o.lo >= lo && o.hi <= hi; }
+  constexpr bool operator==(const RidRange&) const noexcept = default;
+};
+
+struct BusRange {
+  u8 lo{0};
+  u8 hi{0};
+  constexpr bool contains_range(BusRange o) const noexcept { return o.lo >= lo && o.hi <= hi; }
+  constexpr bool operator==(const BusRange&) const noexcept = default;
+};
+
+struct PortRange {
+  u16 lo{0};
+  u16 hi{0};
+  constexpr bool contains(u16 v) const noexcept { return v >= lo && v <= hi; }
+  constexpr bool contains_range(PortRange o) const noexcept { return o.lo >= lo && o.hi <= hi; }
+  constexpr bool operator==(const PortRange&) const noexcept = default;
+};
+
+struct WireRange {
+  u16 lo{0};
+  u16 hi{0};
+  constexpr bool contains(u16 v) const noexcept { return v >= lo && v <= hi; }
+  constexpr bool contains_range(WireRange o) const noexcept { return o.lo >= lo && o.hi <= hi; }
+  constexpr bool operator==(const WireRange&) const noexcept = default;
+};
+
+struct LeaseRecord {
+  qstd::Optional<SlotIdx<LeaseTag>> parent{};
+  GenId<DomainTag> owner;
+  LeaseState state{LeaseState::Active};
+  qstd::Optional<Instant> grace_deadline{};
+  qstd::Array<qstd::Optional<PhysRange>, 4> mmio_ranges{};
+  qstd::Optional<RidRange> rid_range{};
+  qstd::Optional<BusRange> bus_range{};
+  qstd::Array<qstd::Optional<PortRange>, 2> port_ranges{};
+  qstd::Optional<WireRange> wire_range{};
+  u16 msi_budget{0};
+  u16 msi_used{0};
+  u32 object_quota{0};
+  u32 objects_used{0};
+  u32 children{0};
+  u32 holder_handles{0};
+  u32 total_handles{0};
+  bool released{false};
+  bool done{false};
+  constexpr bool operator==(const LeaseRecord&) const noexcept = default;
+};
+
+struct WindowRecord {
+  SlotIdx<LeaseTag> lease;
+  GenId<DomainTag> owner;
+  PhysRange range;
+  u32 map_refs{0};
+  u32 handle_refs{0};
+  constexpr bool operator==(const WindowRecord&) const noexcept = default;
+};
+
+enum class LineKind : u8 {
+  Msi = 0,
+  Wire = 1,
+};
+
+struct LineRecord {
+  SlotIdx<LeaseTag> lease;
+  GenId<DomainTag> owner;
+  LineKind kind{LineKind::Msi};
+  Rid rid{0};
+  u16 index{0};
+  TriggerMode trigger{TriggerMode::Edge};
+  CpuId target_cpu{CpuId::boot()};
+  MsiMessage msi_msg{PhysAddr{0}, 0};
+  bool pending{false};
+  bool masked{false};
+  u32 handle_refs{0};
+  constexpr bool operator==(const LineRecord&) const noexcept = default;
+};
+
+struct StreamRecord {
+  SlotIdx<LeaseTag> lease;
+  GenId<DomainTag> owner;
+  Rid rid{0};
+  SlotIdx<DeviceCtxTag> device_ctx;
+  bool quarantined{false};
+  u32 fault_count{0};
+  u32 last_fault_reason{0};
+  u64 last_fault_iova{0};
+  u32 dma_loans{0};
+  u32 handle_refs{0};
+  constexpr bool operator==(const StreamRecord&) const noexcept = default;
+};
+
+struct LoanRecord {
+  SlotIdx<StreamTag> stream;
+  SlotIdx<MemoryTag> memory;
+  GenId<DomainTag> owner;
+  MemPage mem_page{0};
+  IoPage iova_page{0};
+  NonZeroU32 pages{*NonZeroU32::from_raw(1)};
+  DeviceAccess access{DeviceAccess::ReadOnly};
+  qstd::Optional<IoSyncToken> pending_sync{};
+  constexpr bool operator==(const LoanRecord&) const noexcept = default;
+};
+
+enum class TrapKind : u8 {
+  Config = 0,
+  Port = 1,
+};
+
+struct TrapRecord {
+  SlotIdx<LeaseTag> lease;
+  GenId<DomainTag> owner;
+  TrapKind kind{TrapKind::Config};
+  u16 range_lo{0};
+  u16 range_hi{0};
+  u32 handle_refs{0};
+  constexpr bool operator==(const TrapRecord&) const noexcept = default;
+};
+
+struct PartRecord {
+  SlotIdx<LeaseTag> lease;
+  GenId<DomainTag> owner;
+  Rid rid{0};
+  u8 bars{0};
+  u16 msi_lines{0};
+  bool claimed{false};
+  bool revoked{false};
+  constexpr bool operator==(const PartRecord&) const noexcept = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -534,6 +709,7 @@ struct BootHandles {
   HandleId self_domain{HandleId::self_handle()};
   HandleId root_region{HandleId::self_handle()};
   HandleId root_sched{HandleId::self_handle()};
+  HandleId root_lease{HandleId::self_handle()};
   UserPtr boot_info_va{*UserPtr::from_raw(0x0001'0000'0000ull)};
   GenId<ThreadTag> root_thread{
       *SlotIdx<ThreadTag>::from_raw(0), Gen<ThreadTag>::initial()};
@@ -558,6 +734,10 @@ enum class InvariantError : u8 {
   LiveThreadInDeadDomain = 15,
   OrphanedIpcCaller = 16,
   ReclaimableDeadDomain = 17,
+  LeaseMalformed = 18,
+  DmaLoanMismatch = 19,
+  LeaseOverlap = 20,
+  FrameLoanMismatch = 21,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -579,6 +759,10 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::LiveThreadInDeadDomain: return "LiveThreadInDeadDomain";
     case InvariantError::OrphanedIpcCaller: return "OrphanedIpcCaller";
     case InvariantError::ReclaimableDeadDomain: return "ReclaimableDeadDomain";
+    case InvariantError::LeaseMalformed: return "LeaseMalformed";
+    case InvariantError::DmaLoanMismatch: return "DmaLoanMismatch";
+    case InvariantError::LeaseOverlap: return "LeaseOverlap";
+    case InvariantError::FrameLoanMismatch: return "FrameLoanMismatch";
   }
   return "Unknown";
 }
@@ -604,6 +788,13 @@ struct KernelArenas {
   Arena<AddrRec, AddrRecTag> addr_recs{};
   Arena<SuspendRecord, SuspendTag> suspends{};
   Arena<FaultRecord, FaultTag> faults{};
+  Arena<LeaseRecord, LeaseTag> leases{};
+  Arena<WindowRecord, WindowTag> windows{};
+  Arena<LineRecord, LineTag> lines{};
+  Arena<StreamRecord, StreamTag> streams{};
+  Arena<LoanRecord, LoanTag> loans{};
+  Arena<TrapRecord, TrapTag> traps{};
+  Arena<PartRecord, PartTag> parts{};
   FrameTable frames{};
 
   KernelArenas() noexcept = default;

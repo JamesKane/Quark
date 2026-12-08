@@ -51,20 +51,24 @@ class Kernel : protected KernelInvariantsBase {
     now_ = hw.now();
     halted_.reset();
     sweep_draining_frames(hw);
+    sweep_draining_loans(hw);
     const auto entry_tid = current_[cpu.index()];
 
     qstd::visit(
         qstd::Overloaded{
             [&](const EntrySyscall& sc) noexcept { handle_syscall(hw, cpu, sc.number, sc.args); },
-            [&](const EntryTimer&) noexcept { process_expired_deadlines(hw); },
+            [&](const EntryTimer&) noexcept {
+              process_expired_deadlines(hw);
+              expire_lease_grace_deadlines(hw);
+            },
             [&](const EntryCrossCpu&) noexcept { settle_stop(cpu, entry_tid); },
             [&](const EntryFault& f) noexcept {
               if (auto cur = current_[cpu.index()]) {
                 handle_thread_fault(hw, cpu, *cur, f.info);
               }
             },
-            [&](const EntryLine&) noexcept {},
-            [&](const EntryIoFault&) noexcept {},
+            [&](const EntryLine& l) noexcept { handle_line_entry(hw, l.line); },
+            [&](const EntryIoFault&) noexcept { handle_io_fault_entry(hw); },
         },
         event);
 
@@ -140,6 +144,7 @@ class Kernel : protected KernelInvariantsBase {
     }
     if (dispatch_mem_syscall(hw, dom, set_comp, *decoded)) return;
     if (dispatch_ipc_syscall(hw, cpu, tid, dom, set_comp, *decoded)) return;
+    if (dispatch_hw_syscall(hw, dom, set_comp, *decoded)) return;
     if (dispatch_lifecycle_syscall(hw, cpu, tid, dom, set_comp, *decoded)) return;
     err(ValidationError::Unsupported);
   }
@@ -212,9 +217,28 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   info.cpus = config.cpus;
   info.user_lo = config.user.base.raw;
   info.user_hi = config.user.end().raw;
+  // 3b. Create root hardware lease (16 MiB MMIO window, matching Swift & avoiding QEMU RAM)
+  LeaseRecord root_lease_rec{
+      .parent = qstd::nullopt,
+      .owner = root_dom,
+      .state = LeaseState::Active,
+  };
+  root_lease_rec.mmio_ranges[0] = PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull);
+  root_lease_rec.rid_range = RidRange{0u, 0xFFFFu};
+  root_lease_rec.bus_range = BusRange{0u, 0xFFu};
+  root_lease_rec.port_ranges[0] = PortRange{0u, 0xFFFFu};
+  root_lease_rec.wire_range = WireRange{0u, 1023u};
+  root_lease_rec.msi_budget = 256u;
+  root_lease_rec.object_quota = 256u;
+  auto root_lease_res = k.arenas_.leases.alloc(root_lease_rec);
+  if (!root_lease_res) return qstd::Unexpected{SyscallError{root_lease_res.error()}};
+  auto root_lease_h = k.cap_insert(root_dom.idx, LeaseCap{*root_lease_res, LeaseRights::all()});
+  if (!root_lease_h) return qstd::Unexpected{root_lease_h.error()};
+
   info.self_domain = self_h->raw();
   info.root_region = root_reg_h->raw();
   info.root_sched = root_sched_h->raw();
+  info.pci.manage = root_lease_h->raw();
   if (hw.io_caps().confines) {
     info.pci_flags |= BootInfo::kPciMastersConfined;
   }
@@ -246,8 +270,10 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
     }
     for (usize i = 0; i < k.arenas_.mappings.high_water(); ++i) {
       auto idx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
-      if (auto* mr = k.arenas_.mappings.get_idx_mut(idx); mr != nullptr && mr->memory == mid.idx) {
-        mr->max_ceiling = ProtSet::read();
+      if (auto* mr = k.arenas_.mappings.get_idx_mut(idx); mr != nullptr) {
+        if (const auto* mb = mr->backing.get_if<MapBackingMemory>(); mb != nullptr && mb->memory == mid.idx) {
+          mr->max_ceiling = ProtSet::read();
+        }
       }
     }
   }
@@ -278,6 +304,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .self_domain = *self_h,
       .root_region = *root_reg_h,
       .root_sched = *root_sched_h,
+      .root_lease = *root_lease_h,
       .boot_info_va = *boot_ptr,
       .root_thread = *thr_res,
   };

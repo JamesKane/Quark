@@ -1,0 +1,895 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "qtest.hpp"
+
+#include <cstdio>
+
+import quark.std;
+import quark.abi;
+import quark.core;
+import quark.sim;
+
+using namespace qstd;
+using namespace quark::abi;
+using namespace quark::core;
+using namespace quark::sim;
+
+namespace {
+
+constexpr u64 kScratchVa = 0x0002'0000'0000ull;
+constexpr u64 kScratchVa2 = 0x0002'0000'1000ull;
+constexpr u64 kDeadlinePoll = 0ull;
+
+void install_scratch_pages(SimHw& hw, SlotIdx<DomainTag> dom) {
+  (void)hw.map(dom, Va{kScratchVa}, PhysFrame{PhysAddr{0x7000'0000ull + dom.raw() * 0x4000ull}},
+               PageProt::ReadWrite, CoherenceClass::Cached);
+  (void)hw.map(dom, Va{kScratchVa2}, PhysFrame{PhysAddr{0x7000'1000ull + dom.raw() * 0x4000ull}},
+               PageProt::ReadWrite, CoherenceClass::Cached);
+}
+
+struct CallResult {
+  Exit exit;
+  Completion comp;
+};
+
+Optional<CallResult> invoke_syscall(
+    Kernel& k, SimHw& hw, u32 num, Array<u64, 6> args, CpuId cpu = CpuId::boot()) {
+  auto cur = k.current_thread(cpu);
+  if (!cur.has_value()) return nullopt;
+  const Exit ex = sim_entry(k, hw, cpu, EntrySyscall{num, args});
+  auto inv = k.check_invariants();
+  if (!inv.has_value()) {
+    std::fprintf(stderr, "  invariant failed after sc 0x%x: %s\n",
+                 num, invariant_error_name(inv.error()));
+    return nullopt;
+  }
+  auto comp = k.last_completion(*cur);
+  if (!comp.has_value()) return nullopt;
+  return CallResult{ex, *comp};
+}
+
+LeaseSpecWire make_child_lease_spec(u64 mmio_base = 0x1000'0000ull, u16 rid_lo = 0x0100u, u16 rid_hi = 0x010Fu) {
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = mmio_base;
+  sw.mmio_len[0] = 0x0001'0000ull;  // 16 pages
+  sw.rid_lo = rid_lo;
+  sw.rid_hi = rid_hi;
+  sw.bus_lo = 1u;
+  sw.bus_hi = 2u;
+  sw.msi_budget = 8u;
+  sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus |
+             LeaseSpecWire::kFlagHasPort0 | LeaseSpecWire::kFlagHasWire;
+  sw.object_quota = 32u;
+  sw.port0_lo = 0x03F8u;
+  sw.port0_hi = 0x03FFu;
+  sw.wire_lo = 16u;
+  sw.wire_hi = 31u;
+  return sw;
+}
+
+Optional<u64> grant_full_holder(Kernel& k, SimHw& hw, u64 mgr_lease_h) {
+  const u16 mask = (LeaseRights::all().without(LeaseRight::Manage)).bits;
+  auto lg = invoke_syscall(k, hw, syscall::kLeaseGrant, {mgr_lease_h, mask, 0, 0, 0, 0});
+  if (!lg || lg->comp.status != Status::Ok) return nullopt;
+  return lg->comp.r0;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 1. LeaseMint, LeaseGrant, LeaseEnd/Release/Done, LeaseQuery, Policy & WaitSet
+// ---------------------------------------------------------------------------
+QTEST(lease_lifecycle_and_queries) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  const auto scratch2_ptr = UserPtr::from_raw(kScratchVa2).value();
+
+  // Mint child lease from root_lease
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 child_lease = lm->comp.r0;
+
+  // Query all 8 LeaseQuery kinds
+  auto q_lc = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
+  QREQUIRE(q_lc.has_value() && q_lc->comp.status == Status::Ok);
+  QEXPECT(q_lc->comp.r0 == 0u && q_lc->comp.r1 == 0u && q_lc->comp.r2 == 0u);  // Active, !rel, !done
+
+  auto q_mmio = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 1u, 0u, 0, 0, 0});
+  QREQUIRE(q_mmio.has_value() && q_mmio->comp.status == Status::Ok);
+  QEXPECT(q_mmio->comp.r0 == 0x1000'0000ull && q_mmio->comp.r1 == 0x10000ull);
+
+  auto q_rid = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 2u, 0, 0, 0, 0});
+  QREQUIRE(q_rid.has_value() && q_rid->comp.status == Status::Ok);
+  QEXPECT(q_rid->comp.r0 == 0x0100u && q_rid->comp.r1 == 0x010Fu);
+
+  auto q_bus = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 3u, 0, 0, 0, 0});
+  QREQUIRE(q_bus.has_value() && q_bus->comp.status == Status::Ok);
+  QEXPECT(q_bus->comp.r0 == 1u && q_bus->comp.r1 == 2u);
+
+  auto q_msi = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 4u, 0, 0, 0, 0});
+  QREQUIRE(q_msi.has_value() && q_msi->comp.status == Status::Ok);
+  QEXPECT(q_msi->comp.r0 == 8u && q_msi->comp.r1 == 8u);
+
+  auto q_hc = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 5u, 0, 0, 0, 0});
+  QREQUIRE(q_hc.has_value() && q_hc->comp.status == Status::Ok);
+  QEXPECT(q_hc->comp.r0 == 0u && q_hc->comp.r1 == 1u && q_hc->comp.r2 == 0u);  // manager-only handle!
+
+  auto q_port = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 6u, 0u, 0, 0, 0});
+  QREQUIRE(q_port.has_value() && q_port->comp.status == Status::Ok);
+  QEXPECT(q_port->comp.r0 == 0x03F8u && q_port->comp.r1 == 0x03FFu);
+
+  auto q_wire = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 7u, 0, 0, 0, 0});
+  QREQUIRE(q_wire.has_value() && q_wire->comp.status == Status::Ok);
+  QEXPECT(q_wire->comp.r0 == 16u && q_wire->comp.r1 == 31u);
+
+  // Out-of-range sub-lease mint must fail with OutOfRange
+  LeaseSpecWire bad_sw = sw;
+  bad_sw.rid_hi = 0x0200u;  // exceeds child_lease's 0x010F
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, bad_sw.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {child_lease, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::OutOfRange);
+
+  // LeaseGrant attenuated holder handle
+  const u16 holder_mask = (LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Watch)).bits;
+  auto lg = invoke_syscall(k, hw, syscall::kLeaseGrant, {child_lease, holder_mask, 0, 0, 0, 0});
+  QREQUIRE(lg.has_value() && lg->comp.status == Status::Ok);
+  const u64 holder_h = lg->comp.r0;
+
+  // Watch child_lease on a WaitSet for quiescing + clear events
+  auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  const u64 ws_h = ws->comp.r0;
+
+  WatchItem wi{};
+  wi.source = holder_h;
+  wi.key = 0x777u;
+  wi.mask = (EventBits::lease_quiescing() | EventBits::lease_clear()).raw;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, wi.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws_h, kScratchVa, 1u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  // LeaseDone while Active fails with Busy
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseDone, {child_lease, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Busy);
+
+  // LeaseEnd with grace deadline -> Ending + WaitSet receives lease_quiescing
+  hw.now_ns = 1000u;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {child_lease, 5000u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  auto w1 = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws_h, kScratchVa2, 4u, kDeadlinePoll, 0, 0});
+  QREQUIRE(w1.has_value() && w1->comp.status == Status::Ok && w1->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> ev_buf{};
+  QREQUIRE(hw.read_user(root_dom, scratch2_ptr, ev_buf).has_value());
+  const EventRecord ev1 = EventRecord::from_bytes(ev_buf);
+  QEXPECT(ev1.key == 0x777u);
+  QEXPECT((ev1.bits & EventBits::lease_quiescing().raw) != 0u);
+
+  // LeaseRelease by holder -> Ended + WaitSet receives lease_clear, then LeaseDone succeeds!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseRelease, {holder_h, 0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  auto w2 = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws_h, kScratchVa2, 4u, kDeadlinePoll, 0, 0});
+  QREQUIRE(w2.has_value() && w2->comp.status == Status::Ok && w2->comp.r0 == 1u);
+  QREQUIRE(hw.read_user(root_dom, scratch2_ptr, ev_buf).has_value());
+  QEXPECT((EventRecord::from_bytes(ev_buf).bits & EventBits::lease_clear().raw) != 0u);
+
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseDone, {child_lease, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  auto q_done = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
+  QEXPECT(q_done->comp.r0 == 2u && q_done->comp.r1 == 1u && q_done->comp.r2 == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// 2. PartMint, PartClaim, and PartRevoke
+// ---------------------------------------------------------------------------
+QTEST(part_mint_claim_and_revoke) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 lease_h = lm->comp.r0;
+  auto hold = grant_full_holder(k, hw, lease_h);
+  QREQUIRE(hold.has_value());
+
+  // PartMint for rid 0x0102, bars=0x3, msi_lines=4 (requires holder handle)
+  auto pm = invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0102u, 0x3u, 4u, 0, 0});
+  QREQUIRE(pm.has_value() && pm->comp.status == Status::Ok);
+  const u64 part_h = pm->comp.r0;
+
+  // PartClaim enables bus master on rid 0x0102
+  auto pc = invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0});
+  QREQUIRE(pc.has_value() && pc->comp.status == Status::Ok);
+  QEXPECT(pc->comp.r0 == 0x0102u && pc->comp.r1 == 0x3u && pc->comp.r2 == 4u);
+  QEXPECT(hw.bus_master_enabled[0x0102u] == true);
+
+  // Second PartClaim fails with Busy
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Busy);
+
+  // PartRevoke turns off bus master and revokes part handle
+  auto pr = invoke_syscall(k, hw, syscall::kPartRevoke, {lease_h, 0x0102u, 0, 0, 0, 0});
+  QREQUIRE(pr.has_value() && pr->comp.status == Status::Ok && pr->comp.r0 == 1u);
+  QEXPECT(hw.bus_master_enabled[0x0102u] == false);
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Revoked);
+}
+
+// ---------------------------------------------------------------------------
+// 3. HwMintWindow + RegionMap device MMIO + Config/Port Traps + TrapQuery
+// ---------------------------------------------------------------------------
+QTEST(hw_window_mmio_and_traps) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  const u64 lease_h = *hold;
+
+  // HwMintWindow (kind=0, base=0x1000_0000, len=0x4000)
+  auto wm = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 0u, 0x1000'0000ull, 0x4000ull, 0, 0});
+  QREQUIRE(wm.has_value() && wm->comp.status == Status::Ok);
+  const u64 win_h = wm->comp.r0;
+
+  // RegionMap with WindowCap (ReadWrite succeeds; ReadExec rejected with WxViolation!)
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadExec);
+  mi.backing = win_h;
+  mi.pages = 2u;
+  mi.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, mi.to_bytes()).has_value());
+  auto bad_map = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(bad_map.has_value() && bad_map->comp.r0 == 0u);
+
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, mi.to_bytes()).has_value());
+  auto ok_map = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(ok_map.has_value() && ok_map->comp.status == Status::Ok && ok_map->comp.r0 == 1u);
+
+  // HwMintConfigTrap (kind=4) & TrapQuery & HwOpTrapRead/Write
+  auto ct = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 4u, 0, 0, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  const u64 ctrap_h = ct->comp.r0;
+
+  auto tq = invoke_syscall(k, hw, syscall::kTrapQuery, {ctrap_h, 0, 0, 0, 0, 0});
+  QREQUIRE(tq.has_value() && tq->comp.status == Status::Ok);
+  QEXPECT(tq->comp.r0 == 0u && tq->comp.r1 == 0x0100u && tq->comp.r2 == 0x010Fu);
+
+  // HwOpTrapRead (op=2, rid=0x0102, off=0, width=4)
+  auto cr = invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0102u, 0u, 4u, 0});
+  QREQUIRE(cr.has_value() && cr->comp.status == Status::Ok);
+  QEXPECT(cr->comp.r0 == 0x8086'1234u);
+  // Out-of-range RID fails with OutOfRange
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0200u, 0u, 4u, 0})
+              ->comp.status == Status::OutOfRange);
+
+  // HwMintPortTrap (kind=5, range_index=0) & HwOpTrapRead/Write (op=2 read, op=3 write)
+  auto pt = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 5u, 0u, 0, 0, 0});
+  QREQUIRE(pt.has_value() && pt->comp.status == Status::Ok);
+  const u64 ptrap_h = pt->comp.r0;
+  auto pr = invoke_syscall(k, hw, syscall::kHwOp, {ptrap_h, 2u, 0u, 0x03F8u, 1u, 0});
+  QREQUIRE(pr.has_value() && pr->comp.status == Status::Ok && pr->comp.r0 == 0x03F8u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ptrap_h, 3u, 0u, 0x03F8u, 1u, 0x41u})
+              ->comp.status == Status::Ok);
+}
+
+// ---------------------------------------------------------------------------
+// 4. HwMintStream, DmaAttach/Detach, EntryIoFault Quarantine & Release
+// ---------------------------------------------------------------------------
+QTEST(dma_attach_detach_and_io_fault_quarantine) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  const u64 lease_h = *hold;
+
+  // HwMintStream (kind=3, rid=0x0104)
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+
+  // Create DMA memory (2 pages, RW) and attach to stream at IOVA page 0x10
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {2u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  const u64 mem_h = mem->comp.r0;
+
+  auto att = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem_h, 0u, 0x10u, 2u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(att.has_value() && att->comp.status == Status::Ok);
+  const u64 loan_h = att->comp.r0;
+  QEXPECT(hw.iommu_maps[0u].size() == 2u);
+
+  // Watch stream on WaitSet for stream_fault
+  auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  WatchItem wi{};
+  wi.source = stream_h;
+  wi.key = 0x555u;
+  wi.mask = EventBits::stream_fault().raw;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, wi.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  // Inject IoFault + EntryIoFault -> quarantines stream & wakes WaitSet!
+  hw.io_faults.push_back(IoFault{
+      *SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
+  (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+  QREQUIRE(k.check_invariants().has_value());
+
+  auto sq0 = invoke_syscall(k, hw, syscall::kStreamQuery, {stream_h, 0u, 0, 0, 0, 0});
+  QREQUIRE(sq0.has_value() && sq0->comp.status == Status::Ok);
+  QEXPECT(sq0->comp.r0 == 1u && sq0->comp.r1 == 1u && sq0->comp.r2 == 1u);
+
+  auto sq1 = invoke_syscall(k, hw, syscall::kStreamQuery, {stream_h, 1u, 0, 0, 0, 0});
+  QEXPECT(sq1->comp.r0 == 0x13u && sq1->comp.r1 == 0xDEAD'0000ull);
+
+  auto wv = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, kScratchVa2, 4u, kDeadlinePoll, 0, 0});
+  QREQUIRE(wv.has_value() && wv->comp.status == Status::Ok && wv->comp.r0 == 1u);
+
+  // New DmaAttach while quarantined must fail with Quarantined!
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaAttach,
+                         {stream_h, mem_h, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+              ->comp.status == Status::Quarantined);
+
+  // Release quarantine (HwOp op=1) -> quarantined == 0, then DmaDetach unmaps IOVA!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan_h, 0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(hw.iommu_maps[0u].empty());
+}
+
+// ---------------------------------------------------------------------------
+// 5. HwMintMsi / HwMintWire, EntryLine, WaitSet delivery, and LineAck
+// ---------------------------------------------------------------------------
+QTEST(interrupt_lines_entry_line_and_ack) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  const u64 lease_h = *hold;
+
+  // Mint MSI line (kind=1, index=0) and Level-triggered Wire line (kind=2, wire=20, trigger=1)
+  auto msi = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 1u, 0u, 0, 0, 0});
+  QREQUIRE(msi.has_value() && msi->comp.status == Status::Ok);
+  QEXPECT(msi->comp.r1 == 0xFEE0'0000ull);
+
+  auto wire = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 2u, 20u, 1u, 0, 0});
+  QREQUIRE(wire.has_value() && wire->comp.status == Status::Ok);
+  const u64 wire_h = wire->comp.r0;
+
+  // Watch wire_h in WaitSet
+  auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  WatchItem wi{};
+  wi.source = wire_h;
+  wi.key = 0x999u;
+  wi.mask = EventBits::line().raw;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, wi.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  // Inject EntryLine for slot 1 (wire line) -> masks level line & wakes WaitSet!
+  (void)sim_entry(k, hw, CpuId::boot(), EntryLine{*SlotIdx<LineTag>::from_raw(1u)});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(k.arenas().lines.get_idx(*SlotIdx<LineTag>::from_raw(1u))->masked == true);
+
+  auto wv = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, kScratchVa2, 4u, kDeadlinePoll, 0, 0});
+  QREQUIRE(wv.has_value() && wv->comp.status == Status::Ok && wv->comp.r0 == 1u);
+
+  // LineAck clears pending and unmasks level line!
+  Array<u8, AckItem::kSize> abuf{};
+  write_u64_le(Span<u8>(abuf), 0x08, wire_h);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, abuf).has_value());
+  auto ack = invoke_syscall(k, hw, syscall::kLineAck, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(ack.has_value() && ack->comp.status == Status::Ok && ack->comp.r0 == 1u);
+  QEXPECT(k.arenas().lines.get_idx(*SlotIdx<LineTag>::from_raw(1u))->masked == false);
+  QEXPECT(k.arenas().lines.get_idx(*SlotIdx<LineTag>::from_raw(1u))->pending == false);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Hardware invariants (LeaseMalformed / DmaLoanMismatch) & LeaseEnd cleanup
+// ---------------------------------------------------------------------------
+QTEST(hw_invariants_and_lease_teardown) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 lease_h = lm->comp.r0;
+  auto hold = grant_full_holder(k, hw, lease_h);
+  QREQUIRE(hold.has_value());
+
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0105u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                          {sm->comp.r0, mem->comp.r0, 0u, 0x30u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+
+  // Verify deliberate corruption catches LeaseMalformed and DmaLoanMismatch
+  auto& arenas = const_cast<KernelArenas&>(k.arenas());
+  auto* lr = arenas.leases.get_idx_mut(*SlotIdx<LeaseTag>::from_raw(1u));
+  QREQUIRE(lr != nullptr);
+  lr->children = 99u;
+  auto inv_lm = k.check_invariants();
+  QREQUIRE(!inv_lm.has_value() && inv_lm.error() == InvariantError::LeaseMalformed);
+  lr->children = 0u;
+  QREQUIRE(k.check_invariants().has_value());
+
+  auto* sr = arenas.streams.get_idx_mut(*SlotIdx<StreamTag>::from_raw(0u));
+  QREQUIRE(sr != nullptr);
+  sr->dma_loans = 42u;
+  auto inv_dl = k.check_invariants();
+  QREQUIRE(!inv_dl.has_value() && inv_dl.error() == InvariantError::DmaLoanMismatch);
+  sr->dma_loans = 1u;
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Ending lease with 0 grace immediately tears down stream + DMA loan!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lease_h, 0u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(hw.iommu_maps[0u].empty());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression tests for all 6 reproduced hw bugs + pending IO sync + traps + window reap
+// ---------------------------------------------------------------------------
+QTEST(hw_bugs_regression_and_pending_io_sync) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  auto close_one = [&](u64 hv) -> bool {
+    Array<u8, CloseItem::kSize> cl{};
+    write_u64_le(Span<u8>(cl), 0x08, hv);
+    if (!hw.write_user(root_dom, scratch_ptr, cl).has_value()) return false;
+    auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+    return r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u;
+  };
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 mgr_h = lm->comp.r0;
+
+  // Bug 3: Newly minted child lease handle is manager-only (no Hold/Dma) -> HwMint fails with NoRights!
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {mgr_h, 3u, 0x0101u, 0, 0, 0})
+              ->comp.status == Status::NoRights);
+
+  auto hold = grant_full_holder(k, hw, mgr_h);
+  QREQUIRE(hold.has_value());
+
+  // Bug 5: Sibling overlapping lease rejected with Conflict; quota-0 lease cannot mint anything
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Conflict);
+
+  LeaseSpecWire q0_sw{};
+  q0_sw.rid_lo = 0x0200u;
+  q0_sw.rid_hi = 0x020Fu;
+  q0_sw.flags = LeaseSpecWire::kFlagHasRid;
+  q0_sw.object_quota = 0u;  // 0 means 0, NOT unlimited!
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, q0_sw.to_bytes()).has_value());
+  auto q0_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(q0_lm.has_value() && q0_lm->comp.status == Status::Ok);
+  auto q0_hold = grant_full_holder(k, hw, q0_lm->comp.r0);
+  QREQUIRE(q0_hold.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartMint, {*q0_hold, 0x0201u, 0x1u, 0u, 0, 0})
+              ->comp.status == Status::BudgetExceeded);
+
+  // Bug 6: Unaligned MMIO window rejected with UnalignedAddress
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold, 0u, 0x1000'0100ull, 0x1000ull, 0, 0})
+              ->comp.status == SyscallError{ValidationError::UnalignedAddress}.status());
+
+  // Bug 4 + Window leak: Read-only WindowCap cannot be upgraded to RW via RegionProtect,
+  // and closing WindowCap + unmapping reaps the WindowRecord!
+  auto wm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 0u, 0x1000'0000ull, 0x2000ull, 0, 0});
+  QREQUIRE(wm.has_value() && wm->comp.status == Status::Ok);
+  const u64 win_h = wm->comp.r0;
+  // Attenuate WindowCap to MapRo only
+  const u64 ro_mask = (WindowRights(WindowRight::Copy) | WindowRights(WindowRight::MapRo)).bits;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapAttenuate, {win_h, ro_mask, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadOnly);
+  mi.backing = win_h;
+  mi.pages = 1u;
+  mi.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, mi.to_bytes()).has_value());
+  auto mapped = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(mapped.has_value() && mapped->comp.status == Status::Ok && mapped->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> mi_out{};
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, mi_out).has_value());
+  const u64 mapped_va = read_u64_le(Span<const u8>(mi_out), 0x20);
+
+  // RegionProtect ReadOnly -> ReadWrite MUST fail with WxViolation!
+  RangeItem pi{};
+  pi.prot = static_cast<u8>(PageProt::ReadWrite);
+  pi.va = mapped_va;
+  pi.pages = 1u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pi.to_bytes()).has_value());
+  auto prot_res = invoke_syscall(k, hw, syscall::kRegionProtect, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(prot_res.has_value() && prot_res->comp.r0 == 0u);
+
+  // Close WindowCap while mapped -> WindowRecord stays live; then unmap -> WindowRecord reaped!
+  QREQUIRE(close_one(win_h));
+  QEXPECT(k.arenas().windows.live_count() == 1u);
+  pi.prot = 0u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pi.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kRegionUnmap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})
+               ->comp.r0 == 1u);
+  QEXPECT(k.arenas().windows.live_count() == 0u);
+
+  // PCI config write via trap denied with PolicyDenied
+  auto ct = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 4u, 0, 0, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ct->comp.r0, 3u, 0x0101u, 0x04u, 4u, 0x7u})
+              ->comp.status == Status::PolicyDenied);
+
+  // Bug 1 & Bug 2: DMA loan keeps memory alive after CapClose, AND pending_io_sync keeps frame
+  // pinned until IOMMU invalidate completes! Also test IOVA overlap rejection!
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0106u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  const u64 mem_h = mem->comp.r0;
+  const usize mems_with_dma = k.arenas().memories.live_count();
+  const u32 free_frames_with_dma = k.arenas().frames.free_count();
+
+  auto loan = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem_h, 0u, 0x40u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(loan.has_value() && loan->comp.status == Status::Ok);
+  // Overlapping IOVA on same stream must fail with Conflict!
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaAttach,
+                         {stream_h, mem_h, 0u, 0x40u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+              ->comp.status == Status::Conflict);
+
+  // Close memory handle while DMA loan is active -> memory & frame MUST NOT be freed!
+  QREQUIRE(close_one(mem_h));
+  QEXPECT(k.arenas().memories.live_count() == mems_with_dma);
+  QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma);
+
+  // Detach while IOMMU invalidate is Pending -> memory & frame MUST STILL be pinned!
+  hw.pending_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan->comp.r0, 0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().memories.live_count() == mems_with_dma);
+  QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma);
+
+  // Complete IOMMU invalidate -> next kernel entry sweeps draining loan, freeing memory & frame!
+  hw.pending_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().memories.live_count() == mems_with_dma - 1u);
+  QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma + 1u);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multi-seed hardware capability fuzzer (with pending IO syncs & coverage)
+// ---------------------------------------------------------------------------
+QTEST(hw_caps_seeded_fuzz) {
+  u32 total_leases = 0;
+  u32 total_streams = 0;
+  u32 total_dma_attaches = 0;
+  u32 total_lines = 0;
+  u32 total_io_faults = 0;
+
+  constexpr u32 kSeeds = 8u;
+  constexpr u32 kStepsPerSeed = 150u;
+
+  for (u32 seed = 1u; seed <= kSeeds; ++seed) {
+    HostKernelBacking backing{};
+    SimHw hw(Granule::K4);
+    BootConfig cfg{};
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    QREQUIRE(booted.has_value());
+    Kernel k = move(booted->kernel);
+    const BootHandles h = booted->handles;
+    const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+    install_scratch_pages(hw, root_dom);
+    const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+    u64 rng = 0xA1B2'C3D4'E5F6'0718ull ^ (static_cast<u64>(seed) * 0x9E37'79B9'7F4A'7C15ull);
+    auto next = [&]() -> u64 {
+      rng ^= rng >> 12u;
+      rng ^= rng << 25u;
+      rng ^= rng >> 27u;
+      return rng * 0x2545'F491'4F6C'DD1Dull;
+    };
+
+    struct Pool {
+      Array<u64, 16> items{};
+      usize len{0};
+      void add(u64 v) noexcept {
+        if (v == 0) return;
+        if (len < items.size()) items[len++] = v;
+        else items[v % items.size()] = v;
+      }
+      u64 pick(u64 r) const noexcept { return (len > 0) ? items[r % len] : 0u; }
+      void remove_at(usize idx) noexcept {
+        if (idx < len) { items[idx] = items[len - 1u]; --len; }
+      }
+    };
+
+    Pool mgr_leases{};
+    Pool hold_leases{};
+    Pool streams{};
+    Pool mems{};
+    Pool loans{};
+    Pool lines{};
+    Pool windows{};
+
+    // Create 2 memories up front for DMA
+    for (u32 i = 0; i < 2u; ++i) {
+      if (auto m = invoke_syscall(k, hw, syscall::kMemCreate,
+                                  {2u, static_cast<u64>(PageProt::ReadWrite),
+                                   static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+          m && m->comp.status == Status::Ok) {
+        mems.add(m->comp.r0);
+      }
+    }
+
+    u32 slice_idx = 0;
+    for (u32 step = 0; step < kStepsPerSeed; ++step) {
+      // Toggle pending_io_sync occasionally to stress async IOMMU invalidation draining!
+      hw.pending_io_sync = ((step & 7u) == 3u);
+
+      const u32 op = static_cast<u32>(next() % 14u);
+      switch (op) {
+        case 0:
+        case 1: {  // Mint non-overlapping child lease + grant holder handle
+          if (slice_idx < 12u) {
+            LeaseSpecWire sw{};
+            sw.mmio_base[0] = 0x1000'0000ull + static_cast<u64>(slice_idx) * 0x10000ull;
+            sw.mmio_len[0] = 0x10000ull;
+            sw.rid_lo = static_cast<u16>(0x0100u + slice_idx * 4u);
+            sw.rid_hi = static_cast<u16>(0x0103u + slice_idx * 4u);
+            sw.msi_budget = 4u;
+            sw.object_quota = 12u;
+            sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasWire;
+            sw.wire_lo = static_cast<u16>(16u + slice_idx * 4u);
+            sw.wire_hi = static_cast<u16>(19u + slice_idx * 4u);
+            ++slice_idx;
+            (void)hw.write_user(root_dom, scratch_ptr, sw.to_bytes());
+            if (auto lm = invoke_syscall(k, hw, syscall::kLeaseMint,
+                                         {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+                lm && lm->comp.status == Status::Ok) {
+              mgr_leases.add(lm->comp.r0);
+              ++total_leases;
+              if (auto gh = grant_full_holder(k, hw, lm->comp.r0)) {
+                hold_leases.add(*gh);
+              }
+            }
+          }
+          break;
+        }
+        case 2:
+        case 3: {  // HwMintStream
+          if (hold_leases.len > 0) {
+            const u64 lh = hold_leases.pick(next());
+            auto qr = invoke_syscall(k, hw, syscall::kLeaseQuery, {lh, 2u, 0, 0, 0, 0});
+            if (qr && qr->comp.status == Status::Ok) {
+              if (auto sm = invoke_syscall(k, hw, syscall::kHwMint, {lh, 3u, qr->comp.r0, 0, 0, 0});
+                  sm && sm->comp.status == Status::Ok) {
+                streams.add(sm->comp.r0);
+                ++total_streams;
+              }
+            }
+          }
+          break;
+        }
+        case 4:
+        case 5: {  // DmaAttach
+          if (streams.len > 0 && mems.len > 0) {
+            const u64 sh = streams.pick(next());
+            const u64 mh = mems.pick(next());
+            const u64 iova_pg = 0x10u + (next() % 16u);
+            if (auto da = invoke_syscall(k, hw, syscall::kDmaAttach,
+                                         {sh, mh, 0u, iova_pg, 1u,
+                                          static_cast<u64>(DeviceAccess::ReadWrite)});
+                da && da->comp.status == Status::Ok) {
+              loans.add(da->comp.r0);
+              ++total_dma_attaches;
+            }
+          }
+          break;
+        }
+        case 6: {  // DmaDetach
+          if (loans.len > 0) {
+            const usize idx = next() % loans.len;
+            const u64 lh = loans.items[idx];
+            loans.remove_at(idx);
+            (void)invoke_syscall(k, hw, syscall::kDmaDetach, {lh, 0, 0, 0, 0, 0});
+          }
+          break;
+        }
+        case 7: {  // HwMintWire + EntryLine + LineAck
+          if (hold_leases.len > 0) {
+            const u64 lh = hold_leases.pick(next());
+            auto qw = invoke_syscall(k, hw, syscall::kLeaseQuery, {lh, 7u, 0, 0, 0, 0});
+            if (qw && qw->comp.status == Status::Ok) {
+              if (auto wm = invoke_syscall(k, hw, syscall::kHwMint,
+                                           {lh, 2u, qw->comp.r0, 1u, 0, 0});
+                  wm && wm->comp.status == Status::Ok) {
+                lines.add(wm->comp.r0);
+                ++total_lines;
+              }
+            }
+          }
+          break;
+        }
+        case 8: {  // Inject EntryLine & LineAck
+          if (k.arenas().lines.high_water() > 0) {
+            const u32 li = static_cast<u32>(next() % k.arenas().lines.high_water());
+            (void)sim_entry(k, hw, CpuId::boot(), EntryLine{*SlotIdx<LineTag>::from_raw(li)});
+            QREQUIRE(k.check_invariants().has_value());
+          }
+          if (lines.len > 0) {
+            Array<u8, AckItem::kSize> ab{};
+            write_u64_le(Span<u8>(ab), 0x08, lines.pick(next()));
+            (void)hw.write_user(root_dom, scratch_ptr, ab);
+            (void)invoke_syscall(k, hw, syscall::kLineAck, {kScratchVa, 1u, 0, 0, 0, 0});
+          }
+          break;
+        }
+        case 9: {  // Inject EntryIoFault & optionally release quarantine
+          if (k.arenas().streams.high_water() > 0) {
+            const u32 si = static_cast<u32>(next() % k.arenas().streams.high_water());
+            if (k.arenas().streams.get_idx(*SlotIdx<StreamTag>::from_raw(si)) != nullptr) {
+              hw.io_faults.push_back(IoFault{
+                  *SlotIdx<DeviceCtxTag>::from_raw(si), Iova{0xBEEF'0000ull}, Direction::Read, 1u});
+              (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+              QREQUIRE(k.check_invariants().has_value());
+              ++total_io_faults;
+            }
+          }
+          if (streams.len > 0 && (next() & 1u) == 0u) {
+            (void)invoke_syscall(k, hw, syscall::kHwOp, {streams.pick(next()), 1u, 0, 0, 0, 0});
+          }
+          break;
+        }
+        case 10: {  // HwMintWindow + RegionMap
+          if (hold_leases.len > 0) {
+            const u64 lh = hold_leases.pick(next());
+            auto qm = invoke_syscall(k, hw, syscall::kLeaseQuery, {lh, 1u, 0u, 0, 0, 0});
+            if (qm && qm->comp.status == Status::Ok) {
+              if (auto wm = invoke_syscall(k, hw, syscall::kHwMint,
+                                           {lh, 0u, qm->comp.r0, 0x1000ull, 0, 0});
+                  wm && wm->comp.status == Status::Ok) {
+                windows.add(wm->comp.r0);
+                MapItem mi{};
+                mi.prot = static_cast<u8>(PageProt::ReadOnly);
+                mi.backing = wm->comp.r0;
+                mi.pages = 1u;
+                mi.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+                (void)hw.write_user(root_dom, scratch_ptr, mi.to_bytes());
+                (void)invoke_syscall(k, hw, syscall::kRegionMap,
+                                     {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+              }
+            }
+          }
+          break;
+        }
+        case 11: {  // LeaseEnd on a child lease
+          if (mgr_leases.len > 0) {
+            const usize idx = next() % mgr_leases.len;
+            const u64 lh = mgr_leases.items[idx];
+            mgr_leases.remove_at(idx);
+            (void)invoke_syscall(k, hw, syscall::kLeaseEnd, {lh, 0u, 0, 0, 0, 0});
+          }
+          break;
+        }
+        case 12: {  // Create fresh memory
+          if (auto m = invoke_syscall(k, hw, syscall::kMemCreate,
+                                      {1u, static_cast<u64>(PageProt::ReadWrite),
+                                       static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+              m && m->comp.status == Status::Ok) {
+            mems.add(m->comp.r0);
+          }
+          break;
+        }
+        default: {  // TimeNow (sweeps draining frames & draining DMA loans!)
+          (void)invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0});
+          break;
+        }
+      }
+      QREQUIRE(k.check_invariants().has_value());
+    }
+  }
+
+  QEXPECT(total_leases >= 8u);
+  QEXPECT(total_streams >= 8u);
+  QEXPECT(total_dma_attaches >= 10u);
+  QEXPECT(total_lines >= 8u);
+  QEXPECT(total_io_faults >= 4u);
+}
+
+QTEST_MAIN("hw_caps")
