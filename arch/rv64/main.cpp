@@ -10,6 +10,7 @@ import quark.core;
 
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
+#include "kernel_wx.hpp"
 
 namespace {
 
@@ -27,6 +28,12 @@ static_assert(offsetof(Rv64FpState, fcsr) == 256);
 static_assert(sizeof(Rv64FpState) == 264);
 static_assert(offsetof(Rv64TrapResult, scause) == 0);
 static_assert(offsetof(Rv64TrapResult, stval) == 8);
+static_assert(offsetof(WxProbeTrap, active) == 0);
+static_assert(offsetof(WxProbeTrap, resume_pc) == 8);
+static_assert(offsetof(WxProbeTrap, fired) == 16);
+static_assert(offsetof(WxProbeTrap, code) == 24);
+static_assert(offsetof(WxProbeTrap, addr) == 32);
+static_assert(offsetof(WxProbeTrap, err) == 40);
 
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
@@ -82,6 +89,16 @@ constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 1
 alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
 alignas(4096) u64 g_pt_pool[kMaxPtPages][512]{};
 alignas(4096) u8 g_boot_scratch_page[kPageSize]{};
+
+// Strict W^X Sv39 kernel page tables (first 8 MiB at 4 KiB granularity + 2 MiB RW+NX up to 128 MiB)
+constexpr u64 kRv64RamBase = 0x8000'0000ull;
+alignas(4096) u64 g_kern_l2[512]{};
+alignas(4096) u64 g_kern_l1[512]{};
+alignas(4096) u64 g_kern_l0[kWxFine2mCount][512]{};
+
+// Hardware W^X fault probe targets (.rodata and .data containing valid `ret`)
+const u64 g_wx_rodata_probe = 0x5155'4152'4B57'5832ull;
+u32 g_wx_data_exec_probe = 0x0000'8067u;  // RV64 `jalr x0, ra, 0` (`ret`) in .data
 
 // ---------------------------------------------------------------------------
 // Real RISC-V 64 HwDevice (Sv39 3-level 4 KiB MMU, U-mode TrapFrames+FP, Sstc)
@@ -250,8 +267,8 @@ struct Rv64Hw {
     if (space.index() >= kMaxDomains) return Unexpected{ResourceError::ArenaExhausted};
     u64* l2 = alloc_pt();
     if (l2 == nullptr) return Unexpected{ResourceError::ArenaExhausted};
-    l2[0] = boot_l2_table[0];  // MMIO (U=0, G=1)
-    l2[2] = boot_l2_table[2];  // Kernel RAM (U=0, G=1)
+    l2[0] = g_kern_l2[0];  // MMIO (U=0, X=0, G=1)
+    l2[2] = g_kern_l2[2];  // Hardened W^X Kernel RAM tree (U=0, G=1)
     domain_l2[space.index()] = l2;
     return {};
   }
@@ -569,7 +586,103 @@ static_assert(HwDevice<Rv64Hw>, "Rv64Hw must satisfy quark::core::HwDevice");
 
 constinit Rv64Hw g_hw{};
 
+KernelWxLayout make_rv64_wx_layout() noexcept {
+  KernelWxLayout l{};
+  l.ram_base = kRv64RamBase;
+  l.ram_bytes = kWxDefaultRamBytes;
+  l.fine_2m_count = kWxFine2mCount;
+  l.text_start = reinterpret_cast<u64>(__text_start);
+  l.text_end = reinterpret_cast<u64>(__text_end);
+  l.rodata_start = reinterpret_cast<u64>(__rodata_start);
+  l.rodata_end = reinterpret_cast<u64>(__rodata_end);
+  l.ro_after_init_start = reinterpret_cast<u64>(__ro_after_init_start);
+  l.ro_after_init_end = reinterpret_cast<u64>(__ro_after_init_end);
+  l.rw_start = reinterpret_cast<u64>(__rw_start);
+  l.rw_end = reinterpret_cast<u64>(__rw_end);
+  l.guard_pages[0] = reinterpret_cast<u64>(__stack_guard);
+  l.guard_page_count = 1;
+  return l;
+}
+
+bool verify_rv64_root_l2() noexcept {
+  const u64 mmio = g_kern_l2[0];
+  if ((mmio & (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW)) !=
+          (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW) ||
+      (mmio & (Rv64KernelWxTraits::kU | Rv64KernelWxTraits::kX)) != 0u) {
+    return false;
+  }
+  if (!Rv64KernelWxTraits::is_valid_dir(g_kern_l2[2], true) ||
+      Rv64KernelWxTraits::dir_target_pa(g_kern_l2[2]) != reinterpret_cast<u64>(g_kern_l1)) {
+    return false;
+  }
+  for (usize i = 0; i < 512; ++i) {
+    if (i == 0u || i == 2u) continue;
+    if (g_kern_l2[i] != 0u) return false;
+  }
+  return true;
+}
+
+bool init_and_verify_kernel_wx() noexcept {
+  const KernelWxLayout layout = make_rv64_wx_layout();
+  if (!build_kernel_wx_tables<Rv64KernelWxTraits>(layout, g_kern_l1, g_kern_l0)) return false;
+
+  g_kern_l2[0] = boot_l2_table[0];  // 0x0000'0000..0x3FFF'FFFF: MMIO RW+NX, U=0, G=1
+  g_kern_l2[2] = Rv64KernelWxTraits::encode_fine_dir(reinterpret_cast<u64>(g_kern_l1), true);
+
+  // Verify the entire page table BEFORE switching satp!
+  if (!verify_rv64_root_l2() ||
+      !verify_kernel_wx_tables<Rv64KernelWxTraits>(layout, g_kern_l1, g_kern_l0)) {
+    return false;
+  }
+
+  // Zero .bss.ro_after_init and publish rv64_kernel_satp BEFORE the switch makes it RO+NX
+  for (u8* p = __ro_after_init_start; p < __ro_after_init_end; ++p) *p = 0u;
+  rv64_kernel_satp = Rv64Hw::kSatpSv39 | (reinterpret_cast<u64>(g_kern_l2) >> 12u);
+  if (rv64_kernel_satp == 0u) return false;
+
+  rv64_fence_i();
+  rv64_switch_kernel_satp(rv64_kernel_satp);
+  return rv64_read_satp() == rv64_kernel_satp;
+}
+
+bool run_kernel_wx_probes() noexcept {
+  // Probe 1: Writing to .rodata MUST take Store/AMO Page Fault (scause=15)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_rodata_probe);
+    rv64_wx_probe_write(va, &st);
+    if (st.fired != 1u || st.code != 15u || st.addr != va) return false;
+  }
+  // Probe 2: Executing code in .data MUST take Instruction Page Fault (scause=12)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_data_exec_probe);
+    rv64_wx_probe_exec(va, &st);
+    if (st.fired != 1u || st.code != 12u || st.addr != va) return false;
+  }
+  // Probe 3: Writing to .bss.ro_after_init (rv64_kernel_satp) MUST take Store Page Fault (15)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&rv64_kernel_satp);
+    rv64_wx_probe_write(va, &st);
+    if (st.fired != 1u || st.code != 15u || st.addr != va) return false;
+  }
+  // Probe 4: Reading from unmapped __stack_guard MUST take Load Page Fault (scause=13)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(__stack_guard);
+    rv64_wx_probe_read(va, &st);
+    if (st.fired != 1u || st.code != 13u || st.addr != va) return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+extern "C" {
+__attribute__((section(".bss.ro_after_init"))) uint64_t rv64_kernel_satp;
+WxProbeTrap* rv64_wx_probe_ptr = nullptr;
+}
 
 extern "C" [[noreturn]] void rv64_s_panic(uint64_t scause, uint64_t sepc, uint64_t stval) {
   arch_console_write("QUARK-RV64 S-MODE UNEXPECTED EXCEPTION SCAUSE=");
@@ -585,6 +698,16 @@ extern "C" [[noreturn]] void rv64_s_panic(uint64_t scause, uint64_t sepc, uint64
 extern "C" [[noreturn]] void kmain(void) {
   BareMetalConsole console{};
   rv64_install_vectors();
+  if (!init_and_verify_kernel_wx()) {
+    console.console_write("QUARK-RV64 KERNEL W^X FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-RV64 KERNEL W^X OK\n");
+  if (!run_kernel_wx_probes()) {
+    console.console_write("QUARK-RV64 KERNEL W^X PROBE FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-RV64 KERNEL W^X PROBE OK\n");
   rv64_timer_disable();
   g_hw.asid_mask = static_cast<u16>(rv64_probe_asid_mask());
 
@@ -665,6 +788,10 @@ extern "C" [[noreturn]] void kmain(void) {
         g_hw.completion_pending[tidx.index()] = false;
       }
 
+      if (rv64_kernel_satp == 0u) {
+        console.console_write("QUARK-RV64 UMODE FAIL (kernel satp unset)\n");
+        break;
+      }
       Rv64TrapResult tr{};
       rv64_enter_umode(tf, *satp_val, &tr);
 

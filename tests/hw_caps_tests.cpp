@@ -1447,4 +1447,80 @@ QTEST(part_revoke_with_live_dma_loans) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// 20. Regression: ReleaseQuarantine must not reuse stale flush token after DmaDetach
+// ---------------------------------------------------------------------------
+QTEST(release_quarantine_does_not_reuse_stale_flush_after_detach) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  auto l2 = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem->comp.r0, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(l2.has_value() && l2->comp.status == Status::Ok);
+
+  // 1. Quarantine stream via IO fault. First ReleaseQuarantine starts flush T1 (Pending for 1 poll).
+  hw.io_faults.push_back(
+      IoFault{*SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
+  (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+  QEXPECT(hw.iommu_blocked[0u]);
+
+  hw.io_sync_pending_polls = 1u;
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  const u64 seq_after_t1 = hw.next_io_sync_seq;
+
+  // 2. While T1 is pending, DmaDetach(L2) unmaps L2's pages and its flush T2 fails -> L2 sync_failed!
+  hw.io_sync_pending_polls = 0u;
+  hw.fail_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {l2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(hw.iommu_blocked[0u]);
+
+  // 3. Even though T1 would now report Done if reused, ReleaseQuarantine MUST NOT reuse T1!
+  //    With fail_io_sync still true, a fresh flush T3 must be issued and fail -> Busy, L2 still pinned,
+  //    and device MUST remain blocked in the IOMMU!
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(hw.next_io_sync_seq > seq_after_t1 + 1u);  // T2 + T3 both issued
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(hw.iommu_blocked[0u]);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // 4. Now even with a fresh Pending flush T4 (1 poll), L2 stays pinned until T4 completes!
+  hw.fail_io_sync = false;
+  hw.io_sync_pending_polls = 1u;
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(hw.iommu_blocked[0u]);
+
+  // 5. T4 finishes on next poll (via TimeNow drain sweep), then ReleaseQuarantine unblocks device!
+  hw.io_sync_pending_polls = 0u;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(!hw.iommu_blocked[0u]);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST_MAIN("hw_caps")

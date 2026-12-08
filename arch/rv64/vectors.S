@@ -102,6 +102,89 @@ rv64_wfi:
     .size rv64_wfi, . - rv64_wfi
 
 // ---------------------------------------------------------------------------
+// rv64_switch_kernel_satp(uint64_t satp_val)
+// Switches satp to the strict W^X kernel Sv39 root and evicts all stale TLB
+// entries (including G=1 entries from boot_l2_table).
+// ---------------------------------------------------------------------------
+    .global rv64_switch_kernel_satp
+    .type rv64_switch_kernel_satp, %function
+rv64_switch_kernel_satp:
+    sfence.vma zero, zero
+    csrw satp, a0
+    sfence.vma zero, zero
+    ret
+    .size rv64_switch_kernel_satp, . - rv64_switch_kernel_satp
+
+    .global rv64_read_satp
+    .type rv64_read_satp, %function
+rv64_read_satp:
+    csrr a0, satp
+    ret
+    .size rv64_read_satp, . - rv64_read_satp
+
+// ---------------------------------------------------------------------------
+// Boot-time hardware W^X fault probes (write / read / exec)
+// ---------------------------------------------------------------------------
+    .global rv64_wx_probe_write
+    .type rv64_wx_probe_write, %function
+rv64_wx_probe_write:
+    la   t2, rv64_wx_probe_ptr
+    sd   a1, 0(t2)
+    sd   zero, 16(a1)          // fired = 0
+    la   t3, .Lrv64_write_done
+    sd   t3, 8(a1)             // resume_pc
+    li   t3, 1
+    sd   t3, 0(a1)             // active = 1
+    sd   zero, 0(a0)           // MUST take S-mode Store Page Fault (scause=15)!
+.Lrv64_write_done:
+    sd   zero, 0(a1)
+    la   t2, rv64_wx_probe_ptr
+    sd   zero, 0(t2)
+    ret
+    .size rv64_wx_probe_write, . - rv64_wx_probe_write
+
+    .global rv64_wx_probe_read
+    .type rv64_wx_probe_read, %function
+rv64_wx_probe_read:
+    la   t2, rv64_wx_probe_ptr
+    sd   a1, 0(t2)
+    sd   zero, 16(a1)          // fired = 0
+    la   t3, .Lrv64_read_done
+    sd   t3, 8(a1)             // resume_pc
+    li   t3, 1
+    sd   t3, 0(a1)             // active = 1
+    ld   t4, 0(a0)             // MUST take S-mode Load Page Fault (scause=13)!
+.Lrv64_read_done:
+    sd   zero, 0(a1)
+    la   t2, rv64_wx_probe_ptr
+    sd   zero, 0(t2)
+    ret
+    .size rv64_wx_probe_read, . - rv64_wx_probe_read
+
+    .global rv64_wx_probe_exec
+    .type rv64_wx_probe_exec, %function
+rv64_wx_probe_exec:
+    addi sp, sp, -16
+    sd   ra, 0(sp)
+    la   t2, rv64_wx_probe_ptr
+    sd   a1, 0(t2)
+    sd   zero, 16(a1)          // fired = 0
+    la   t3, .Lrv64_exec_done
+    sd   t3, 8(a1)             // resume_pc
+    li   t3, 1
+    sd   t3, 0(a1)             // active = 1
+    jalr ra, a0, 0             // MUST take S-mode Instruction Page Fault (scause=12)!
+.Lrv64_exec_done:
+    la   t2, rv64_wx_probe_ptr
+    ld   a1, 0(t2)
+    sd   zero, 0(a1)
+    sd   zero, 0(t2)
+    ld   ra, 0(sp)
+    addi sp, sp, 16
+    ret
+    .size rv64_wx_probe_exec, . - rv64_wx_probe_exec
+
+// ---------------------------------------------------------------------------
 // void rv64_enter_umode(Rv64TrapFrame* tf, uint64_t satp_val, Rv64TrapResult* out)
 // Saves S-mode callee-saved regs + (tf, out) on kernel SP, sets sscratch = kernel SP,
 // switches satp, restores U-mode FP + GPRs + sepc + sstatus, and srets to U-mode.
@@ -318,13 +401,12 @@ rv64_trap_entry:
     frcsr t2
     sd   t2,  256(t1)
 
-    // Restore kernel boot_l2_table (ASID 0) into satp so S-mode never runs on a user
-    // domain's root page table that space_retire() might subsequently free and zero!
-    la   t1, boot_l2_table
-    srli t1, t1, 12
-    li   t2, 8
-    slli t2, t2, 60
-    or   t1, t1, t2
+    // Restore hardened W^X kernel root page table (ASID 0) into satp so S-mode never runs on a
+    // user domain's root page table that space_retire() might subsequently free and zero!
+    // Panic loudly if rv64_kernel_satp were ever 0 instead of silently disabling paging.
+    la   t1, rv64_kernel_satp
+    ld   t1, 0(t1)
+    beqz t1, .Ls_real_panic
     csrw satp, t1
 
     // Fill *out (at 128(sp)) with {scause, stval}
@@ -355,6 +437,24 @@ rv64_trap_entry:
 
 .Ls_unexpected_trap:
     csrrw sp, sscratch, sp
+    // If a boot-time W^X probe expects this S-mode fault, capture scause/stval & resume.
+    la   t0, rv64_wx_probe_ptr
+    ld   t0, 0(t0)
+    beqz t0, .Ls_real_panic
+    ld   t1, 0(t0)
+    beqz t1, .Ls_real_panic
+    sd   zero, 0(t0)           // active = 0
+    li   t1, 1
+    sd   t1, 16(t0)            // fired = 1
+    csrr t1, scause
+    sd   t1, 24(t0)            // code = scause
+    csrr t1, stval
+    sd   t1, 32(t0)            // addr = stval
+    sd   zero, 40(t0)          // err = 0
+    ld   t1, 8(t0)             // resume_pc
+    csrw sepc, t1
+    sret
+.Ls_real_panic:
     csrr a0, scause
     csrr a1, sepc
     csrr a2, stval

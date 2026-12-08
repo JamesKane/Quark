@@ -10,6 +10,7 @@ import quark.core;
 
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
+#include "kernel_wx.hpp"
 
 namespace {
 
@@ -33,6 +34,12 @@ static_assert(offsetof(Amd64TrapResult, kind) == 0);
 static_assert(offsetof(Amd64TrapResult, vec) == 8);
 static_assert(offsetof(Amd64TrapResult, err) == 16);
 static_assert(offsetof(Amd64TrapResult, cr2) == 24);
+static_assert(offsetof(WxProbeTrap, active) == 0);
+static_assert(offsetof(WxProbeTrap, resume_pc) == 8);
+static_assert(offsetof(WxProbeTrap, fired) == 16);
+static_assert(offsetof(WxProbeTrap, code) == 24);
+static_assert(offsetof(WxProbeTrap, addr) == 32);
+static_assert(offsetof(WxProbeTrap, err) == 40);
 
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
@@ -163,6 +170,16 @@ constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 1
 alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
 alignas(4096) u64 g_pt_pool[kMaxPtPages][512]{};
 alignas(4096) u8 g_boot_scratch_page[kPageSize]{};
+
+// Strict W^X 4-level kernel page tables (first 8 MiB at 4 KiB granularity + 2 MiB RW+NX up to 128 MiB)
+alignas(4096) u64 g_kern_pml4[512]{};
+alignas(4096) u64 g_kern_pdpt[512]{};
+alignas(4096) u64 g_kern_pd[512]{};
+alignas(4096) u64 g_kern_pt[kWxFine2mCount][512]{};
+
+// Hardware W^X fault probe targets (.rodata and .data containing valid `ret`)
+const u64 g_wx_rodata_probe = 0x5155'4152'4B57'5833ull;
+u8 g_wx_data_exec_probe = 0xC3u;  // x86-64 `ret` instruction in .data
 
 // ---------------------------------------------------------------------------
 // Real x86-64 HwDevice (4-level 4 KiB paging, Ring 3 TrapFrames+FXSAVE, LAPIC)
@@ -356,9 +373,9 @@ struct Amd64Hw {
       free_pt(pml4);
       return Unexpected{ResourceError::ArenaExhausted};
     }
-    // Copy kernel RAM and LAPIC MMIO unchanged from boot_pdpt (U=0)
-    pdpt0[kReservedPdptRam] = boot_pdpt[kReservedPdptRam];
-    pdpt0[kReservedPdptMmio] = boot_pdpt[kReservedPdptMmio];
+    // Share hardened W^X kernel RAM tree and LAPIC MMIO (U=0)
+    pdpt0[kReservedPdptRam] = g_kern_pdpt[kReservedPdptRam];
+    pdpt0[kReservedPdptMmio] = g_kern_pdpt[kReservedPdptMmio];
     pml4[0] = (reinterpret_cast<u64>(pdpt0) & kPteAddrMask) | kPteP | kPteW | kPteU;
     domain_pml4[space.index()] = pml4;
     return {};
@@ -371,7 +388,7 @@ struct Amd64Hw {
         if ((pml4[i4] & kPteP) == 0u || (pml4[i4] & kPtePs) != 0u) continue;
         auto* pdpt = reinterpret_cast<u64*>(pml4[i4] & kPteAddrMask);
         for (usize i3 = 0; i3 < 512; ++i3) {
-          if (is_reserved_kernel_pdpt(i4, i3)) continue;  // Shared boot_pd / boot_pd_mmio
+          if (is_reserved_kernel_pdpt(i4, i3)) continue;  // Shared kernel PD / MMIO PD
           if ((pdpt[i3] & kPteP) == 0u || (pdpt[i3] & kPtePs) != 0u) continue;
           auto* pd = reinterpret_cast<u64*>(pdpt[i3] & kPteAddrMask);
           for (usize i2 = 0; i2 < 512; ++i2) {
@@ -631,7 +648,7 @@ struct Amd64Hw {
     Amd64TrapFrame tmp = trap_frames[thr.index()];
     auto* dst = reinterpret_cast<u8*>(&tmp);
     for (usize i = 0; i < need; ++i) dst[i] = src[i];
-    if (tmp.rip >= kAmd64VaLimit || tmp.rsp > kAmd64VaLimit || tmp.fs_base >= kAmd64VaLimit) {
+    if (tmp.rip >= kAmd64VaLimit || tmp.rsp >= kAmd64VaLimit || tmp.fs_base >= kAmd64VaLimit) {
       return Unexpected{ValidationError::InvalidRange};
     }
     tmp.rflags = (tmp.rflags & kUserRflagsMask) | kUserRflagsBase;
@@ -695,7 +712,141 @@ static_assert(HwDevice<Amd64Hw>, "Amd64Hw must satisfy quark::core::HwDevice");
 
 constinit Amd64Hw g_hw{};
 
+KernelWxLayout make_amd64_wx_layout() noexcept {
+  KernelWxLayout l{};
+  l.ram_base = 0ull;
+  l.ram_bytes = kWxDefaultRamBytes;
+  l.fine_2m_count = kWxFine2mCount;
+  l.text_start = reinterpret_cast<u64>(__text_start);
+  l.text_end = reinterpret_cast<u64>(__text_end);
+  l.rodata_start = reinterpret_cast<u64>(__rodata_start);
+  l.rodata_end = reinterpret_cast<u64>(__rodata_end);
+  l.ro_after_init_start = reinterpret_cast<u64>(__ro_after_init_start);
+  l.ro_after_init_end = reinterpret_cast<u64>(__ro_after_init_end);
+  l.rw_start = reinterpret_cast<u64>(__rw_start);
+  l.rw_end = reinterpret_cast<u64>(__rw_end);
+  l.guard_pages[0] = 0ull;                                   // NULL guard page
+  l.guard_pages[1] = reinterpret_cast<u64>(__stack_guard);   // Kernel stack guard
+  l.guard_pages[2] = reinterpret_cast<u64>(amd64_ist1_guard);
+  l.guard_pages[3] = reinterpret_cast<u64>(amd64_ist2_guard);
+  l.guard_pages[4] = reinterpret_cast<u64>(amd64_ist3_guard);
+  l.guard_page_count = 5;
+  return l;
+}
+
+bool verify_amd64_root_tables() noexcept {
+  if (!Amd64KernelWxTraits::is_valid_dir(g_kern_pml4[0], true) ||
+      Amd64KernelWxTraits::dir_target_pa(g_kern_pml4[0]) != reinterpret_cast<u64>(g_kern_pdpt)) {
+    return false;
+  }
+  for (usize i = 1; i < 512; ++i) {
+    if (g_kern_pml4[i] != 0u) return false;
+  }
+  for (usize i = 0; i < 512; ++i) {
+    if (i == kReservedPdptRam) {
+      if (!Amd64KernelWxTraits::is_valid_dir(g_kern_pdpt[i], true) ||
+          Amd64KernelWxTraits::dir_target_pa(g_kern_pdpt[i]) != reinterpret_cast<u64>(g_kern_pd)) {
+        return false;
+      }
+    } else if (i == kReservedPdptMmio) {
+      if (!Amd64KernelWxTraits::is_valid_dir(g_kern_pdpt[i], false)) return false;
+    } else if (g_kern_pdpt[i] != 0u) {
+      return false;
+    }
+  }
+  const auto* mmio_pd = reinterpret_cast<const u64*>(
+      Amd64KernelWxTraits::dir_target_pa(g_kern_pdpt[kReservedPdptMmio]));
+  for (usize i = 0; i < 512; ++i) {
+    if ((mmio_pd[i] & Amd64KernelWxTraits::kP) == 0u) continue;
+    if ((mmio_pd[i] & Amd64KernelWxTraits::kU) != 0u ||
+        (mmio_pd[i] & Amd64KernelWxTraits::kNx) == 0u) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool init_and_verify_kernel_wx() noexcept {
+  const KernelWxLayout layout = make_amd64_wx_layout();
+  if (!build_kernel_wx_tables<Amd64KernelWxTraits>(layout, g_kern_pd, g_kern_pt)) return false;
+
+  g_kern_pdpt[kReservedPdptRam] =
+      Amd64KernelWxTraits::encode_fine_dir(reinterpret_cast<u64>(g_kern_pd), true);
+  g_kern_pdpt[kReservedPdptMmio] = boot_pdpt[kReservedPdptMmio];
+  g_kern_pml4[0] =
+      Amd64KernelWxTraits::encode_fine_dir(reinterpret_cast<u64>(g_kern_pdpt), true);
+
+  // Verify the entire page table BEFORE switching CR3!
+  if (!verify_amd64_root_tables() ||
+      !verify_kernel_wx_tables<Amd64KernelWxTraits>(layout, g_kern_pd, g_kern_pt)) {
+    return false;
+  }
+
+  // Zero .bss.ro_after_init and publish amd64_kernel_cr3 BEFORE the switch makes it RO+NX
+  for (u8* p = __ro_after_init_start; p < __ro_after_init_end; ++p) *p = 0u;
+  amd64_kernel_cr3 = reinterpret_cast<u64>(g_kern_pml4) & Amd64KernelWxTraits::kAddrMask;
+  if (amd64_kernel_cr3 == 0u) return false;
+
+  amd64_switch_kernel_cr3(amd64_kernel_cr3);
+
+  // Verify hardware CR0.WP (bit 16), EFER.NXE (bit 11), and active CR3
+  if ((amd64_read_cr0() & (1ull << 16u)) == 0u) return false;
+  if ((amd64_read_efer() & (1ull << 11u)) == 0u) return false;
+  return amd64_read_cr3() == amd64_kernel_cr3;
+}
+
+bool run_kernel_wx_probes() noexcept {
+  // #PF error code bits: bit 0 = P, bit 1 = W/R, bit 2 = U/S, bit 4 = I/D (fetch)
+  constexpr u64 kPfMask = 0x17ull;
+  // Probe 1: Writing to .rodata MUST take Ring 0 #PF (P=1, W=1, U=0, I/D=0 -> 0x03)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_rodata_probe);
+    amd64_wx_probe_write(va, &st);
+    if (st.fired != 1u || st.code != 14u || st.addr != va || (st.err & kPfMask) != 0x03u) {
+      return false;
+    }
+  }
+  // Probe 2: Executing code in .data MUST take Ring 0 #PF (P=1, W=0, U=0, I/D=1 -> 0x11)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_data_exec_probe);
+    amd64_wx_probe_exec(va, &st);
+    if (st.fired != 1u || st.code != 14u || st.addr != va || (st.err & kPfMask) != 0x11u) {
+      return false;
+    }
+  }
+  // Probe 3: Writing to .bss.ro_after_init (amd64_kernel_cr3) MUST take Ring 0 #PF (0x03)
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&amd64_kernel_cr3);
+    amd64_wx_probe_write(va, &st);
+    if (st.fired != 1u || st.code != 14u || st.addr != va || (st.err & kPfMask) != 0x03u) {
+      return false;
+    }
+  }
+  // Probe 4: Reading unmapped guard pages (NULL, kernel stack guard, IST1 guard) -> #PF (P=0)
+  const u64 guard_addrs[3] = {
+      0ull,
+      reinterpret_cast<u64>(__stack_guard),
+      reinterpret_cast<u64>(amd64_ist1_guard),
+  };
+  for (u64 va : guard_addrs) {
+    WxProbeTrap st{};
+    amd64_wx_probe_read(va, &st);
+    if (st.fired != 1u || st.code != 14u || st.addr != va || (st.err & kPfMask) != 0x00u) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+extern "C" {
+__attribute__((section(".bss.ro_after_init"))) uint64_t amd64_kernel_cr3;
+WxProbeTrap* amd64_wx_probe_ptr = nullptr;
+}
 
 extern "C" [[noreturn]] void amd64_ring0_panic(
     uint64_t vec, uint64_t err, uint64_t rip, uint64_t cr2) {
@@ -714,6 +865,16 @@ extern "C" [[noreturn]] void amd64_ring0_panic(
 extern "C" [[noreturn]] void kmain(void) {
   BareMetalConsole console{};
   amd64_init_cpu_tables();
+  if (!init_and_verify_kernel_wx()) {
+    console.console_write("QUARK-AMD64 KERNEL W^X FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-AMD64 KERNEL W^X OK\n");
+  if (!run_kernel_wx_probes()) {
+    console.console_write("QUARK-AMD64 KERNEL W^X PROBE FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-AMD64 KERNEL W^X PROBE OK\n");
   const ClockCalibration cal = lapic_init_and_calibrate();
   g_hw.boot_tsc = cal.boot_tsc;
   g_hw.tsc_per_ms = cal.tsc_per_ms;
@@ -800,6 +961,10 @@ extern "C" [[noreturn]] void kmain(void) {
         continue;
       }
 
+      if (amd64_kernel_cr3 == 0u) {
+        console.console_write("QUARK-AMD64 RING3 FAIL (kernel cr3 unset)\n");
+        break;
+      }
       Amd64TrapResult tr{};
       amd64_enter_ring3(tf, *cr3_val, &tr);
 

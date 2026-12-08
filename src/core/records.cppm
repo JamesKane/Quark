@@ -641,6 +641,12 @@ struct LineRecord {
   constexpr bool operator==(const LineRecord&) const noexcept = default;
 };
 
+struct PendingReleaseSync {
+  IoSyncToken token;
+  u64 unmap_epoch{0};
+  constexpr bool operator==(const PendingReleaseSync&) const noexcept = default;
+};
+
 struct StreamRecord {
   SlotIdx<LeaseTag> lease;
   GenId<DomainTag> owner;
@@ -653,7 +659,8 @@ struct StreamRecord {
   u64 last_fault_iova{0};
   u32 dma_loans{0};
   u32 handle_refs{0};
-  qstd::Optional<IoSyncToken> pending_release_sync{};
+  u64 unmap_epoch{0};
+  qstd::Optional<PendingReleaseSync> pending_release_sync{};
   constexpr bool operator==(const StreamRecord&) const noexcept = default;
 };
 

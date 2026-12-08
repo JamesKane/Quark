@@ -19,18 +19,6 @@ cpu_local:
 tss64:
     .skip 104
 
-    // Dedicated IST1..3 stacks (4 KiB each) for NMI (vec 2), #DF (vec 8), #MC (vec 18)
-    .balign 16
-ist1_stack_bottom:
-    .skip 4096
-ist1_stack_top:
-ist2_stack_bottom:
-    .skip 4096
-ist2_stack_top:
-ist3_stack_bottom:
-    .skip 4096
-ist3_stack_top:
-
     .balign 16
 gdt64:
     .skip 64                   // 8 slots (0x00..0x3F): null, kcs, kds, ucs32, uds, ucs64, tss(16B)
@@ -38,6 +26,28 @@ gdt64:
     .balign 16
 idt64:
     .skip 256 * 16             // 256 16-byte interrupt gates
+
+    // Dedicated IST1..3 stacks (4 KiB each) with an unmapped 4 KiB guard page directly below each!
+    .section .bss.ist_stacks, "aw", @nobits
+    .balign 4096
+    .global amd64_ist1_guard
+amd64_ist1_guard:
+    .skip 4096
+ist1_stack_bottom:
+    .skip 4096
+ist1_stack_top:
+    .global amd64_ist2_guard
+amd64_ist2_guard:
+    .skip 4096
+ist2_stack_bottom:
+    .skip 4096
+ist2_stack_top:
+    .global amd64_ist3_guard
+amd64_ist3_guard:
+    .skip 4096
+ist3_stack_bottom:
+    .skip 4096
+ist3_stack_top:
 
     .section .text.vectors, "ax"
 
@@ -132,8 +142,10 @@ amd64_init_cpu_tables:
     jnz  .Linstall_stubs
 
     // Assign dedicated IST1..3 to NMI (vec 2), #DF (vec 8), #MC (vec 18)
+    // and set DPL=3 (type 0xEE) on #BP (vec 3) so Ring 3 int3 delivers Breakpoint instead of #GP.
     leaq idt64(%rip), %rdi
     movb $1, (2 * 16 + 4)(%rdi)
+    movb $0xEE, (3 * 16 + 5)(%rdi)
     movb $2, (8 * 16 + 4)(%rdi)
     movb $3, (18 * 16 + 4)(%rdi)
 
@@ -217,6 +229,102 @@ amd64_flush_tlb:
     movq %rax, %cr3
     ret
     .size amd64_flush_tlb, . - amd64_flush_tlb
+
+// ---------------------------------------------------------------------------
+// amd64_switch_kernel_cr3(uint64_t cr3_val)
+// Toggles CR4.PGE (bit 7) across the CR3 load so all stale G=1 RWX boot TLB
+// entries are guaranteed invalidated before Ring 0 runs on the W^X tables.
+// ---------------------------------------------------------------------------
+    .global amd64_switch_kernel_cr3
+    .type amd64_switch_kernel_cr3, %function
+amd64_switch_kernel_cr3:
+    movq %cr4, %rax
+    movq %rax, %rcx
+    andq $~(1 << 7), %rcx               // Clear CR4.PGE -> flushes global TLB entries
+    movq %rcx, %cr4
+    movq %rdi, %cr3
+    movq %rax, %cr4                     // Restore CR4.PGE
+    ret
+    .size amd64_switch_kernel_cr3, . - amd64_switch_kernel_cr3
+
+    .global amd64_read_cr0
+    .type amd64_read_cr0, %function
+amd64_read_cr0:
+    movq %cr0, %rax
+    ret
+    .size amd64_read_cr0, . - amd64_read_cr0
+
+    .global amd64_read_cr3
+    .type amd64_read_cr3, %function
+amd64_read_cr3:
+    movq %cr3, %rax
+    ret
+    .size amd64_read_cr3, . - amd64_read_cr3
+
+    .global amd64_read_efer
+    .type amd64_read_efer, %function
+amd64_read_efer:
+    movl $0xC0000080, %ecx
+    rdmsr
+    shlq $32, %rdx
+    orq  %rdx, %rax
+    ret
+    .size amd64_read_efer, . - amd64_read_efer
+
+// ---------------------------------------------------------------------------
+// Boot-time hardware W^X fault probes (write / read / exec)
+// ---------------------------------------------------------------------------
+    .global amd64_wx_probe_write
+    .type amd64_wx_probe_write, %function
+amd64_wx_probe_write:
+    movq %rsi, amd64_wx_probe_ptr(%rip)
+    movq $0, 16(%rsi)                   // fired = 0
+    leaq .Lamd64_write_done(%rip), %rax
+    movq %rax, 8(%rsi)                  // resume_pc
+    movq $1, 0(%rsi)                    // active = 1
+    movq $0, (%rdi)                     // MUST take Ring 0 #PF (write)!
+.Lamd64_write_done:
+    movq amd64_wx_probe_ptr(%rip), %rax
+    movq $0, 0(%rax)
+    movq $0, amd64_wx_probe_ptr(%rip)
+    ret
+    .size amd64_wx_probe_write, . - amd64_wx_probe_write
+
+    .global amd64_wx_probe_read
+    .type amd64_wx_probe_read, %function
+amd64_wx_probe_read:
+    movq %rsi, amd64_wx_probe_ptr(%rip)
+    movq $0, 16(%rsi)                   // fired = 0
+    leaq .Lamd64_read_done(%rip), %rax
+    movq %rax, 8(%rsi)                  // resume_pc
+    movq $1, 0(%rsi)                    // active = 1
+    movq (%rdi), %rax                   // MUST take Ring 0 #PF (read)!
+.Lamd64_read_done:
+    movq amd64_wx_probe_ptr(%rip), %rax
+    movq $0, 0(%rax)
+    movq $0, amd64_wx_probe_ptr(%rip)
+    ret
+    .size amd64_wx_probe_read, . - amd64_wx_probe_read
+
+    .global amd64_wx_probe_exec
+    .type amd64_wx_probe_exec, %function
+amd64_wx_probe_exec:
+    pushq %rbp
+    movq  %rsp, %rbp
+    movq  %rsi, amd64_wx_probe_ptr(%rip)
+    movq  $0, 16(%rsi)                  // fired = 0
+    leaq  .Lamd64_exec_done(%rip), %rax
+    movq  %rax, 8(%rsi)                 // resume_pc
+    movq  $1, 0(%rsi)                   // active = 1
+    call  *%rdi                         // MUST take Ring 0 #PF (I/D=1)!
+.Lamd64_exec_done:
+    movq  %rbp, %rsp                    // unwind pushed return address if #PF redirected here
+    movq  amd64_wx_probe_ptr(%rip), %rax
+    movq  $0, 0(%rax)
+    movq  $0, amd64_wx_probe_ptr(%rip)
+    popq  %rbp
+    ret
+    .size amd64_wx_probe_exec, . - amd64_wx_probe_exec
 
     .global amd64_rdtsc
     .type amd64_rdtsc, %function
@@ -343,8 +451,8 @@ amd64_syscall_entry:
 
     fxsave 160(%rdi)
 
-    // Restore kernel boot_pml4 into CR3 so Ring 0 never runs on a user PML4
-    leaq boot_pml4(%rip), %rax
+    // Restore hardened W^X kernel PML4 into CR3 so Ring 0 never runs on a user PML4
+    movq amd64_kernel_cr3(%rip), %rax
     movq %rax, %cr3
 
     // Fill *out = {kind=0 (syscall), 0, 0, 0}
@@ -418,8 +526,8 @@ isr_common:
     // Read CR2 before switching CR3
     movq %cr2, %rdx
 
-    // Restore kernel boot_pml4 into CR3
-    leaq boot_pml4(%rip), %rax
+    // Restore hardened W^X kernel PML4 into CR3
+    movq amd64_kernel_cr3(%rip), %rax
     movq %rax, %cr3
 
     // Fill *out = {kind = (vec >= 32 ? 2 : 1), vec, err, cr2}
@@ -462,6 +570,27 @@ isr_common:
     iretq
 
 .Lring0_panic:
+    // If a boot-time W^X probe expects this Ring 0 #PF (vec 14), capture err/CR2 and resume.
+    cmpq $14, 0(%rsp)
+    jne  .Lring0_real_panic
+    movq amd64_wx_probe_ptr(%rip), %rax
+    testq %rax, %rax
+    jz   .Lring0_real_panic
+    cmpq $0, 0(%rax)
+    je   .Lring0_real_panic
+    movq $0, 0(%rax)                    // active = 0
+    movq $1, 16(%rax)                   // fired = 1
+    movq 0(%rsp), %rcx                  // vec
+    movq %rcx, 24(%rax)
+    movq %cr2, %rcx                     // cr2
+    movq %rcx, 32(%rax)
+    movq 8(%rsp), %rcx                  // err
+    movq %rcx, 40(%rax)
+    movq 8(%rax), %rcx                  // resume_pc
+    movq %rcx, 16(%rsp)                 // redirect IRETQ RIP
+    addq $16, %rsp                      // drop vec + err
+    iretq
+.Lring0_real_panic:
     movq 0(%rsp), %rdi                  // vec
     movq 8(%rsp), %rsi                  // err
     movq 16(%rsp), %rdx                 // rip

@@ -36,8 +36,18 @@ arm64_tlbi_aside1is:
     .size arm64_tlbi_aside1is, . - arm64_tlbi_aside1is
 
 // ---------------------------------------------------------------------------
-// arm64_tlbi_vmalle1is() — inner-shareable TLB invalidation
+// arm64_tlbi_vmalle1() / arm64_tlbi_vmalle1is()
 // ---------------------------------------------------------------------------
+    .global arm64_tlbi_vmalle1
+    .type arm64_tlbi_vmalle1, %function
+arm64_tlbi_vmalle1:
+    dsb  nshst
+    tlbi vmalle1
+    dsb  nsh
+    isb
+    ret
+    .size arm64_tlbi_vmalle1, . - arm64_tlbi_vmalle1
+
     .global arm64_tlbi_vmalle1is
     .type arm64_tlbi_vmalle1is, %function
 arm64_tlbi_vmalle1is:
@@ -133,6 +143,97 @@ arm64_wfi:
     wfi
     ret
     .size arm64_wfi, . - arm64_wfi
+
+// ---------------------------------------------------------------------------
+// arm64_switch_kernel_ttbr0_and_wxn(uint64_t ttbr0)
+// Switches TTBR0_EL1 to the W^X kernel L1 table, evicts local boot TLB entries,
+// enables SCTLR_EL1.WXN (bit 19), and invalidates TLB again (WXN may be cached).
+// ---------------------------------------------------------------------------
+    .global arm64_switch_kernel_ttbr0_and_wxn
+    .type arm64_switch_kernel_ttbr0_and_wxn, %function
+arm64_switch_kernel_ttbr0_and_wxn:
+    dsb  nshst
+    msr  ttbr0_el1, x0
+    isb
+    tlbi vmalle1
+    dsb  nsh
+    isb
+    mrs  x1, sctlr_el1
+    orr  x1, x1, #(1 << 19)    // SCTLR_EL1.WXN = 1 (hardware W^X enforcement)
+    msr  sctlr_el1, x1
+    isb
+    tlbi vmalle1
+    dsb  nsh
+    isb
+    ret
+    .size arm64_switch_kernel_ttbr0_and_wxn, . - arm64_switch_kernel_ttbr0_and_wxn
+
+    .global arm64_read_sctlr_el1
+    .type arm64_read_sctlr_el1, %function
+arm64_read_sctlr_el1:
+    mrs  x0, sctlr_el1
+    ret
+    .size arm64_read_sctlr_el1, . - arm64_read_sctlr_el1
+
+// ---------------------------------------------------------------------------
+// Boot-time hardware W^X fault probes (write / read / exec)
+// ---------------------------------------------------------------------------
+    .global arm64_wx_probe_write
+    .type arm64_wx_probe_write, %function
+arm64_wx_probe_write:
+    adrp x2, arm64_wx_probe_ptr
+    str  x1, [x2, :lo12:arm64_wx_probe_ptr]
+    str  xzr, [x1, #16]        // fired = 0
+    adr  x3, .Larm64_write_done
+    str  x3, [x1, #8]          // resume_pc
+    mov  x3, #1
+    str  x3, [x1, #0]          // active = 1
+    str  xzr, [x0]             // MUST take EL1 Data Abort!
+.Larm64_write_done:
+    str  xzr, [x1, #0]
+    adrp x2, arm64_wx_probe_ptr
+    str  xzr, [x2, :lo12:arm64_wx_probe_ptr]
+    ret
+    .size arm64_wx_probe_write, . - arm64_wx_probe_write
+
+    .global arm64_wx_probe_read
+    .type arm64_wx_probe_read, %function
+arm64_wx_probe_read:
+    adrp x2, arm64_wx_probe_ptr
+    str  x1, [x2, :lo12:arm64_wx_probe_ptr]
+    str  xzr, [x1, #16]        // fired = 0
+    adr  x3, .Larm64_read_done
+    str  x3, [x1, #8]          // resume_pc
+    mov  x3, #1
+    str  x3, [x1, #0]          // active = 1
+    ldr  x4, [x0]              // MUST take EL1 Data Abort!
+.Larm64_read_done:
+    str  xzr, [x1, #0]
+    adrp x2, arm64_wx_probe_ptr
+    str  xzr, [x2, :lo12:arm64_wx_probe_ptr]
+    ret
+    .size arm64_wx_probe_read, . - arm64_wx_probe_read
+
+    .global arm64_wx_probe_exec
+    .type arm64_wx_probe_exec, %function
+arm64_wx_probe_exec:
+    stp  x29, x30, [sp, #-16]!
+    adrp x2, arm64_wx_probe_ptr
+    str  x1, [x2, :lo12:arm64_wx_probe_ptr]
+    str  xzr, [x1, #16]        // fired = 0
+    adr  x3, .Larm64_exec_done
+    str  x3, [x1, #8]          // resume_pc
+    mov  x3, #1
+    str  x3, [x1, #0]          // active = 1
+    blr  x0                    // MUST take EL1 Instruction Abort!
+.Larm64_exec_done:
+    adrp x2, arm64_wx_probe_ptr
+    ldr  x1, [x2, :lo12:arm64_wx_probe_ptr]
+    str  xzr, [x1, #0]
+    str  xzr, [x2, :lo12:arm64_wx_probe_ptr]
+    ldp  x29, x30, [sp], #16
+    ret
+    .size arm64_wx_probe_exec, . - arm64_wx_probe_exec
 
 // ---------------------------------------------------------------------------
 // void arm64_enter_el0(Arm64TrapFrame* tf, uint64_t ttbr0, Arm64TrapResult* out)
@@ -265,10 +366,10 @@ arm64_enter_el0:
     mrs  x3, fpsr
     str  x3, [x2, #520]
 
-    // Switch TTBR0_EL1 back to kernel boot_l1_table (ASID 0) so EL1 never runs on a
+    // Switch TTBR0_EL1 back to hardened kernel L1 table (ASID 0) so EL1 never runs on a
     // user domain's L1 that space_retire() might subsequently free and zero.
-    adrp x2, boot_l1_table
-    add  x2, x2, :lo12:boot_l1_table
+    adrp x2, arm64_kernel_ttbr0
+    ldr  x2, [x2, :lo12:arm64_kernel_ttbr0]
     msr  ttbr0_el1, x2
     isb
 
@@ -304,6 +405,24 @@ el0_serror_handler:
     SAVE_EL0_AND_RETURN 3
 
 el1_unexpected_handler:
+    // If a boot-time W^X probe expects this fault, capture ESR/FAR and resume at resume_pc.
+    adrp x9, arm64_wx_probe_ptr
+    ldr  x9, [x9, :lo12:arm64_wx_probe_ptr]
+    cbz  x9, .Lel1_real_panic
+    ldr  x10, [x9, #0]
+    cbz  x10, .Lel1_real_panic
+    str  xzr, [x9, #0]         // active = 0
+    mov  x10, #1
+    str  x10, [x9, #16]        // fired = 1
+    mrs  x10, esr_el1
+    str  x10, [x9, #24]        // code = esr_el1
+    mrs  x10, far_el1
+    str  x10, [x9, #32]        // addr = far_el1
+    str  xzr, [x9, #40]        // err = 0
+    ldr  x10, [x9, #8]         // resume_pc
+    msr  elr_el1, x10
+    eret
+.Lel1_real_panic:
     mrs  x0, esr_el1
     mrs  x1, elr_el1
     mrs  x2, far_el1

@@ -533,12 +533,15 @@ class SimHw {
 
   IoSyncToken io_block(SlotIdx<DeviceCtxTag> context) {
     iommu_blocked[context.raw()] = true;
-    return IoSyncToken{(static_cast<u64>(context.raw()) << 16u) | 1u};
+    const u64 seq = (next_io_sync_seq++) & 0xFFFF'FFFFull;
+    const u64 ctx_bits = static_cast<u64>(context.raw() & 0x7FFF'FFFFu) << 32u;
+    return IoSyncToken{(1ull << 63u) | ctx_bits | seq};
   }
 
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> context) {
-    const u64 seq = (next_io_sync_seq++) & 0xFFFFull;
-    const IoSyncToken tok{(static_cast<u64>(context.raw()) << 16u) | seq};
+    const u64 seq = (next_io_sync_seq++) & 0xFFFF'FFFFull;
+    const u64 ctx_bits = static_cast<u64>(context.raw() & 0x7FFF'FFFFu) << 32u;
+    const IoSyncToken tok{ctx_bits | seq};
     if (io_sync_pending_polls > 0u) {
       token_pending_polls[tok.raw] = io_sync_pending_polls;
     }
@@ -551,9 +554,9 @@ class SimHw {
         --(pit->second);
         return SyncStatus::Pending;
       }
-      return SyncStatus::Done;
+      token_pending_polls.erase(pit);
     }
-    const u32 ctx = static_cast<u32>(tok.raw >> 16u);
+    const u32 ctx = static_cast<u32>((tok.raw >> 32u) & 0x7FFF'FFFFu);
     if (auto it = ctx_sync_override.find(ctx); it != ctx_sync_override.end()) {
       return it->second;
     }

@@ -119,10 +119,14 @@ class KernelHwBase : protected KernelIpcBase {
     const LoanRecord rec = *lr;
 
     qstd::Optional<IoSyncToken> sync_tok{};
-    if (const auto* st = arenas_.streams.named_mut(rec.stream)) {
+    if (auto* st = arenas_.streams.named_mut(rec.stream)) {
       for (u32 i = 0; i < rec.pages.raw(); ++i) {
         hw.io_unmap(st->device_ctx, IoPage{rec.iova_page.raw + i});
       }
+      // Advance unmap_epoch & drop any earlier ReleaseQuarantine token so a flush started
+      // before this unmap can never be mistaken for covering these newly unmapped IOVAs.
+      ++st->unmap_epoch;
+      st->pending_release_sync.reset();
       sync_tok = hw.io_invalidate(st->device_ctx);
     }
     if (sync_tok) {
@@ -1105,14 +1109,18 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!sres) { err(sres.error()); return; }
                         auto* sr = arenas_.streams.get_idx_mut(sres->id.idx);
                         if (sr == nullptr || sr->revoked) { err(CapError::Revoked); return; }
-                        // Poll any existing pending release invalidation token first so async
-                        // IOMMUs make forward progress across retries without restarting!
-                        const IoSyncToken inv_tok = sr->pending_release_sync
-                                                        ? *sr->pending_release_sync
-                                                        : hw.io_invalidate(sr->device_ctx);
+                        // Reuse a pending release invalidation token ONLY if it was issued at the
+                        // stream's current unmap_epoch (no new pages unmapped since it started).
+                        const u64 cur_epoch = sr->unmap_epoch;
+                        const bool reuse_pending =
+                            sr->pending_release_sync.has_value() &&
+                            sr->pending_release_sync->unmap_epoch == cur_epoch;
+                        const IoSyncToken inv_tok =
+                            reuse_pending ? sr->pending_release_sync->token
+                                          : hw.io_invalidate(sr->device_ctx);
                         const SyncStatus ss = hw.sync_status(inv_tok);
                         if (ss == SyncStatus::Pending) {
-                          sr->pending_release_sync = inv_tok;
+                          sr->pending_release_sync = PendingReleaseSync{inv_tok, cur_epoch};
                         } else {
                           sr->pending_release_sync.reset();
                         }

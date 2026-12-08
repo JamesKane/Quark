@@ -10,6 +10,7 @@ import quark.core;
 
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
+#include "kernel_wx.hpp"
 
 namespace {
 
@@ -32,6 +33,12 @@ static_assert(sizeof(Arm64FpState) == 528);
 static_assert(offsetof(Arm64TrapResult, kind) == 0);
 static_assert(offsetof(Arm64TrapResult, esr) == 8);
 static_assert(offsetof(Arm64TrapResult, far) == 16);
+static_assert(offsetof(WxProbeTrap, active) == 0);
+static_assert(offsetof(WxProbeTrap, resume_pc) == 8);
+static_assert(offsetof(WxProbeTrap, fired) == 16);
+static_assert(offsetof(WxProbeTrap, code) == 24);
+static_assert(offsetof(WxProbeTrap, addr) == 32);
+static_assert(offsetof(WxProbeTrap, err) == 40);
 
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
@@ -131,6 +138,17 @@ constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 1
 alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
 alignas(4096) u64 g_pt_pool[kMaxPtPages][512]{};
 alignas(4096) u8 g_boot_scratch_page[kPageSize]{};
+
+// Strict W^X kernel page tables (first 8 MiB at 4 KiB granularity + 2 MiB RW+NX up to 128 MiB)
+constexpr u64 kArm64RamBase = 0x4000'0000ull;
+alignas(4096) u64 g_kern_l1[512]{};
+alignas(4096) u64 g_kern_l2[512]{};
+alignas(4096) u64 g_kern_l3[kWxFine2mCount][512]{};
+
+// Hardware W^X fault probe targets (.rodata, .data containing valid `ret`, dedicated WXN probe page)
+const u64 g_wx_rodata_probe = 0x5155'4152'4B57'5831ull;
+u32 g_wx_data_exec_probe = 0xD65F'03C0u;  // AArch64 `ret` instruction in .data
+alignas(4096) u32 g_wx_wxn_probe_page[1024]{};
 
 // ---------------------------------------------------------------------------
 // Real AArch64 HwDevice (3-level 4 KiB MMU, EL0 TrapFrames+FP, CNTVCT_EL0)
@@ -262,9 +280,9 @@ struct Arm64Hw {
     if (space.index() >= kMaxDomains) return Unexpected{ResourceError::ArenaExhausted};
     u64* l1 = alloc_pt();
     if (l1 == nullptr) return Unexpected{ResourceError::ArenaExhausted};
-    // Copy boot_l1_table unchanged (PXN|UXN on MMIO, UXN on RAM, EL1-only, global)
-    l1[0] = boot_l1_table[0];
-    l1[1] = boot_l1_table[1];
+    // Share hardened W^X kernel L1 entries (EL1-only, global, UXN=1, W^X)
+    l1[0] = g_kern_l1[0];
+    l1[1] = g_kern_l1[1];
     domain_l1[space.index()] = l1;
     return {};
   }
@@ -550,7 +568,161 @@ static_assert(HwDevice<Arm64Hw>, "Arm64Hw must satisfy quark::core::HwDevice");
 
 constinit Arm64Hw g_hw{};
 
+KernelWxLayout make_arm64_wx_layout() noexcept {
+  KernelWxLayout l{};
+  l.ram_base = kArm64RamBase;
+  l.ram_bytes = kWxDefaultRamBytes;
+  l.fine_2m_count = kWxFine2mCount;
+  l.text_start = reinterpret_cast<u64>(__text_start);
+  l.text_end = reinterpret_cast<u64>(__text_end);
+  l.rodata_start = reinterpret_cast<u64>(__rodata_start);
+  l.rodata_end = reinterpret_cast<u64>(__rodata_end);
+  l.ro_after_init_start = reinterpret_cast<u64>(__ro_after_init_start);
+  l.ro_after_init_end = reinterpret_cast<u64>(__ro_after_init_end);
+  l.rw_start = reinterpret_cast<u64>(__rw_start);
+  l.rw_end = reinterpret_cast<u64>(__rw_end);
+  l.guard_pages[0] = reinterpret_cast<u64>(__stack_guard);
+  l.guard_page_count = 1;
+  return l;
+}
+
+bool verify_arm64_root_l1() noexcept {
+  const u64 mmio_desc = g_kern_l1[0];
+  if ((mmio_desc & Arm64KernelWxTraits::kTypeMask) != Arm64KernelWxTraits::kTypeBlock ||
+      (mmio_desc & Arm64KernelWxTraits::kPxn) == 0u ||
+      (mmio_desc & Arm64KernelWxTraits::kUxn) == 0u ||
+      (mmio_desc & Arm64KernelWxTraits::kApEl0Bit) != 0u) {
+    return false;
+  }
+  const u64 ram_desc = g_kern_l1[1];
+  if ((ram_desc & Arm64KernelWxTraits::kTypeMask) != Arm64KernelWxTraits::kTypeTableOrPage ||
+      (ram_desc & Arm64KernelWxTraits::kTableUxn) == 0u ||
+      (ram_desc & Arm64KernelWxTraits::kTableNoEl0) == 0u ||
+      (ram_desc & Arm64KernelWxTraits::kAddrMask) != reinterpret_cast<u64>(g_kern_l2)) {
+    return false;
+  }
+  for (usize i = 2; i < 512; ++i) {
+    if (g_kern_l1[i] != 0u) return false;
+  }
+  return true;
+}
+
+bool init_and_verify_kernel_wx() noexcept {
+  const KernelWxLayout layout = make_arm64_wx_layout();
+  if (!build_kernel_wx_tables<Arm64KernelWxTraits>(layout, g_kern_l2, g_kern_l3)) return false;
+
+  g_kern_l1[0] = boot_l1_table[0];  // 0x0000'0000..0x3FFF'FFFF: Device MMIO, PXN|UXN, EL1-only
+  // Defense-in-depth hierarchical UXNTable + APTable[0]=1 (no EL0 access) on kernel RAM L1 table
+  g_kern_l1[1] = (reinterpret_cast<u64>(g_kern_l2) & Arm64KernelWxTraits::kAddrMask) |
+                 Arm64KernelWxTraits::kTypeTableOrPage | Arm64KernelWxTraits::kTableUxn |
+                 Arm64KernelWxTraits::kTableNoEl0;
+
+  // Verify the entire page table BEFORE switching TTBR0_EL1!
+  if (!verify_arm64_root_l1() ||
+      !verify_kernel_wx_tables<Arm64KernelWxTraits>(layout, g_kern_l2, g_kern_l3)) {
+    return false;
+  }
+
+  // Zero .bss.ro_after_init and publish arm64_kernel_ttbr0 BEFORE the switch makes it RO+NX
+  for (u8* p = __ro_after_init_start; p < __ro_after_init_end; ++p) *p = 0u;
+  arm64_kernel_ttbr0 = reinterpret_cast<u64>(g_kern_l1) & Arm64KernelWxTraits::kAddrMask;
+  if (arm64_kernel_ttbr0 == 0u) return false;
+
+  // Prepare WXN probe page instruction & sync icache before switch
+  g_wx_wxn_probe_page[0] = 0xD65F'03C0u;  // AArch64 `ret`
+  arm64_icache_sync(reinterpret_cast<u64>(&g_wx_data_exec_probe), sizeof(g_wx_data_exec_probe));
+  arm64_icache_sync(reinterpret_cast<u64>(g_wx_wxn_probe_page), sizeof(u32));
+
+  arm64_switch_kernel_ttbr0_and_wxn(arm64_kernel_ttbr0);
+
+  // Verify hardware SCTLR_EL1.WXN (bit 19) is active
+  return (arm64_read_sctlr_el1() & (1ull << 19u)) != 0u;
+}
+
+bool run_kernel_wx_probes() noexcept {
+  const auto is_el1_write_perm_fault = [](const WxProbeTrap& st, u64 expected_va) noexcept {
+    const u64 ec = (st.code >> 26u) & 0x3Fu;
+    const u64 fsc = st.code & 0x3Fu;
+    const bool wnr = (st.code & (1ull << 6u)) != 0u;
+    return st.fired == 1u && ec == 0x25u && wnr && fsc == 0x0Fu && st.addr == expected_va;
+  };
+  const auto is_el1_exec_perm_fault = [](const WxProbeTrap& st, u64 expected_va) noexcept {
+    const u64 ec = (st.code >> 26u) & 0x3Fu;
+    const u64 fsc = st.code & 0x3Fu;
+    return st.fired == 1u && ec == 0x21u && fsc == 0x0Fu && st.addr == expected_va;
+  };
+  const auto is_el1_guard_fault = [](const WxProbeTrap& st, u64 expected_va) noexcept {
+    const u64 ec = (st.code >> 26u) & 0x3Fu;
+    const u64 fsc = st.code & 0x3Fu;
+    return st.fired == 1u && ec == 0x25u && fsc == 0x07u && st.addr == expected_va;
+  };
+
+  // Probe 1: Writing to .rodata MUST fault with EL1 Data Abort permission fault
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_rodata_probe);
+    arm64_wx_probe_write(va, &st);
+    if (!is_el1_write_perm_fault(st, va)) return false;
+  }
+  // Probe 2: Executing code in .data MUST fault with EL1 Instruction Abort permission fault
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&g_wx_data_exec_probe);
+    arm64_wx_probe_exec(va, &st);
+    if (!is_el1_exec_perm_fault(st, va)) return false;
+  }
+  // Probe 3: Writing to .bss.ro_after_init (arm64_kernel_ttbr0) MUST fault
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(&arm64_kernel_ttbr0);
+    arm64_wx_probe_write(va, &st);
+    if (!is_el1_write_perm_fault(st, va)) return false;
+  }
+  // Probe 4: Reading from unmapped __stack_guard MUST fault with L3 translation fault
+  {
+    WxProbeTrap st{};
+    const u64 va = reinterpret_cast<u64>(__stack_guard);
+    arm64_wx_probe_read(va, &st);
+    if (!is_el1_guard_fault(st, va)) return false;
+  }
+  // Probe 5: Execute from user-writable (AP=01) memory with PXN=0, UXN=0 -> proves hardware
+  // SCTLR_EL1.WXN=1 enforces non-execution on writable memory independently of PXN/UXN!
+  {
+    const u64 va = reinterpret_cast<u64>(g_wx_wxn_probe_page);
+    const usize l2_i = static_cast<usize>((va - kArm64RamBase) >> 21u);
+    const usize l3_i = static_cast<usize>((va >> 12u) & 0x1FFu);
+    if (l2_i >= kWxFine2mCount) return false;
+    const u64 saved_l2 = g_kern_l2[l2_i];
+    const u64 saved_l3 = g_kern_l3[l2_i][l3_i];
+    g_kern_l2[l2_i] = saved_l2 & ~Arm64KernelWxTraits::kTablePxn;
+    g_kern_l3[l2_i][l3_i] = (va & Arm64KernelWxTraits::kAddrMask) |
+                            Arm64KernelWxTraits::kTypeTableOrPage |
+                            Arm64KernelWxTraits::kAttrNormal | Arm64KernelWxTraits::kShInner |
+                            Arm64KernelWxTraits::kAf | Arm64KernelWxTraits::kApEl0Bit;
+    arm64_tlbi_vmalle1();
+
+    WxProbeTrap st{};
+    arm64_wx_probe_exec(va, &st);
+
+    g_kern_l3[l2_i][l3_i] = saved_l3;
+    g_kern_l2[l2_i] = saved_l2;
+    arm64_tlbi_vmalle1();
+
+    if (!is_el1_exec_perm_fault(st, va)) return false;
+    // Re-verify entire page table after restoring probe PTE
+    if (!verify_kernel_wx_tables<Arm64KernelWxTraits>(make_arm64_wx_layout(), g_kern_l2, g_kern_l3)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
+
+extern "C" {
+__attribute__((section(".bss.ro_after_init"))) uint64_t arm64_kernel_ttbr0;
+WxProbeTrap* arm64_wx_probe_ptr = nullptr;
+}
 
 extern "C" [[noreturn]] void arm64_el1_panic(uint64_t esr, uint64_t elr, uint64_t far) {
   arch_console_write("QUARK-ARM64 EL1 UNEXPECTED EXCEPTION ESR=");
@@ -566,6 +738,16 @@ extern "C" [[noreturn]] void arm64_el1_panic(uint64_t esr, uint64_t elr, uint64_
 extern "C" [[noreturn]] void kmain(void) {
   BareMetalConsole console{};
   arm64_install_vectors();
+  if (!init_and_verify_kernel_wx()) {
+    console.console_write("QUARK-ARM64 KERNEL W^X FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-ARM64 KERNEL W^X OK\n");
+  if (!run_kernel_wx_probes()) {
+    console.console_write("QUARK-ARM64 KERNEL W^X PROBE FAIL\n");
+    console.poweroff(2);
+  }
+  console.console_write("QUARK-ARM64 KERNEL W^X PROBE OK\n");
   arm64_timer_disable();
   gicv2_init();
 
@@ -649,6 +831,10 @@ extern "C" [[noreturn]] void kmain(void) {
         g_hw.completion_pending[tidx.index()] = false;
       }
 
+      if (arm64_kernel_ttbr0 == 0u) {
+        console.console_write("QUARK-ARM64 EL0 FAIL (kernel ttbr0 unset)\n");
+        break;
+      }
       Arm64TrapResult tr{};
       arm64_enter_el0(tf, *ttbr0, &tr);
 

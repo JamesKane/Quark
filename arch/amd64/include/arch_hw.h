@@ -42,6 +42,15 @@ typedef struct Amd64TrapResult {
   uint64_t cr2;
 } Amd64TrapResult;
 
+typedef struct WxProbeTrap {
+  uint64_t active;     // +0
+  uint64_t resume_pc;  // +8
+  uint64_t fired;      // +16
+  uint64_t code;       // +24 (vec)
+  uint64_t addr;       // +32 (cr2)
+  uint64_t err;        // +40 (#PF error code)
+} WxProbeTrap;
+
 void arch_console_write(const char* s);
 [[noreturn]] void arch_poweroff(uint8_t code);
 
@@ -49,12 +58,32 @@ void amd64_init_cpu_tables(void);
 void amd64_enter_ring3(Amd64TrapFrame* tf, uint64_t cr3_val, Amd64TrapResult* out);
 void amd64_invlpg(uint64_t va);
 void amd64_flush_tlb(void);
+void amd64_switch_kernel_cr3(uint64_t cr3_val);
+uint64_t amd64_read_cr0(void);
+uint64_t amd64_read_cr3(void);
+uint64_t amd64_read_efer(void);
 uint64_t amd64_rdtsc(void);
 void amd64_wait_idle_irq(void);
+void amd64_wx_probe_write(uint64_t addr, WxProbeTrap* state);
+void amd64_wx_probe_read(uint64_t addr, WxProbeTrap* state);
+void amd64_wx_probe_exec(uint64_t addr, WxProbeTrap* state);
 
+extern uint64_t amd64_kernel_cr3;
+extern WxProbeTrap* amd64_wx_probe_ptr;
+extern const uint8_t __text_start[];
+extern const uint8_t __text_end[];
+extern const uint8_t __rodata_start[];
+extern const uint8_t __rodata_end[];
+extern uint8_t __ro_after_init_start[];
+extern uint8_t __ro_after_init_end[];
+extern const uint8_t __rw_start[];
+extern const uint8_t __rw_end[];
+extern const uint8_t __stack_guard[];
+extern const uint8_t amd64_ist1_guard[];
+extern const uint8_t amd64_ist2_guard[];
+extern const uint8_t amd64_ist3_guard[];
 extern const uint8_t amd64_user_smoke_start[];
 extern const uint8_t amd64_user_smoke_end[];
-extern uint64_t boot_pml4[512];
 extern uint64_t boot_pdpt[512];
 
 #ifdef __cplusplus
