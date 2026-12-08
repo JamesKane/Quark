@@ -1,0 +1,1260 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Host tests for Slice 5: DomainKill cascading teardown, DomainSetPolicy,
+// RegionDestroy, CapDestroy, CapTransfer, ThreadSuspend/ReadState/WriteState/
+// SetTls/Interrupt, FaultBind/FaultResolve/EntryFault, and rights matrix.
+#include "qtest.hpp"
+
+#include <cstdint>
+#include <cstdio>
+
+import quark.std;
+import quark.abi;
+import quark.core;
+import quark.sim;
+
+using namespace qstd;
+using namespace quark::abi;
+using namespace quark::core;
+using namespace quark::sim;
+
+namespace {
+
+constexpr u64 kScratchVa = 0x0002'0000'0000ull;
+constexpr u64 kMsgVa2 = 0x0002'0000'1000ull;
+constexpr u64 kDeadlinePoll = 0ull;
+
+struct SyscallResult {
+  Exit exit;
+  Completion comp;
+};
+
+Optional<SyscallResult> invoke_syscall(Kernel& k,
+                                       SimHw& hw,
+                                       u32 num,
+                                       Array<u64, 6> args = {0, 0, 0, 0, 0, 0},
+                                       CpuId cpu = CpuId::boot()) {
+  auto cur = k.current_thread(cpu);
+  if (!cur.has_value()) {
+    std::fprintf(stderr, "  invoke_syscall(0x%x): no current thread\n", num);
+    return nullopt;
+  }
+  const GenId<ThreadTag> caller = *cur;
+  Exit ex = sim_entry(k, hw, cpu, EntrySyscall{num, args});
+  auto comp = k.last_completion(caller);
+  if (!comp.has_value()) {
+    std::fprintf(stderr, "  invoke_syscall(0x%x): missing completion\n", num);
+    return nullopt;
+  }
+  if (auto inv = k.check_invariants(); !inv.has_value()) {
+    std::fprintf(stderr, "  invoke_syscall(0x%x): invariant failed: %s\n",
+                 num, invariant_error_name(inv.error()));
+    return nullopt;
+  }
+  return SyscallResult{ex, *comp};
+}
+
+void install_scratch_pages(SimHw& hw, SlotIdx<DomainTag> dom) {
+  QEXPECT(hw.map(dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}},
+                 PageProt::ReadWrite, CoherenceClass::Cached).has_value());
+  QEXPECT(hw.map(dom, Va{kMsgVa2}, PhysFrame{PhysAddr{0xF000'1000ull}},
+                 PageProt::ReadWrite, CoherenceClass::Cached).has_value());
+}
+
+Optional<u64> dup_attenuated(Kernel& k, SimHw& hw, SlotIdx<DomainTag> dom, u64 src_h, u16 mask) {
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  Array<u8, CopyItem::kSize> item{};
+  Span<u8> sp(item);
+  write_u16_le(sp, 0x04, mask);
+  write_u64_le(sp, 0x08, src_h);
+  if (!hw.write_user(dom, scratch_ptr, sp).has_value()) return nullopt;
+  auto res = invoke_syscall(k, hw, syscall::kCapCopy,
+                            {HandleId::self_handle().raw(), kScratchVa, 1u, 0, 0, 0});
+  if (!res.has_value() || res->comp.status != Status::Ok || res->comp.r0 != 1u) return nullopt;
+  if (!hw.read_user(dom, scratch_ptr, sp).has_value()) return nullopt;
+  if (read_u32_le(sp, 0x00) != 0u) return nullopt;
+  return read_u64_le(sp, 0x10);
+}
+
+Optional<u64> make_sched_with_prio(Kernel& k, SimHw& hw, HandleId root_sched, u8 prio) {
+  auto sc = invoke_syscall(k, hw, syscall::kSchedCreate, {root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  if (!sc.has_value() || sc->comp.status != Status::Ok) return nullopt;
+  auto cfg = invoke_syscall(k, hw, syscall::kSchedConfigure, {sc->comp.r0, 0u, prio, 0, 0, 0});
+  if (!cfg.has_value() || cfg->comp.status != Status::Ok) return nullopt;
+  return sc->comp.r0;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// 1. DomainKill cascading teardown, full reclamation, WaitSet source_dead,
+//    and DomainSetPolicy narrowing
+// ---------------------------------------------------------------------------
+QTEST(domain_kill_and_policy_narrowing) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate);
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  const u64 ws_h = ws->comp.r0;
+
+  const u32 free_frames_before = k.arenas().frames.free_count();
+  const usize live_doms_before = k.arenas().domains.live_count();
+
+  // Create child domain (4 frames, 12 objects)
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 12u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child_dom_h = dc->comp.r0;
+  const u64 child_reg_h = dc->comp.r1;
+
+  // DomainSetPolicy: narrow exec_mint Allow -> Deny succeeds; widening back Deny -> Allow fails!
+  DomainPolicyWire pol{};
+  pol.exec_mint = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {child_dom_h, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  pol.exec_mint = static_cast<u8>(PolicyRule::Allow);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {child_dom_h, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::PolicyDenied);
+
+  // Watch child_dom_h on WaitSet (key=55)
+  Array<u8, WatchItem::kSize> wi{};
+  write_u64_le(Span<u8>(wi), 0x08, child_dom_h);
+  write_u64_le(Span<u8>(wi), 0x10, 55u);
+  write_u64_le(Span<u8>(wi), 0x18, 1u);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, wi).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws_h, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+
+  // Create a thread and a sub-region + mapped memory owned by child
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto sc_20 = make_sched_with_prio(k, hw, h.root_sched, 20u);
+  QREQUIRE(sc_20.has_value());
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {child_dom_h, pc, sp, 0u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {ct->comp.r0, *sc_20, 0u, 0, 0, 0})->comp.status == Status::Ok);
+
+  auto cm = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {2u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached),
+       child_dom_h, 0, 0});
+  QREQUIRE(cm.has_value() && cm->comp.status == Status::Ok);
+  // Transfer memory handle into child domain so child holds the only reference
+  Array<u8, CopyItem::kSize> tr{};
+  write_u16_le(Span<u8>(tr), 0x04, MemoryRights::all().bits);
+  write_u64_le(Span<u8>(tr), 0x08, cm->comp.r0);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, tr).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapTransfer, {child_dom_h, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+
+  // Create sub-region in child
+  QREQUIRE(invoke_syscall(k, hw, syscall::kRegionCreate,
+                          {child_reg_h, 0xFFFF'FFFF'FFFF'FFFFull, 2u, ProtSet::read().bits, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().frames.free_count() == free_frames_before - 2u);
+
+  // Kill child domain -> reaps thread, cap table, memory, sub-region, root region, and domain!
+  auto dk = invoke_syscall(k, hw, syscall::kDomainKill, {child_dom_h, 0, 0, 0, 0, 0});
+  QREQUIRE(dk.has_value() && dk->comp.status == Status::Ok);
+
+  // All 2 frames and the child domain slot are fully reclaimed!
+  QEXPECT(k.arenas().frames.free_count() == free_frames_before);
+  QEXPECT(k.arenas().domains.live_count() == live_doms_before);
+
+  // WaitSet received kEventFlagSourceDead for Kind::Domain!
+  auto wd = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws_h, kMsgVa2, 4u, kDeadlinePoll, 0, 0});
+  QREQUIRE(wd.has_value() && wd->comp.status == Status::Ok && wd->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> ev_raw{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kMsgVa2).value(), ev_raw).has_value());
+  const EventRecord ev = EventRecord::from_bytes(ev_raw);
+  QEXPECT(ev.source_kind == static_cast<u16>(Kind::Domain));
+  QEXPECT(ev.key == 55u);
+  QEXPECT((ev.flags & kEventFlagSourceDead) != 0u);
+}
+
+// ---------------------------------------------------------------------------
+// 2. RegionDestroy & CapDestroy
+// ---------------------------------------------------------------------------
+QTEST(region_destroy_and_cap_destroy) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  // Destroying root region must fail with Invalid
+  QEXPECT(invoke_syscall(k, hw, syscall::kRegionDestroy, {h.root_region.raw(), 0, 0, 0, 0, 0})
+              ->comp.status == Status::Invalid);
+
+  // Create sub-region -> nested sub-region -> map memory inside nested sub-region
+  auto sub1 = invoke_syscall(
+      k, hw, syscall::kRegionCreate,
+      {h.root_region.raw(), 0xFFFF'FFFF'FFFF'FFFFull, 8u, (ProtSet::read() | ProtSet::write()).bits, 0, 0});
+  QREQUIRE(sub1.has_value() && sub1->comp.status == Status::Ok);
+  auto sub2 = invoke_syscall(
+      k, hw, syscall::kRegionCreate,
+      {sub1->comp.r0, 0xFFFF'FFFF'FFFF'FFFFull, 4u, (ProtSet::read() | ProtSet::write()).bits, 0, 0});
+  QREQUIRE(sub2.has_value() && sub2->comp.status == Status::Ok);
+
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+
+  Array<u8, MapItem::kSize> mi{};
+  mi[0x04] = static_cast<u8>(PageProt::ReadWrite);
+  write_u64_le(Span<u8>(mi), 0x08, mem->comp.r0);
+  write_u32_le(Span<u8>(mi), 0x10, 0u);
+  write_u32_le(Span<u8>(mi), 0x14, 1u);
+  write_u64_le(Span<u8>(mi), 0x18, 0xFFFF'FFFF'FFFF'FFFFull);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, mi).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kRegionMap, {sub2->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+
+  const usize regions_before = k.arenas().regions.live_count();
+  const usize mappings_before = k.arenas().mappings.live_count();
+
+  // RegionDestroy on sub1 recursively frees sub2 and the mapping!
+  QEXPECT(invoke_syscall(k, hw, syscall::kRegionDestroy, {sub1->comp.r0, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().regions.live_count() == regions_before - 2u);
+  QEXPECT(k.arenas().mappings.live_count() == mappings_before - 1u);
+
+  // CapDestroy on Signal removes it immediately
+  auto sig = invoke_syscall(k, hw, syscall::kSignalCreate);
+  QREQUIRE(sig.has_value() && sig->comp.status == Status::Ok);
+  const usize sigs_before = k.arenas().signals.live_count();
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {sig->comp.r0, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().signals.live_count() == sigs_before - 1u);
+}
+
+// ---------------------------------------------------------------------------
+// 3. ThreadSuspend, ReadState/WriteState, SetTls, Interrupt & Stop invariants
+// ---------------------------------------------------------------------------
+QTEST(thread_suspend_state_tls_and_interrupt) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  // ThreadSetTls on current thread
+  const u64 tls0 = cfg.user.base.raw + 0x4000u;
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadSetTls, {tls0, 0u, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+
+  // Create & start lower-priority thread (prio 20)
+  auto sc_20 = make_sched_with_prio(k, hw, h.root_sched, 20u);
+  QREQUIRE(sc_20.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0x5555u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  const u64 thr_h = tc->comp.r0;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {thr_h, *sc_20, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  // ThreadReadState before suspend -> NotStopped
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadReadState, {thr_h, 0u, kScratchVa, 160u, 0, 0})
+              ->comp.status == Status::NotStopped);
+
+  // Suspend target thread -> returns SuspendToken
+  auto susp = invoke_syscall(k, hw, syscall::kThreadSuspend, {thr_h, 0u, 0, 0, 0, 0});
+  QREQUIRE(susp.has_value() && susp->comp.status == Status::Ok);
+  const u64 susp_tok = susp->comp.r0;
+
+  // Read General register state (160 bytes) and verify pc/sp/arg0
+  auto rd = invoke_syscall(k, hw, syscall::kThreadReadState, {thr_h, 0u, kScratchVa, 160u, 0, 0});
+  QREQUIRE(rd.has_value() && rd->comp.status == Status::Ok && rd->comp.r0 == 160u);
+  Array<u8, 160> reg_img{};
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, reg_img).has_value());
+  QEXPECT(read_u64_le(Span<const u8>(reg_img), 5 * 8) == 0x5555u);
+  QEXPECT(read_u64_le(Span<const u8>(reg_img), 15 * 8) == pc);
+
+  // Modify arg0 to 0x9999 and write state back
+  write_u64_le(Span<u8>(reg_img), 5 * 8, 0x9999u);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, reg_img).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadWriteState, {thr_h, 0u, kScratchVa, 160u, 0, 0})
+              ->comp.status == Status::Ok);
+
+  // Re-read and verify 0x9999 persisted
+  Array<u8, 160> reg_img2{};
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadReadState, {thr_h, 0u, kMsgVa2, 160u, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kMsgVa2).value(), reg_img2).has_value());
+  QEXPECT(read_u64_le(Span<const u8>(reg_img2), 5 * 8) == 0x9999u);
+
+  // Invariant corruption check: StopCountMismatch
+  auto& arenas = const_cast<KernelArenas&>(k.arenas());
+  auto* target_t = arenas.threads.get_idx_mut(*SlotIdx<ThreadTag>::from_raw(1u));
+  QREQUIRE(target_t != nullptr);
+  auto* act = target_t->lifecycle.get_if<ThreadActive>();
+  QREQUIRE(act != nullptr);
+  act->stop = StopStopped{9u};
+  auto inv_sc = k.check_invariants();
+  QREQUIRE(!inv_sc.has_value() && inv_sc.error() == InvariantError::StopCountMismatch);
+  act->stop = StopStopped{1u};
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Close SuspendToken -> thread resumes back to ExecReady
+  Array<u8, CloseItem::kSize> cl{};
+  write_u64_le(Span<u8>(cl), 0x08, susp_tok);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, cl).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  QEXPECT(act->stop.holds<StopRunning>());
+  QEXPECT(act->exec.holds<ExecReady>());
+}
+
+// ---------------------------------------------------------------------------
+// 4. FaultBind, EntryFault delivery, and FaultResolve (Resume / TryNext / Terminate)
+// ---------------------------------------------------------------------------
+QTEST(fault_bind_delivery_and_resolve) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto msg2_ptr = UserPtr::from_raw(kMsgVa2).value();
+
+  // Create thread-stage and domain-stage fault endpoints
+  auto ep_thr = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  auto ep_dom = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep_thr.has_value() && ep_dom.has_value());
+
+  // Create child domain + high-priority thread inside it
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child_dom_h = dc->comp.r0;
+
+  auto sc_70 = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc_70.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {child_dom_h, pc, sp, 0x1111u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  const u64 child_thr_h = ct->comp.r0;
+
+  // Bind ep_thr to thread and ep_dom to domain
+  QEXPECT(invoke_syscall(k, hw, syscall::kFaultBind, {child_thr_h, ep_thr->comp.r0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kFaultBind, {child_dom_h, ep_dom->comp.r0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+
+  // Start child thread (prio 70 -> preempts root immediately)
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {child_thr_h, *sc_70, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const auto child_tid = k.current_thread(CpuId::boot());
+  QREQUIRE(child_tid.has_value() && *child_tid != h.root_thread);
+
+  // Inject EntryFault on child thread -> child enters ExecInFault, root runs and receives FaultToken!
+  const FaultInfo finfo{FaultClass::MemoryAccess, 2u, 0xDEAD'BEEFull, pc, 0x14u};
+  (void)sim_entry(k, hw, CpuId::boot(), EntryFault{finfo});
+  QREQUIRE(k.check_invariants().has_value());
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  auto rx = invoke_syscall(k, hw, syscall::kIpcRecv, {ep_thr->comp.r0, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+  QREQUIRE(rx.has_value() && rx->comp.status == Status::Ok);
+  const u64 fault_tok = rx->comp.r0;
+  QEXPECT(rx->comp.r1 == FaultInfoWire::kSize);
+  QEXPECT(rx->comp.r2 == 1u);
+
+  Array<u8, MsgBlock::kSize> raw_m{};
+  QREQUIRE(hw.read_user(root_dom, msg2_ptr, raw_m).has_value());
+  const MsgBlock m = MsgBlock::from_bytes(raw_m);
+  QEXPECT((m.flags & kMsgFlagKernelFault) != 0u);
+  const FaultInfoWire fw = FaultInfoWire::from_bytes(Span<const u8>(m.data.data(), FaultInfoWire::kSize));
+  QEXPECT(fw.address == 0xDEAD'BEEFull);
+  QEXPECT(fw.pc == pc);
+
+  // ThreadReadState using the delivered ThreadCap works while thread is in ExecInFault!
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadReadState, {m.caps[0], 0u, kScratchVa, 160u, 0, 0})
+              ->comp.status == Status::Ok);
+
+  // Resolve with FaultResume (disposition = 0) -> child thread resumes and preempts root!
+  auto res1 = invoke_syscall(k, hw, syscall::kFaultResolve, {fault_tok, 0u, 0, 0, 0, 0});
+  QREQUIRE(res1.has_value() && res1->comp.status == Status::Ok);
+  QEXPECT(k.current_thread(CpuId::boot()) == child_tid);
+
+  // Inject second EntryFault -> thread handler resolves with FaultTryNext (2) -> falls through to ep_dom!
+  (void)sim_entry(k, hw, CpuId::boot(), EntryFault{finfo});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+  auto rx2 = invoke_syscall(k, hw, syscall::kIpcRecv, {ep_thr->comp.r0, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+  QREQUIRE(rx2.has_value() && rx2->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultResolve, {rx2->comp.r0, 2u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  // Domain handler now receives the escalated fault on ep_dom and resolves with FaultTerminateThread (3)!
+  auto rx_dom = invoke_syscall(k, hw, syscall::kIpcRecv, {ep_dom->comp.r0, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+  QREQUIRE(rx_dom.has_value() && rx_dom->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultResolve, {rx_dom->comp.r0, 3u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(k.arenas().threads.live_count() == 1u);  // Only root thread remains!
+}
+
+// ---------------------------------------------------------------------------
+// 5. Rights matrix for Slice 5 syscalls
+// ---------------------------------------------------------------------------
+QTEST(lifecycle_rights_matrix) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {2u, 4u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  auto dom_zero = dup_attenuated(k, hw, root_dom, dc->comp.r0, 0u);
+  auto reg_zero = dup_attenuated(k, hw, root_dom, h.root_region.raw(), 0u);
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && dom_zero.has_value() && reg_zero.has_value());
+  auto thr_zero = dup_attenuated(k, hw, root_dom, tc->comp.r0, 0u);
+  QREQUIRE(thr_zero.has_value());
+
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainKill, {*dom_zero, 0, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {*dom_zero, kScratchVa, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kRegionDestroy, {*reg_zero, 0, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {*reg_zero, 0, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapTransfer, {*dom_zero, kScratchVa, 1u, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadSuspend, {*thr_zero, 0u, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadReadState, {*thr_zero, 0u, kScratchVa, 160u, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadWriteState, {*thr_zero, 0u, kScratchVa, 160u, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInterrupt, {*thr_zero, 0, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kFaultBind, {*thr_zero, 0u, 0, 0, 0, 0})->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kFaultBind, {*dom_zero, 0u, 0, 0, 0, 0})->comp.status == Status::NoRights);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Severity 1–5 + ThreadInterrupt regression tests & new invariant checks
+// ---------------------------------------------------------------------------
+QTEST(severity_bugs_regression) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.cpus = 2;  // 2-CPU machine for Bug 5!
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  auto close_one = [&](u64 handle) -> bool {
+    Array<u8, CloseItem::kSize> cl{};
+    write_u64_le(Span<u8>(cl), 0x08, handle);
+    if (!hw.write_user(root_dom, scratch_ptr, cl).has_value()) return false;
+    auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+    return r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u;
+  };
+
+  // Bug 1 (Severity 1): CapDestroy signal, reuse slot for new signal, close stale duplicate handle
+  // -> must NOT destroy the new signal!
+  auto s1 = invoke_syscall(k, hw, syscall::kSignalCreate);
+  QREQUIRE(s1.has_value() && s1->comp.status == Status::Ok);
+  auto s1_dup = dup_attenuated(k, hw, root_dom, s1->comp.r0, SignalRights::all().bits);
+  QREQUIRE(s1_dup.has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapDestroy, {s1->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  auto s2 = invoke_syscall(k, hw, syscall::kSignalCreate);  // reuses s1's slot with gen+1!
+  QREQUIRE(s2.has_value() && s2->comp.status == Status::Ok);
+  QREQUIRE(close_one(*s1_dup));  // closing stale handle to gen 1
+  // s2 MUST still be alive!
+  Array<u8, RaiseItem::kSize> ri{};
+  write_u64_le(Span<u8>(ri), 0x08, s2->comp.r0);
+  write_u64_le(Span<u8>(ri), 0x10, 0x1u);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, ri).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kSignalRaise, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  QREQUIRE(close_one(s2->comp.r0));
+
+  // Bug 2 (Severity 2) & Bug 4 (Severity 4):
+  // Create child domain, create memory owned by child while root keeps handle, kill child:
+  // - child domain is reclaimed immediately (memory orphaned to parent!)
+  // - child_dom_h is immediately revoked (ThreadCreate fails with Revoked!)
+  const usize doms_before = k.arenas().domains.live_count();
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child_dom_h = dc->comp.r0;
+  auto cm = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached),
+       child_dom_h, 0, 0});
+  QREQUIRE(cm.has_value() && cm->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDomainKill, {child_dom_h, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  // Child domain reclaimed even though root still holds cm!
+  QEXPECT(k.arenas().domains.live_count() == doms_before);
+  // Trying ThreadCreate on killed child_dom_h returns Revoked!
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadCreate, {child_dom_h, pc, sp, 0u, 0, 0})
+              ->comp.status == Status::Revoked);
+  QREQUIRE(close_one(cm->comp.r0));
+
+  // Bug 3 (Severity 3): Destroying an endpoint with a queued kernel-fault call AND a queued
+  // unrelated user caller must wake the unrelated user caller with PeerDead (not stuck!).
+  auto ep_mix = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep_mix.has_value() && ep_mix->comp.status == Status::Ok);
+  const u64 ep_mix_h = ep_mix->comp.r0;
+
+  auto dc_f = invoke_syscall(k, hw, syscall::kDomainCreate, {2u, 4u, 0u, 0, 0, 0});
+  QREQUIRE(dc_f.has_value() && dc_f->comp.status == Status::Ok);
+  auto sc_70 = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc_70.has_value());
+  auto tf = invoke_syscall(k, hw, syscall::kThreadCreate, {dc_f->comp.r0, pc, sp, 0u, 0, 0});
+  QREQUIRE(tf.has_value() && tf->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {tf->comp.r0, ep_mix_h, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tf->comp.r0, *sc_70, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  // Trigger fault -> queues CallOriginKernelFault on ep_mix!
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntryFault{FaultInfo{FaultClass::MemoryAccess, 2u, 0x1000u, pc, 0u}});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  // Now queue an unrelated user caller behind the fault call on ep_mix
+  auto tu = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(tu.has_value() && tu->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tu->comp.r0, *sc_70, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  const auto tu_tid = *k.current_thread(CpuId::boot());
+  MsgBlock empty_msg{};
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kMsgVa2).value(), empty_msg.to_bytes()).has_value());
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {ep_mix_h, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  // Destroy ep_mix -> fault call triggers deferred domain teardown, AND tu wakes with PeerDead!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapDestroy, {ep_mix_h, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.last_completion(tu_tid)->status == Status::PeerDead);
+  // Exit tu back to root
+  QREQUIRE(k.current_thread(CpuId::boot()) == tu_tid);
+  (void)sim_entry(k, hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0, 0, 0, 0, 0, 0}});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  // Bug 5 (Severity 5): On 2 CPUs, suspending a thread running on CPU 1 + EntryCrossCpu stops it!
+  auto t_cpu1 = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(t_cpu1.has_value() && t_cpu1->comp.status == Status::Ok);
+  // Start pinned to CPU 1 (a[2] = cpu_id + 1 = 2)
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {t_cpu1->comp.r0, h.root_sched.raw(), 2u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  // Schedule CPU 1 via EntryTimer -> t_cpu1 is now running on CPU 1!
+  Exit ex_c1 = sim_entry(k, hw, CpuId{1}, EntryTimer{});
+  QREQUIRE(ex_c1.holds<ExitRun>());
+  const auto c1_tid = *k.current_thread(CpuId{1});
+
+  // CPU 0 suspends t_cpu1 -> sets StopStopping and kicks CPU 1!
+  const usize kicks_before = hw.kicks.size();
+  auto susp_c1 = invoke_syscall(k, hw, syscall::kThreadSuspend, {t_cpu1->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(susp_c1.has_value() && susp_c1->comp.status == Status::Ok);
+  QEXPECT(hw.kicks.size() == kicks_before + 1u);
+
+  // CPU 1 handles EntryCrossCpu -> settle_stop parks t_cpu1 as StopStopped, CPU 1 goes idle!
+  Exit ex_idle = sim_entry(k, hw, CpuId{1}, EntryCrossCpu{});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(ex_idle.holds<ExitIdle>());
+  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+
+  // Bug 6: ThreadInterrupt on a merely-suspended thread must NOT overwrite its last_completion!
+  const auto saved_comp = k.last_completion(c1_tid);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInterrupt, {t_cpu1->comp.r0, 0, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  QEXPECT(k.last_completion(c1_tid) == saved_comp);
+  QREQUIRE(close_one(susp_c1->comp.r0));
+
+  // Verify the 3 new invariant checks catch deliberate corruption:
+  auto& arenas = const_cast<KernelArenas&>(k.arenas());
+  // 1) ReclaimableDeadDomain
+  auto dead_d = arenas.domains.alloc(DomainRecord{
+      .parent = root_dom, .phase = DomainPhase::Dead});
+  QREQUIRE(dead_d.has_value());
+  auto inv_rd = k.check_invariants();
+  QREQUIRE(!inv_rd.has_value() && inv_rd.error() == InvariantError::ReclaimableDeadDomain);
+  arenas.domains.release(dead_d->idx);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // 2) LiveThreadInDeadDomain
+  auto* root_d = arenas.domains.get_idx_mut(root_dom);
+  root_d->phase = DomainPhase::Dying;
+  auto inv_lt = k.check_invariants();
+  QREQUIRE(!inv_lt.has_value() && inv_lt.error() == InvariantError::LiveThreadInDeadDomain);
+  root_d->phase = DomainPhase::Alive;
+  QREQUIRE(k.check_invariants().has_value());
+
+  // 3) OrphanedIpcCaller
+  auto* c1_rec = arenas.threads.get_idx_mut(c1_tid.idx);
+  QREQUIRE(c1_rec != nullptr);
+  const auto saved_lc = c1_rec->lifecycle;
+  c1_rec->lifecycle = ThreadActive{
+      .sched = *SlotIdx<SchedTag>::from_raw(0u),
+      .exec = ExecBlocked{
+          BlockIpcReply{GenId<CallTag>{*SlotIdx<CallTag>::from_raw(0u), Gen<CallTag>::initial()}},
+          nullopt},
+      .arrival = Instant::zero(),
+  };
+  auto inv_oi = k.check_invariants();
+  QREQUIRE(!inv_oi.has_value() && inv_oi.error() == InvariantError::OrphanedIpcCaller);
+  c1_rec->lifecycle = saved_lc;
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression tests for parent-before-child kill leak & 2-CPU block-before-settle
+// ---------------------------------------------------------------------------
+QTEST(parent_kill_and_2cpu_settle_regression) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.cpus = 2;
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  const auto msg2_ptr = UserPtr::from_raw(kMsgVa2).value();
+
+  auto close_one = [&](u64 hv) -> bool {
+    Array<u8, CloseItem::kSize> cl{};
+    write_u64_le(Span<u8>(cl), 0x08, hv);
+    if (!hw.write_user(root_dom, scratch_ptr, cl).has_value()) return false;
+    auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+    return r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u;
+  };
+
+  // Bug 1: Parent killed before child whose memory another domain (root) holds.
+  // Root -> Parent -> Child; Child owns mem (handle held by Root).
+  // Kill Parent, then kill Child, then close mem -> BOTH Parent and Child must be reclaimed!
+  QREQUIRE(k.arenas().domains.live_count() == 1u);
+  auto ep_setup = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep_setup.has_value() && ep_setup->comp.status == Status::Ok);
+  const u64 ep_setup_h = ep_setup->comp.r0;
+
+  auto p_dom = invoke_syscall(k, hw, syscall::kDomainCreate, {8u, 20u, 0u, 0, 0, 0});
+  QREQUIRE(p_dom.has_value() && p_dom->comp.status == Status::Ok);
+  const u64 parent_h = p_dom->comp.r0;
+  const auto parent_dom_idx = SlotIdx<DomainTag>::from_raw(1u).value();
+  install_scratch_pages(hw, parent_dom_idx);
+
+  // Copy ep_setup into parent domain so t_parent can pass child_h and mem_h back to root
+  CopyItem ci{};
+  ci.mask = EndpointRights::all().bits;
+  ci.h = ep_setup_h;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, ci.to_bytes()).has_value());
+  auto cp_ep = invoke_syscall(k, hw, syscall::kCapCopy, {parent_h, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cp_ep.has_value() && cp_ep->comp.status == Status::Ok && cp_ep->comp.r0 == 1u);
+  Array<u8, CopyItem::kSize> ci_out{};
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, ci_out).has_value());
+  const u64 ep_in_parent = read_u64_le(Span<const u8>(ci_out), 0x10);
+
+  auto sc_70 = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc_70.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tp = invoke_syscall(k, hw, syscall::kThreadCreate, {parent_h, pc, sp, 0u, 0, 0});
+  QREQUIRE(tp.has_value() && tp->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tp->comp.r0, *sc_70, 1u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  // t_parent is now running on CPU 0!
+  const auto tp_tid = *k.current_thread(CpuId::boot());
+  QREQUIRE(tp_tid != h.root_thread);
+
+  // t_parent creates child domain (true child of parent!) and memory owned by child
+  (void)sim_entry(k, hw, CpuId::boot(), EntrySyscall{syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0}});
+  QREQUIRE(k.last_completion(tp_tid)->status == Status::Ok);
+  const u64 child_in_parent = k.last_completion(tp_tid)->r0;
+
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kMemCreate,
+                               {1u, static_cast<u64>(PageProt::ReadWrite),
+                                static_cast<u64>(CoherenceClass::Cached), child_in_parent, 0, 0}});
+  QREQUIRE(k.last_completion(tp_tid)->status == Status::Ok);
+  const u64 mem_in_parent = k.last_completion(tp_tid)->r0;
+  QREQUIRE(k.arenas().domains.live_count() == 3u);
+
+  // t_parent sends child_h and mem_h to root via IpcCall on ep_in_parent
+  MsgBlock pass_msg{};
+  pass_msg.cap_count = 2u;
+  pass_msg.caps[0] = child_in_parent;
+  pass_msg.caps[1] = mem_in_parent;
+  pass_msg.rights[0] = DomainRights::all().bits;
+  pass_msg.rights[1] = MemoryRights::all().bits;
+  QREQUIRE(hw.write_user(parent_dom_idx, msg2_ptr, pass_msg.to_bytes()).has_value());
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {ep_in_parent, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  // Root receives child_h and mem_h from t_parent
+  auto rx_setup = invoke_syscall(k, hw, syscall::kIpcRecv, {ep_setup_h, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+  QREQUIRE(rx_setup.has_value() && rx_setup->comp.status == Status::Ok);
+  Array<u8, MsgBlock::kSize> rx_raw{};
+  QREQUIRE(hw.read_user(root_dom, msg2_ptr, rx_raw).has_value());
+  const MsgBlock rx_m = MsgBlock::from_bytes(rx_raw);
+  QREQUIRE(rx_m.cap_count == 2u);
+  const u64 child_h = rx_m.caps[0];
+  const u64 mem_h = rx_m.caps[1];
+
+  // Kill parent FIRST (revokes parent handle, parent becomes Dead with children==1)
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDomainKill, {parent_h, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(k.arenas().domains.live_count() == 3u);
+
+  // Kill child SECOND -> child orphans mem up through Dead parent to Root, both reaped!
+  auto kd_child = invoke_syscall(k, hw, syscall::kDomainKill, {child_h, 0, 0, 0, 0, 0});
+  if (!kd_child.has_value() || kd_child->comp.status != Status::Ok) {
+    std::fprintf(stderr, "  DomainKill(child_h=%llu) failed status=%u\n",
+                 static_cast<unsigned long long>(child_h),
+                 kd_child ? static_cast<unsigned>(kd_child->comp.status) : 999u);
+  }
+  QREQUIRE(kd_child.has_value() && kd_child->comp.status == Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(k.arenas().domains.live_count() == 1u);
+
+  // Close last memory handle -> memory freed cleanly and invariants hold
+  QREQUIRE(close_one(mem_h));
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(k.arenas().domains.live_count() == 1u);
+
+  // Bug 2: On 2 CPUs, target is suspended while running on CPU 1, then blocks in IpcRecv
+  // BEFORE EntryCrossCpu arrives. It must settle to StopStopped (with wait intact),
+  // ThreadReadState must succeed, and waking it via IpcCall must NOT let it run until resumed!
+  auto ep = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  const u64 ep_h = ep->comp.r0;
+
+  auto t1 = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(t1.has_value() && t1->comp.status == Status::Ok);
+  const u64 t1_h = t1->comp.r0;
+  // Pin t1 to CPU 1 (a[2] = cpu_id + 1 = 2)
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {t1_h, h.root_sched.raw(), 2u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  Exit ex1 = sim_entry(k, hw, CpuId{1}, EntryTimer{});
+  QREQUIRE(ex1.holds<ExitRun>());
+  const auto t1_tid = *k.current_thread(CpuId{1});
+
+  // CPU 0 suspends t1 -> StopStopping
+  auto susp = invoke_syscall(k, hw, syscall::kThreadSuspend, {t1_h, 0u, 0, 0, 0, 0});
+  QREQUIRE(susp.has_value() && susp->comp.status == Status::Ok);
+  const u64 susp_h = susp->comp.r0;
+
+  // Before EntryCrossCpu, CPU 1 executes IpcRecv (blocks on ep) -> must settle to StopStopped!
+  Exit ex_blk = sim_entry(k, hw, CpuId{1},
+                          EntrySyscall{syscall::kIpcRecv,
+                                       {ep_h, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(ex_blk.holds<ExitIdle>());
+  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+
+  // ThreadReadState must succeed (NOT Status::NotStopped)!
+  auto rs = invoke_syscall(k, hw, syscall::kThreadReadState, {t1_h, 0u, kScratchVa, 160u, 0, 0});
+  QREQUIRE(rs.has_value());
+  QEXPECT(rs->comp.status == Status::Ok);
+
+  // Send a message to ep from a second thread -> wakes t1 from BlockIpcReceive to ExecReady,
+  // but t1 is still StopStopped so CPU 1 MUST remain idle!
+  auto t2 = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(t2.has_value() && t2->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {t2->comp.r0, *sc_70, 1u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(k.current_thread(CpuId::boot()) != h.root_thread);
+  MsgBlock call_msg{};
+  call_msg.data_len = 4u;
+  call_msg.data[0] = 0x42u;
+  QREQUIRE(hw.write_user(root_dom, msg2_ptr, call_msg.to_bytes()).has_value());
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {ep_h, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
+  QREQUIRE(k.check_invariants().has_value());
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+
+  // Schedule CPU 1 -> t1 MUST NOT run while suspend token is still held!
+  Exit ex_still_stopped = sim_entry(k, hw, CpuId{1}, EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(ex_still_stopped.holds<ExitIdle>());
+  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+
+  // Close suspend token -> t1 becomes runnable and runs on CPU 1 with IpcRecv Ok completion!
+  QREQUIRE(close_one(susp_h));
+  Exit ex_resumed = sim_entry(k, hw, CpuId{1}, EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
+  QREQUIRE(ex_resumed.holds<ExitRun>());
+  QEXPECT(k.current_thread(CpuId{1}) == t1_tid);
+  QEXPECT(k.last_completion(t1_tid)->status == Status::Ok);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multi-domain 2-CPU seeded random-syscall fuzzer (typed handles + coverage)
+// ---------------------------------------------------------------------------
+QTEST(multi_domain_two_cpu_fuzz) {
+  u32 total_suspends = 0;
+  u32 total_kills = 0;
+  u32 total_ipc_deliveries = 0;
+  u32 total_fault_deliveries = 0;
+  u32 total_handle_copies = 0;
+
+  constexpr u32 kSeeds = 16u;
+  constexpr u32 kStepsPerSeed = 250u;
+
+  for (u32 seed = 1u; seed <= kSeeds; ++seed) {
+    HostKernelBacking backing{};
+    SimHw hw(Granule::K4);
+    BootConfig cfg{};
+    cfg.cpus = 2;
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    QREQUIRE(booted.has_value());
+    Kernel k = move(booted->kernel);
+    const BootHandles h = booted->handles;
+    const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+
+    // Track which live domain address spaces have scratch pages mapped.
+    u64 mapped_doms_mask = 0u;
+    auto sync_scratch_pages = [&]() {
+      for (u32 d = 0; d < 64u && d < k.arenas().domains.capacity(); ++d) {
+        auto didx = SlotIdx<DomainTag>::from_raw(d).value();
+        const auto* dom = k.arenas().domains.get_idx(didx);
+        const bool alive = (dom != nullptr && dom->phase == DomainPhase::Alive);
+        const u64 bit = 1ull << d;
+        if (alive && (mapped_doms_mask & bit) == 0u) {
+          install_scratch_pages(hw, didx);
+          mapped_doms_mask |= bit;
+        } else if (!alive && (mapped_doms_mask & bit) != 0u) {
+          mapped_doms_mask &= ~bit;
+        }
+      }
+    };
+    sync_scratch_pages();
+    const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+    const auto msg2_ptr = UserPtr::from_raw(kMsgVa2).value();
+
+    u64 rng = 0xD1B5'4A32'D192'ED03ull ^ (static_cast<u64>(seed) * 0x9E37'79B9'7F4A'7C15ull);
+    auto next = [&]() -> u64 {
+      rng ^= rng >> 12u;
+      rng ^= rng << 25u;
+      rng ^= rng >> 27u;
+      return rng * 0x2545'F491'4F6C'DD1Dull;
+    };
+
+    struct Pool {
+      Array<u64, 16> items{};
+      usize len{0};
+      void add(u64 v) noexcept {
+        if (v == 0) return;
+        for (usize i = 0; i < len; ++i) {
+          if (items[i] == v) return;
+        }
+        if (len < items.size()) items[len++] = v;
+        else items[v % items.size()] = v;
+      }
+      u64 pick(u64 r) const noexcept { return (len > 0) ? items[r % len] : 0u; }
+      void remove_at(usize idx) noexcept {
+        if (idx < len) {
+          items[idx] = items[len - 1u];
+          --len;
+        }
+      }
+    };
+
+    Pool doms{};
+    Pool threads{};
+    Pool endpoints{};
+    Pool mems{};
+    Pool suspends{};
+
+    const u64 pc = cfg.user.base.raw + 0x20000u;
+    const u64 sp = cfg.user.base.raw + 0x30000u;
+
+    auto root_call = [&](u32 num, Array<u64, 6> a) -> qstd::Optional<Completion> {
+      if (k.current_thread(CpuId::boot()) != h.root_thread) return nullopt;
+      (void)sim_entry(k, hw, CpuId::boot(), EntrySyscall{num, a});
+      if (!k.check_invariants().has_value()) return nullopt;
+      sync_scratch_pages();
+      return k.last_completion(h.root_thread);
+    };
+
+    // Pre-seed rich multi-domain state:
+    // Root -> Parent -> Child, fault_ep, 2 IPC endpoints, memory owned by child, 3 worker threads.
+    auto fault_ep_c = root_call(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0});
+    QREQUIRE(fault_ep_c.has_value() && fault_ep_c->status == Status::Ok);
+    const u64 fault_ep = fault_ep_c->r0;
+
+    auto ep0_c = root_call(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0});
+    QREQUIRE(ep0_c.has_value() && ep0_c->status == Status::Ok);
+    const u64 ep0 = ep0_c->r0;
+    endpoints.add(ep0);
+
+    auto ep1_c = root_call(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0});
+    QREQUIRE(ep1_c.has_value() && ep1_c->status == Status::Ok);
+    endpoints.add(ep1_c->r0);
+
+    auto p_dom = root_call(syscall::kDomainCreate, {12u, 24u, 0u, 0, 0, 0});
+    QREQUIRE(p_dom.has_value() && p_dom->status == Status::Ok);
+    doms.add(p_dom->r0);
+
+    auto c_dom = root_call(syscall::kDomainCreate, {6u, 12u, 0u, 0, 0, 0});
+    QREQUIRE(c_dom.has_value() && c_dom->status == Status::Ok);
+    doms.add(c_dom->r0);
+
+    if (auto cm = root_call(syscall::kMemCreate,
+                            {1u, static_cast<u64>(PageProt::ReadWrite),
+                             static_cast<u64>(CoherenceClass::Cached), c_dom->r0, 0, 0});
+        cm && cm->status == Status::Ok) {
+      mems.add(cm->r0);
+    }
+
+    // Bind fault_ep to parent and child domains
+    (void)root_call(syscall::kFaultBind, {p_dom->r0, fault_ep, 0, 0, 0, 0});
+    (void)root_call(syscall::kFaultBind, {c_dom->r0, fault_ep, 0, 0, 0, 0});
+
+    // Copy ep0 into parent & child domains so child threads can IPC too
+    const Array<u64, 2> copy_doms{p_dom->r0, c_dom->r0};
+    Array<u64, 64> dom_ep_handle{};
+    dom_ep_handle[0] = ep0;
+    for (u64 target_d : copy_doms) {
+      CopyItem ci{};
+      ci.mask = EndpointRights::all().bits;
+      ci.h = ep0;
+      (void)hw.write_user(root_dom, scratch_ptr, ci.to_bytes());
+      if (auto cp = root_call(syscall::kCapCopy, {target_d, kScratchVa, 1u, 0, 0, 0});
+          cp && cp->status == Status::Ok && cp->r0 == 1u) {
+        Array<u8, CopyItem::kSize> ci_out{};
+        (void)hw.read_user(root_dom, scratch_ptr, ci_out);
+        const u64 new_ep = read_u64_le(Span<const u8>(ci_out), 0x10);
+        ++total_handle_copies;
+        // Record the copied endpoint handle for this child domain slot
+        for (u32 d = 1u; d < 16u; ++d) {
+          if (dom_ep_handle[d] == 0u && k.arenas().domains.get_idx(SlotIdx<DomainTag>::from_raw(d).value()) != nullptr) {
+            dom_ep_handle[d] = new_ep;
+            break;
+          }
+        }
+      }
+    }
+
+    // Start 3 worker threads: root worker (CPU 1), parent worker (floating), child worker (floating)
+    const Array<u64, 3> init_doms{h.self_domain.raw(), p_dom->r0, c_dom->r0};
+    const Array<u64, 3> init_cpus{2u, 0u, 0u};
+    for (usize w = 0; w < 3u; ++w) {
+      if (auto tc = root_call(syscall::kThreadCreate, {init_doms[w], pc, sp, w + 1u, 0, 0});
+          tc && tc->status == Status::Ok) {
+        threads.add(tc->r0);
+        if (w > 0) (void)root_call(syscall::kFaultBind, {tc->r0, fault_ep, 0, 0, 0, 0});
+        (void)root_call(syscall::kThreadStart, {tc->r0, h.root_sched.raw(), init_cpus[w], 0, 0, 0});
+      }
+    }
+
+    // Track per-thread active reply tokens for workers serving IPC
+    Array<u64, 32> reply_tok_by_slot{};
+
+    for (u32 step = 0; step < kStepsPerSeed; ++step) {
+      const CpuId cpu{static_cast<u16>(next() & 1u)};
+
+      // Sometimes deliver cross-CPU kick immediately, sometimes delay it so the other CPU
+      // executes a blocking syscall first (directly exercising Bug 2!).
+      if (!hw.kicks.empty() && (next() % 3u) == 0u) {
+        const CpuId kicked{hw.kicks.back()};
+        hw.kicks.pop_back();
+        (void)sim_entry(k, hw, kicked, EntryCrossCpu{});
+        QREQUIRE(k.check_invariants().has_value());
+        continue;
+      }
+      if (hw.timers[cpu.index()].has_value() && (next() % 4u) == 0u) {
+        hw.now_ns = hw.timers[cpu.index()]->ns;
+        (void)sim_entry(k, hw, cpu, EntryTimer{});
+        QREQUIRE(k.check_invariants().has_value());
+        continue;
+      }
+
+      auto cur = k.current_thread(cpu);
+      if (!cur.has_value()) {
+        hw.now_ns += 10u;
+        (void)sim_entry(k, hw, cpu, EntryTimer{});
+        QREQUIRE(k.check_invariants().has_value());
+        continue;
+      }
+
+      const bool is_root = (*cur == h.root_thread);
+      const u32 cur_slot = cur->idx.raw() % 32u;
+
+      if (!is_root) {
+        // Worker thread actions: fault, IPC recv/call/reply, yield!
+        // Note: in child domains, the copied ep0 is handle 1 (slot 0 in child cap table) or ep0 in root.
+        const auto* trec = k.arenas().threads.get_idx(cur->idx);
+        const u32 dslot = (trec != nullptr && trec->domain.idx.raw() < 64u) ? trec->domain.idx.raw() : 0u;
+        const u64 worker_ep = (dom_ep_handle[dslot] != 0u) ? dom_ep_handle[dslot] : ep0;
+        const u32 wop = static_cast<u32>(next() % 11u);
+
+        if (reply_tok_by_slot[cur_slot] != 0u && wop < 4u) {
+          const u64 rtok = reply_tok_by_slot[cur_slot];
+          reply_tok_by_slot[cur_slot] = 0u;
+          MsgBlock rep{};
+          rep.data_len = 4u;
+          if (trec != nullptr) {
+            (void)hw.write_user(trec->domain.idx, msg2_ptr, rep.to_bytes());
+          }
+          (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kIpcReply, {rtok, kMsgVa2, 0, 0, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          continue;
+        }
+
+        if (wop == 0u || wop == 1u) {
+          // Trigger fault on child worker (never root!)
+          (void)sim_entry(k, hw, cpu,
+                          EntryFault{FaultInfo{FaultClass::MemoryAccess, 2u, 0x4000u + step, pc, 0u}});
+          QREQUIRE(k.check_invariants().has_value());
+          continue;
+        }
+        if (wop == 2u || wop == 3u) {
+          // Blocking IpcRecv with finite deadline (exercises 2-CPU block-before-settle + IPC delivery!)
+          const u64 dl = hw.now_ns + 40u;
+          (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kIpcRecv, {worker_ep, kMsgVa2, dl, 0, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+            ++total_ipc_deliveries;
+            reply_tok_by_slot[cur_slot] = comp->r0;
+          }
+          continue;
+        }
+        if (wop == 4u || wop == 5u) {
+          // Blocking IpcCall with finite deadline
+          MsgBlock m{};
+          m.data_len = 4u;
+          m.data[0] = static_cast<u8>(step & 0xFFu);
+          if (trec != nullptr) {
+            (void)hw.write_user(trec->domain.idx, msg2_ptr, m.to_bytes());
+          }
+          const u64 dl = hw.now_ns + 40u;
+          (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kIpcCall, {worker_ep, kMsgVa2, dl, 0, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+            ++total_ipc_deliveries;
+          }
+          continue;
+        }
+        if (wop == 6u && dslot != 0u) {
+          // Child worker creates a grandchild domain (real multi-level domain tree!)
+          (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kDomainCreate, {2u, 4u, 0u, 0, 0, 0}});
+          sync_scratch_pages();
+          auto inv_gc = k.check_invariants();
+          if (!inv_gc.has_value()) {
+            std::fprintf(stderr, "  fuzz seed %u step %u (grandchild DomainCreate): invariant %s\n",
+                         seed, step, invariant_error_name(inv_gc.error()));
+          }
+          QREQUIRE(inv_gc.has_value());
+          continue;
+        }
+        (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}});
+        QREQUIRE(k.check_invariants().has_value());
+        continue;
+      }
+
+      // Root thread actions: always keeps root alive and non-blocked!
+      const u32 op = static_cast<u32>(next() % 18u);
+      u32 sc_num = syscall::kTimeNow;
+      Array<u64, 6> args{0, 0, 0, 0, 0, 0};
+
+      switch (op) {
+        case 0:
+        case 17: {  // Poll fault_ep and resolve any queued fault!
+          (void)sim_entry(k, hw, cpu,
+                          EntrySyscall{syscall::kIpcRecv, {fault_ep, kMsgVa2, kDeadlinePoll, 0, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+            ++total_fault_deliveries;
+            const u64 disp = (next() % 4u == 0u) ? 1u : 0u;  // 75% Resume, 25% Terminate
+            (void)sim_entry(k, hw, cpu,
+                            EntrySyscall{syscall::kFaultResolve, {comp->r0, disp, 0, 0, 0, 0}});
+            QREQUIRE(k.check_invariants().has_value());
+          }
+          continue;
+        }
+        case 1:
+        case 16: {  // Create child domain
+          sc_num = syscall::kDomainCreate;
+          args = {4u, 8u, 0u, 0, 0, 0};
+          break;
+        }
+        case 2:
+        case 15: {  // Kill a child/parent domain (never self_domain!)
+          if (doms.len > 0) {
+            const usize idx = next() % doms.len;
+            const u64 target_kill = doms.items[idx];
+            doms.remove_at(idx);
+            sc_num = syscall::kDomainKill;
+            args = {target_kill, 0, 0, 0, 0, 0};
+          }
+          break;
+        }
+        case 3:
+        case 4: {  // Create + immediately start a worker thread in root or child domain
+          const u64 target_d = (doms.len > 0 && (next() % 3u) != 0u) ? doms.pick(next()) : h.self_domain.raw();
+          (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kThreadCreate, {target_d, pc, sp, step, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+            const u64 th = comp->r0;
+            threads.add(th);
+            if (target_d != h.self_domain.raw()) {
+              (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kFaultBind, {th, fault_ep, 0, 0, 0, 0}});
+              QREQUIRE(k.check_invariants().has_value());
+            }
+            const u64 cpu_pin = next() % 3u;
+            (void)sim_entry(k, hw, cpu,
+                            EntrySyscall{syscall::kThreadStart, {th, h.root_sched.raw(), cpu_pin, 0, 0, 0}});
+            QREQUIRE(k.check_invariants().has_value());
+          }
+          continue;
+        }
+        case 5:
+        case 6: {  // Suspend a worker thread (prune revoked handles)
+          if (threads.len > 0) {
+            const usize idx = next() % threads.len;
+            const u64 th = threads.items[idx];
+            (void)sim_entry(k, hw, cpu, EntrySyscall{syscall::kThreadSuspend, {th, 0u, 0, 0, 0, 0}});
+            QREQUIRE(k.check_invariants().has_value());
+            if (auto comp = k.last_completion(*cur)) {
+              if (comp->status == Status::Ok) {
+                suspends.add(comp->r0);
+                ++total_suspends;
+              } else if (comp->status == Status::Revoked) {
+                threads.remove_at(idx);
+              }
+            }
+            continue;
+          }
+          break;
+        }
+        case 7: {  // Read state of a worker thread
+          if (threads.len > 0) {
+            sc_num = syscall::kThreadReadState;
+            args = {threads.pick(next()), 0u, kScratchVa, 160u, 0, 0};
+          }
+          break;
+        }
+        case 8: {  // Close a suspend token (resuming stopped thread!)
+          if (suspends.len > 0) {
+            const usize idx = next() % suspends.len;
+            Array<u8, CloseItem::kSize> cl{};
+            write_u64_le(Span<u8>(cl), 0x08, suspends.items[idx]);
+            (void)hw.write_user(root_dom, scratch_ptr, cl);
+            suspends.remove_at(idx);
+            sc_num = syscall::kCapClose;
+            args = {kScratchVa, 1u, 0, 0, 0, 0};
+          }
+          break;
+        }
+        case 9: {  // Create memory owned by a child domain while root keeps the handle
+          const u64 owner_d = (doms.len > 0) ? doms.pick(next()) : 0u;
+          sc_num = syscall::kMemCreate;
+          args = {1u, static_cast<u64>(PageProt::ReadWrite),
+                  static_cast<u64>(CoherenceClass::Cached), owner_d, 0, 0};
+          break;
+        }
+        case 10: {  // Close a memory handle in root (triggers deferred dead-domain reap if any)
+          if (mems.len > 0) {
+            const usize idx = next() % mems.len;
+            Array<u8, CloseItem::kSize> cl{};
+            write_u64_le(Span<u8>(cl), 0x08, mems.items[idx]);
+            (void)hw.write_user(root_dom, scratch_ptr, cl);
+            mems.remove_at(idx);
+            sc_num = syscall::kCapClose;
+            args = {kScratchVa, 1u, 0, 0, 0, 0};
+          }
+          break;
+        }
+        case 11: {  // Copy endpoint/memory handle into root or a child domain
+          if (endpoints.len > 0) {
+            const u64 src = endpoints.pick(next());
+            const u64 dst = (doms.len > 0 && (next() & 1u) == 0u) ? doms.pick(next()) : h.self_domain.raw();
+            CopyItem ci{};
+            ci.mask = EndpointRights::all().bits;
+            ci.h = src;
+            (void)hw.write_user(root_dom, scratch_ptr, ci.to_bytes());
+            sc_num = syscall::kCapCopy;
+            args = {dst, kScratchVa, 1u, 0, 0, 0};
+          }
+          break;
+        }
+        case 12:
+        case 13:
+        case 14: {  // Root IpcRecv on ep0 with poll timeout (never blocks root; replies immediately!)
+          (void)sim_entry(k, hw, cpu,
+                          EntrySyscall{syscall::kIpcRecv, {ep0, kMsgVa2, kDeadlinePoll, 0, 0, 0}});
+          QREQUIRE(k.check_invariants().has_value());
+          if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+            ++total_ipc_deliveries;
+            MsgBlock rep{};
+            rep.data_len = 4u;
+            (void)hw.write_user(root_dom, msg2_ptr, rep.to_bytes());
+            (void)sim_entry(k, hw, cpu,
+                            EntrySyscall{syscall::kIpcReply, {comp->r0, kMsgVa2, 0, 0, 0, 0}});
+            QREQUIRE(k.check_invariants().has_value());
+          }
+          continue;
+        }
+        default: {
+          if ((next() & 3u) == 0u) {
+            sc_num = syscall::kThreadYield;
+          } else if (threads.len > 0) {
+            sc_num = syscall::kThreadInterrupt;
+            args = {threads.pick(next()), 0, 0, 0, 0, 0};
+          }
+          break;
+        }
+      }
+
+      (void)sim_entry(k, hw, cpu, EntrySyscall{sc_num, args});
+      sync_scratch_pages();
+      auto inv = k.check_invariants();
+      if (!inv.has_value()) {
+        std::fprintf(stderr, "  2cpu fuzz seed %u step %u (cpu %u sc 0x%x): invariant %s\n",
+                     seed, step, cpu.raw, sc_num, invariant_error_name(inv.error()));
+        QREQUIRE(false);
+      }
+      if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
+        if (sc_num == syscall::kDomainCreate) doms.add(comp->r0);
+        else if (sc_num == syscall::kDomainKill) ++total_kills;
+        else if (sc_num == syscall::kThreadSuspend) {
+          suspends.add(comp->r0);
+          ++total_suspends;
+        } else if (sc_num == syscall::kMemCreate) mems.add(comp->r0);
+        else if (sc_num == syscall::kCapCopy) ++total_handle_copies;
+        else if (sc_num == syscall::kIpcCall) ++total_ipc_deliveries;
+      }
+    }
+  }
+
+  // Assert meaningful coverage across all 16 seeds!
+  if (total_suspends < 20u || total_kills < 15u || total_ipc_deliveries < 15u ||
+      total_fault_deliveries < 10u || total_handle_copies < 32u) {
+    std::fprintf(stderr, "  fuzz coverage: susp=%u kills=%u ipc=%u faults=%u copies=%u\n",
+                 total_suspends, total_kills, total_ipc_deliveries,
+                 total_fault_deliveries, total_handle_copies);
+  }
+  QEXPECT(total_suspends >= 20u);
+  QEXPECT(total_kills >= 15u);
+  QEXPECT(total_ipc_deliveries >= 15u);
+  QEXPECT(total_fault_deliveries >= 10u);
+  QEXPECT(total_handle_copies >= 32u);
+}
+
+QTEST_MAIN("lifecycle_fault")

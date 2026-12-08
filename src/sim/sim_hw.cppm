@@ -79,6 +79,8 @@ struct HostKernelCapacities {
   usize waitsets{16};
   usize regs{64};
   usize addr_recs{32};
+  usize suspends{32};
+  usize faults{32};
   usize frames{256};
 };
 
@@ -100,6 +102,8 @@ class HostKernelBacking {
         waitsets_(caps.waitsets),
         regs_(caps.regs),
         addr_recs_(caps.addr_recs),
+        suspends_(caps.suspends),
+        faults_(caps.faults),
         frames_(caps.frames) {}
 
   HostKernelBacking(const HostKernelBacking&) = delete;
@@ -139,6 +143,10 @@ class HostKernelBacking {
         qstd::Span<Slot<RegRecord, RegTag>>(regs_.data(), regs_.size()));
     a.addr_recs = Arena<AddrRec, AddrRecTag>::init(
         qstd::Span<Slot<AddrRec, AddrRecTag>>(addr_recs_.data(), addr_recs_.size()));
+    a.suspends = Arena<SuspendRecord, SuspendTag>::init(
+        qstd::Span<Slot<SuspendRecord, SuspendTag>>(suspends_.data(), suspends_.size()));
+    a.faults = Arena<FaultRecord, FaultTag>::init(
+        qstd::Span<Slot<FaultRecord, FaultTag>>(faults_.data(), faults_.size()));
     a.frames = FrameTable::init(
         qstd::Span<FrameView>(frames_.data(), frames_.size()), granule);
     return a;
@@ -160,6 +168,8 @@ class HostKernelBacking {
   std::vector<Slot<WaitSetRecord, WaitSetTag>> waitsets_;
   std::vector<Slot<RegRecord, RegTag>> regs_;
   std::vector<Slot<AddrRec, AddrRecTag>> addr_recs_;
+  std::vector<Slot<SuspendRecord, SuspendTag>> suspends_;
+  std::vector<Slot<FaultRecord, FaultTag>> faults_;
   std::vector<FrameView> frames_;
 };
 

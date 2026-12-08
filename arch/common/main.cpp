@@ -33,6 +33,8 @@ constinit Array<Slot<SignalRecord, SignalTag>, 8> g_signals{};
 constinit Array<Slot<WaitSetRecord, WaitSetTag>, 4> g_waitsets{};
 constinit Array<Slot<RegRecord, RegTag>, 8> g_regs{};
 constinit Array<Slot<AddrRec, AddrRecTag>, 8> g_addr_recs{};
+constinit Array<Slot<SuspendRecord, SuspendTag>, 8> g_suspends{};
+constinit Array<Slot<FaultRecord, FaultTag>, 8> g_faults{};
 constinit Array<FrameView, 32> g_frames{};
 
 struct BareMetalConsole {
@@ -127,6 +129,8 @@ KernelArenas init_bare_metal_arenas() noexcept {
   a.waitsets = Arena<WaitSetRecord, WaitSetTag>::init(g_waitsets);
   a.regs = Arena<RegRecord, RegTag>::init(g_regs);
   a.addr_recs = Arena<AddrRec, AddrRecTag>::init(g_addr_recs);
+  a.suspends = Arena<SuspendRecord, SuspendTag>::init(g_suspends);
+  a.faults = Arena<FaultRecord, FaultTag>::init(g_faults);
   a.frames = FrameTable::init(g_frames, Granule::K4);
   return a;
 }

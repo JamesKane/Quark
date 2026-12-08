@@ -38,6 +38,13 @@ struct Bounded {
     return Bounded{limit, *next};
   }
 
+  constexpr qstd::Optional<Bounded> shed(Count<Unit> n) const noexcept {
+    auto next_used = used.checked_sub(n);
+    auto next_limit = limit.checked_sub(n);
+    if (!next_used || !next_limit) return qstd::nullopt;
+    return Bounded{*next_limit, *next_used};
+  }
+
   constexpr bool operator==(const Bounded&) const noexcept = default;
 };
 
@@ -93,6 +100,16 @@ struct Quota {
     return Quota{*next};
   }
 
+  constexpr qstd::Optional<Quota> shed(Count<Unit> n) const noexcept {
+    if (inner.template holds<QuotaUnlimited>()) {
+      return *this;
+    }
+    const auto* b = inner.template get_if<Bounded<Unit>>();
+    auto next = b->shed(n);
+    if (!next) return qstd::nullopt;
+    return Quota{*next};
+  }
+
   constexpr bool operator==(const Quota&) const noexcept = default;
 };
 
@@ -109,15 +126,24 @@ struct DomainBudget {
 
 enum class DomainPhase : u8 {
   Alive = 0,
-  Dead = 1,
+  Dying = 1,
+  Dead = 2,
+};
+
+struct FaultBinding {
+  GenId<EndpointTag> endpoint;
+  u64 epoch{0};
+  constexpr bool operator==(const FaultBinding&) const noexcept = default;
 };
 
 struct DomainRecord {
   qstd::Optional<SlotIdx<DomainTag>> parent{};
+  u32 children{0};
   DomainPolicy policy{DomainPolicy::root()};
   DomainBudget budget{DomainBudget::unlimited()};
   qstd::Optional<SlotIdx<RegionTag>> root_region{};
   CapChunkList cap_table{CapChunkList::empty()};
+  qstd::Optional<FaultBinding> fault_binding{};
   u32 live_caps{0};
   u32 live_threads{0};
   DomainPhase phase{DomainPhase::Alive};
@@ -191,7 +217,35 @@ struct BlockAddrWait {
   SlotIdx<AddrRecTag> rec;
   constexpr bool operator==(const BlockAddrWait&) const noexcept = default;
 };
-using BlockReason = qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait>;
+struct BlockStopped {
+  constexpr bool operator==(const BlockStopped&) const noexcept = default;
+};
+using BlockReason =
+    qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait, BlockStopped>;
+
+struct StopRunning {
+  constexpr bool operator==(const StopRunning&) const noexcept = default;
+};
+struct StopStopping {
+  u16 active_tokens{0};
+  bool settle{false};
+  constexpr bool operator==(const StopStopping&) const noexcept = default;
+};
+struct StopStopped {
+  u16 active_tokens{0};
+  constexpr bool operator==(const StopStopped&) const noexcept = default;
+};
+using StopOverlay = qstd::Variant<StopRunning, StopStopping, StopStopped>;
+
+constexpr u16 stop_count(const StopOverlay& s) noexcept {
+  if (const auto* st = s.get_if<StopStopping>()) return st->active_tokens;
+  if (const auto* sd = s.get_if<StopStopped>()) return sd->active_tokens;
+  return 0u;
+}
+
+constexpr bool stop_is_stopped(const StopOverlay& s) noexcept {
+  return s.holds<StopStopped>();
+}
 
 struct ExecReady {
   Priority queued_level{0};
@@ -207,7 +261,11 @@ struct ExecBlocked {
   qstd::Optional<Instant> deadline{};
   constexpr bool operator==(const ExecBlocked&) const noexcept = default;
 };
-using ExecState = qstd::Variant<ExecReady, ExecRunning, ExecBlocked>;
+struct ExecInFault {
+  GenId<FaultTag> token;
+  constexpr bool operator==(const ExecInFault&) const noexcept = default;
+};
+using ExecState = qstd::Variant<ExecReady, ExecRunning, ExecBlocked, ExecInFault>;
 
 struct ThreadCreated {
   UserPtr entry_pc;
@@ -219,6 +277,7 @@ struct ThreadActive {
   SlotIdx<SchedTag> sched;
   ExecState exec;
   Instant arrival{Instant::zero()};
+  StopOverlay stop{StopRunning{}};
   constexpr bool operator==(const ThreadActive&) const noexcept = default;
 };
 struct ThreadDying {
@@ -241,11 +300,33 @@ struct ThreadRecord {
   ThreadLifecycle lifecycle;
   PriorityState prio{};
   RqLink rq{RqLink::none()};
+  qstd::Optional<FaultBinding> fault_binding{};
   MsgBlock msg_slot{};
   qstd::Optional<UserPtr> out_va{};
   Completion last_completion{};
 
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
+};
+
+struct SuspendRecord {
+  GenId<ThreadTag> target;
+  SlotIdx<DomainTag> charged;
+  SuspendMode mode{SuspendMode::Immediate};
+  constexpr bool operator==(const SuspendRecord&) const noexcept = default;
+};
+
+enum class FaultStage : u8 {
+  Thread = 0,
+  Domain = 1,
+};
+
+struct FaultRecord {
+  GenId<ThreadTag> thread;
+  FaultInfo info{};
+  FaultStage stage{FaultStage::Thread};
+  u64 binding_epoch{0};
+  FaultDisposition disposition{FaultTryNext{}};
+  constexpr bool operator==(const FaultRecord&) const noexcept = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -289,6 +370,15 @@ enum class CallPhaseKind : u8 {
   Abandoned = 2,
 };
 
+struct CallOriginUser {
+  constexpr bool operator==(const CallOriginUser&) const noexcept = default;
+};
+struct CallOriginKernelFault {
+  GenId<FaultTag> fault;
+  constexpr bool operator==(const CallOriginKernelFault&) const noexcept = default;
+};
+using CallOrigin = qstd::Variant<CallOriginUser, CallOriginKernelFault>;
+
 struct CallRecord {
   GenId<EndpointTag> endpoint;
   GenId<ThreadTag> caller_thread;
@@ -296,6 +386,7 @@ struct CallRecord {
   Badge badge{Badge::none()};
   qstd::Array<qstd::Optional<CallCap>, kMaxMsgCaps> caps{};
   Links<CallTag> on_endpoint{Links<CallTag>::empty()};
+  CallOrigin origin{CallOriginUser{}};
   CallPhaseKind phase{CallPhaseKind::Queued};
   qstd::Optional<GenId<DomainTag>> server_domain{};
   qstd::Optional<GenId<ThreadTag>> server_thread{};
@@ -462,6 +553,11 @@ enum class InvariantError : u8 {
   WaitSetMalformed = 10,
   HandleRefsMismatch = 11,
   OwnedWaitMismatch = 12,
+  StopCountMismatch = 13,
+  StoppedThreadRunning = 14,
+  LiveThreadInDeadDomain = 15,
+  OrphanedIpcCaller = 16,
+  ReclaimableDeadDomain = 17,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -478,6 +574,11 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::WaitSetMalformed: return "WaitSetMalformed";
     case InvariantError::HandleRefsMismatch: return "HandleRefsMismatch";
     case InvariantError::OwnedWaitMismatch: return "OwnedWaitMismatch";
+    case InvariantError::StopCountMismatch: return "StopCountMismatch";
+    case InvariantError::StoppedThreadRunning: return "StoppedThreadRunning";
+    case InvariantError::LiveThreadInDeadDomain: return "LiveThreadInDeadDomain";
+    case InvariantError::OrphanedIpcCaller: return "OrphanedIpcCaller";
+    case InvariantError::ReclaimableDeadDomain: return "ReclaimableDeadDomain";
   }
   return "Unknown";
 }
@@ -501,6 +602,8 @@ struct KernelArenas {
   Arena<WaitSetRecord, WaitSetTag> waitsets{};
   Arena<RegRecord, RegTag> regs{};
   Arena<AddrRec, AddrRecTag> addr_recs{};
+  Arena<SuspendRecord, SuspendTag> suspends{};
+  Arena<FaultRecord, FaultTag> faults{};
   FrameTable frames{};
 
   KernelArenas() noexcept = default;
@@ -522,5 +625,7 @@ static_assert(qstd::is_trivially_copyable_v<SignalRecord>);
 static_assert(qstd::is_trivially_copyable_v<WaitSetRecord>);
 static_assert(qstd::is_trivially_copyable_v<RegRecord>);
 static_assert(qstd::is_trivially_copyable_v<AddrRec>);
+static_assert(qstd::is_trivially_copyable_v<SuspendRecord>);
+static_assert(qstd::is_trivially_copyable_v<FaultRecord>);
 
 }  // namespace quark::core

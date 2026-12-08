@@ -1,0 +1,562 @@
+// SPDX-License-Identifier: BSD-2-Clause
+export module quark.core:kernel_state;
+
+import quark.std;
+import quark.abi;
+import :arena;
+import :hw;
+import :cap;
+import :frames;
+import :range_tree;
+import :run_queue;
+import :records;
+
+export namespace quark::core {
+
+using qstd::u8;
+using qstd::u16;
+using qstd::u32;
+using qstd::u64;
+using qstd::usize;
+using namespace quark::abi;
+
+inline constexpr usize kMaxCpus = 8;
+
+// ---------------------------------------------------------------------------
+// Zero-overhead concept adapters over KernelArenas
+// ---------------------------------------------------------------------------
+struct KernelRangeStore {
+  KernelArenas* arenas;
+  Granule gran;
+
+  constexpr Granule granule() const noexcept { return gran; }
+
+  constexpr qstd::Optional<VaRange> region_range(SlotIdx<RegionTag> reg) const noexcept {
+    const auto* r = arenas->regions.get_idx(reg);
+    return r ? qstd::Optional<VaRange>{r->range} : qstd::nullopt;
+  }
+
+  constexpr qstd::Optional<RangeEntry> region_root(SlotIdx<RegionTag> reg) const noexcept {
+    const auto* r = arenas->regions.get_idx(reg);
+    return r ? r->entries : qstd::nullopt;
+  }
+
+  constexpr void set_region_root(SlotIdx<RegionTag> reg, qstd::Optional<RangeEntry> root) noexcept {
+    if (auto* r = arenas->regions.get_idx_mut(reg)) {
+      r->entries = root;
+    }
+  }
+
+  constexpr qstd::Optional<VaRange> entry_range(RangeEntry e) const noexcept {
+    if (const auto* reg = e.get_if<RangeEntryRegion>()) {
+      const auto* r = arenas->regions.get_idx(reg->id);
+      return r ? qstd::Optional<VaRange>{r->range} : qstd::nullopt;
+    }
+    if (const auto* map = e.get_if<RangeEntryMapping>()) {
+      const auto* m = arenas->mappings.get_idx(map->id);
+      return m ? qstd::Optional<VaRange>{m->va_range} : qstd::nullopt;
+    }
+    return qstd::nullopt;
+  }
+
+  constexpr RangeLink entry_link(RangeEntry e) const noexcept {
+    if (const auto* reg = e.get_if<RangeEntryRegion>()) {
+      const auto* r = arenas->regions.get_idx(reg->id);
+      return r ? r->link : RangeLink::empty();
+    }
+    if (const auto* map = e.get_if<RangeEntryMapping>()) {
+      const auto* m = arenas->mappings.get_idx(map->id);
+      return m ? m->link : RangeLink::empty();
+    }
+    return RangeLink::empty();
+  }
+
+  constexpr RangeLink* entry_link_mut(RangeEntry e) noexcept {
+    if (const auto* reg = e.get_if<RangeEntryRegion>()) {
+      auto* r = arenas->regions.get_idx_mut(reg->id);
+      return r ? &r->link : nullptr;
+    }
+    if (const auto* map = e.get_if<RangeEntryMapping>()) {
+      auto* m = arenas->mappings.get_idx_mut(map->id);
+      return m ? &m->link : nullptr;
+    }
+    return nullptr;
+  }
+};
+
+static_assert(RangeStore<KernelRangeStore>);
+
+struct KernelThreadStore {
+  KernelArenas* arenas;
+
+  constexpr qstd::Optional<RqLink> rq_link(SlotIdx<ThreadTag> idx) const noexcept {
+    const auto* t = arenas->threads.get_idx(idx);
+    return t ? qstd::Optional<RqLink>{t->rq} : qstd::nullopt;
+  }
+
+  constexpr RqLink* rq_link_mut(SlotIdx<ThreadTag> idx) noexcept {
+    auto* t = arenas->threads.get_idx_mut(idx);
+    return t ? &t->rq : nullptr;
+  }
+
+  constexpr qstd::Optional<RqKey> rq_key(SlotIdx<ThreadTag> idx) const noexcept {
+    const auto* t = arenas->threads.get_idx(idx);
+    if (t == nullptr) return qstd::nullopt;
+    const auto* act = t->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr) return qstd::nullopt;
+    const auto* rdy = act->exec.get_if<ExecReady>();
+    if (rdy == nullptr) return qstd::nullopt;
+    return RqKey{rdy->queued_level, act->arrival};
+  }
+
+  constexpr bool rq_eligible(SlotIdx<ThreadTag> idx, CpuId cpu) const noexcept {
+    const auto* t = arenas->threads.get_idx(idx);
+    if (t == nullptr) return false;
+    const auto* act = t->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr || !act->exec.holds<ExecReady>() || stop_is_stopped(act->stop)) return false;
+    if (const auto* pin = t->placement.get_if<PlacementPinned>()) {
+      return pin->cpu == cpu;
+    }
+    return true;
+  }
+};
+
+static_assert(ThreadQueueStore<KernelThreadStore>);
+
+
+
+// ---------------------------------------------------------------------------
+// KernelStateBase — Core state, capability resolvers, quotas, timer & scheduler
+// ---------------------------------------------------------------------------
+class KernelStateBase {
+ public:
+  KernelStateBase(const KernelStateBase&) = delete("Kernel owns live arenas and cannot be copied");
+  KernelStateBase& operator=(const KernelStateBase&) = delete("Kernel owns live arenas and cannot be copied");
+  KernelStateBase(KernelStateBase&&) noexcept = default;
+  KernelStateBase& operator=(KernelStateBase&&) noexcept = default;
+
+  constexpr qstd::Optional<Completion> last_completion(GenId<ThreadTag> tid) const noexcept {
+    auto t = arenas_.threads.get(tid);
+    if (!t) return qstd::nullopt;
+    return (*t)->last_completion;
+  }
+
+  constexpr qstd::Optional<GenId<ThreadTag>> current_thread(CpuId cpu) const noexcept {
+    if (cpu.index() >= kMaxCpus) return qstd::nullopt;
+    return current_[cpu.index()];
+  }
+
+  constexpr const KernelArenas& arenas() const noexcept { return arenas_; }
+  constexpr const BootConfig& config() const noexcept { return config_; }
+
+
+ protected:
+  explicit KernelStateBase(BootConfig cfg, KernelArenas&& arenas) noexcept
+      : config_(cfg), arenas_(qstd::move(arenas)) {}
+
+  // -------------------------------------------------------------------------
+  // Capability & Quota helpers
+  // -------------------------------------------------------------------------
+  void inc_cap_handle_ref(const Capability& cap) noexcept {
+    if (const auto* mc = cap.get_if<MemoryCap>()) {
+      if (auto* m = arenas_.memories.named_mut(mc->id)) ++m->handle_refs;
+    } else if (const auto* ec = cap.get_if<EndpointCap>()) {
+      if (auto* e = arenas_.endpoints.named_mut(ec->id)) ++e->handle_refs;
+    } else if (const auto* sc = cap.get_if<SignalCap>()) {
+      if (auto* s = arenas_.signals.named_mut(sc->id)) ++s->handle_refs;
+    } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
+      if (auto* w = arenas_.waitsets.named_mut(wc->id)) ++w->handle_refs;
+    }
+  }
+
+  void dec_cap_handle_ref(const Capability& cap) noexcept {
+    if (const auto* mc = cap.get_if<MemoryCap>()) {
+      if (auto* m = arenas_.memories.named_mut(mc->id); m && m->handle_refs > 0) --m->handle_refs;
+    } else if (const auto* ec = cap.get_if<EndpointCap>()) {
+      if (auto* e = arenas_.endpoints.named_mut(ec->id); e && e->handle_refs > 0) --e->handle_refs;
+    } else if (const auto* sc = cap.get_if<SignalCap>()) {
+      if (auto* s = arenas_.signals.named_mut(sc->id); s && s->handle_refs > 0) --s->handle_refs;
+    } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
+      if (auto* w = arenas_.waitsets.named_mut(wc->id); w && w->handle_refs > 0) --w->handle_refs;
+    }
+  }
+
+  qstd::Expected<HandleId, SyscallError> cap_insert(
+      SlotIdx<DomainTag> dom_idx, Capability cap) noexcept {
+    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
+    if (dom == nullptr || dom->phase != DomainPhase::Alive) {
+      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    }
+    auto h = cap_table_insert(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, cap);
+    if (!h) return qstd::Unexpected{SyscallError{h.error()}};
+    ++dom->live_caps;
+    inc_cap_handle_ref(cap);
+    return *h;
+  }
+
+  /// Removes a handle and adjusts refcounts WITHOUT triggering destroy/close side-effects.
+  /// Used for moves, reply token consumption, and rollback paths.
+  qstd::Expected<Capability, SyscallError> cap_take(
+      SlotIdx<DomainTag> dom_idx, HandleId h) noexcept {
+    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
+    if (dom == nullptr) return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    auto removed = cap_table_remove(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, h);
+    if (!removed) return qstd::Unexpected{removed.error()};
+    if (dom->live_caps > 0) --dom->live_caps;
+    dec_cap_handle_ref(*removed);
+    return *removed;
+  }
+
+  qstd::Expected<Capability, SyscallError> cap_lookup(
+      SlotIdx<DomainTag> dom_idx, HandleId h) const noexcept {
+    const auto* dom = arenas_.domains.get_idx(dom_idx);
+    if (dom == nullptr || dom->phase != DomainPhase::Alive) {
+      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    }
+    return cap_table_lookup(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, h);
+  }
+
+  // -------------------------------------------------------------------------
+  // Typed capability resolvers (mirroring Swift CapOps.swift)
+  // -------------------------------------------------------------------------
+  template <typename Tag, typename Rights>
+  struct ResolvedCap {
+    GenId<Tag> id;
+    Rights rights;
+  };
+
+  qstd::Expected<ResolvedCap<DomainTag, DomainRights>, SyscallError> resolve_domain(
+      SlotIdx<DomainTag> dom_idx, HandleId h, DomainRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<DomainCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    auto d = arenas_.domains.get(c->id);
+    if (!d || (*d)->phase != DomainPhase::Alive) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<DomainTag, DomainRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<RegionTag, RegionRights>, SyscallError> resolve_region(
+      SlotIdx<DomainTag> dom_idx, HandleId h, RegionRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<RegionCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.regions.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<RegionTag, RegionRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<MemoryTag, MemoryRights>, SyscallError> resolve_memory(
+      SlotIdx<DomainTag> dom_idx, HandleId h, MemoryRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<MemoryCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.memories.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<MemoryTag, MemoryRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<ThreadTag, ThreadRights>, SyscallError> resolve_thread(
+      SlotIdx<DomainTag> dom_idx, HandleId h, ThreadRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<ThreadCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.threads.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<ThreadTag, ThreadRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<SchedTag, SchedRights>, SyscallError> resolve_sched(
+      SlotIdx<DomainTag> dom_idx, HandleId h, SchedRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<SchedCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.scheds.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<SchedTag, SchedRights>{c->id, c->rights};
+  }
+
+  struct ResolvedEndpoint {
+    GenId<EndpointTag> id;
+    EndpointRights rights;
+    Badge badge;
+  };
+
+  qstd::Expected<ResolvedEndpoint, SyscallError> resolve_endpoint(
+      SlotIdx<DomainTag> dom_idx, HandleId h, EndpointRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<EndpointCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.endpoints.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedEndpoint{c->id, c->rights, c->badge};
+  }
+
+  qstd::Expected<ResolvedCap<CallTag, ReplyRights>, SyscallError> resolve_reply(
+      SlotIdx<DomainTag> dom_idx, HandleId h, ReplyRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<ReplyCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.calls.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<CallTag, ReplyRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<SignalTag, SignalRights>, SyscallError> resolve_signal(
+      SlotIdx<DomainTag> dom_idx, HandleId h, SignalRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<SignalCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.signals.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<SignalTag, SignalRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<WaitSetTag, WaitSetRights>, SyscallError> resolve_waitset(
+      SlotIdx<DomainTag> dom_idx, HandleId h, WaitSetRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<WaitSetCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.waitsets.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<WaitSetTag, WaitSetRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<FaultTag, FaultRights>, SyscallError> resolve_fault(
+      SlotIdx<DomainTag> dom_idx, HandleId h, FaultRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<FaultCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.faults.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<FaultTag, FaultRights>{c->id, c->rights};
+  }
+
+  static constexpr MemoryRights memory_rights_for(PageProt max_prot) noexcept {
+    MemoryRights r = MemoryRights(MemoryRight::Copy) |
+                     MemoryRights(MemoryRight::Read) |
+                     MemoryRights(MemoryRight::Clone) |
+                     MemoryRights(MemoryRight::Dma) |
+                     MemoryRights(MemoryRight::Destroy);
+    if (max_prot == PageProt::ReadWrite) {
+      r = r | MemoryRights(MemoryRight::Write);
+    } else if (max_prot == PageProt::ReadExec) {
+      r = r | MemoryRights(MemoryRight::Exec);
+    }
+    return r;
+  }
+
+  static constexpr RegionRights region_rights_for(ProtSet ceiling) noexcept {
+    RegionRights r = RegionRights(RegionRight::Copy) |
+                     RegionRights(RegionRight::Subregion) |
+                     RegionRights(RegionRight::Destroy);
+    if (ceiling.allows(PageProt::ReadOnly)) {
+      r = r | RegionRights(RegionRight::MapRo);
+    }
+    if (ceiling.allows(PageProt::ReadWrite)) {
+      r = r | RegionRights(RegionRight::MapRw);
+    }
+    if (ceiling.allows(PageProt::ReadExec)) {
+      r = r | RegionRights(RegionRight::MapRx);
+    }
+    return r;
+  }
+
+  static constexpr RegionRights region_right_for_prot(PageProt prot) noexcept {
+    switch (prot) {
+      case PageProt::None:
+      case PageProt::ReadOnly: return RegionRights(RegionRight::MapRo);
+      case PageProt::ReadWrite: return RegionRights(RegionRight::MapRw);
+      case PageProt::ReadExec: return RegionRights(RegionRight::MapRx);
+    }
+    return RegionRights(RegionRight::MapRo);
+  }
+
+  template <HwDevice H>
+  void sweep_draining_frames(const H& hw) noexcept {
+    if (arenas_.frames.draining_count() == 0) return;
+    for (usize i = 0; i < arenas_.frames.capacity(); ++i) {
+      auto fidx = *SlotIdx<FrameTag>::from_raw(static_cast<u32>(i));
+      auto view = arenas_.frames.get(fidx);
+      if (!view) continue;
+      if (const auto* dr = view->get_if<FrameDraining>()) {
+        if (hw.flush_status(dr->flush_epoch) == SyncStatus::Done) {
+          (void)arenas_.frames.finish_drain(fidx);
+          if (arenas_.frames.draining_count() == 0) return;
+        }
+      }
+    }
+  }
+
+  template <HwDevice H>
+  void arm_cpu_timer(H& hw, CpuId cpu) const noexcept {
+    qstd::Optional<Instant> earliest{};
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (t == nullptr) continue;
+      const auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr) continue;
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr || !blk->deadline) continue;
+      if (!earliest || *blk->deadline < *earliest) {
+        earliest = *blk->deadline;
+      }
+    }
+    hw.set_timer(cpu, earliest);
+  }
+
+  qstd::Expected<void, SyscallError> charge_objects(SlotIdx<DomainTag> dom_idx, u32 count) noexcept {
+    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
+    if (dom == nullptr) return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    auto next = dom->budget.objects.charge(ObjectCount{count});
+    if (!next) return qstd::Unexpected{SyscallError{ResourceError::BudgetExceeded}};
+    dom->budget.objects = *next;
+    return {};
+  }
+
+  void refund_objects(SlotIdx<DomainTag> dom_idx, u32 count) noexcept {
+    if (auto* dom = arenas_.domains.get_idx_mut(dom_idx)) {
+      if (auto next = dom->budget.objects.refund(ObjectCount{count})) {
+        dom->budget.objects = *next;
+      }
+    }
+  }
+
+  qstd::Expected<void, SyscallError> charge_frames(SlotIdx<DomainTag> dom_idx, u32 count) noexcept {
+    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
+    if (dom == nullptr) return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    auto next = dom->budget.frames.charge(FrameCount{count});
+    if (!next) return qstd::Unexpected{SyscallError{ResourceError::BudgetExceeded}};
+    dom->budget.frames = *next;
+    return {};
+  }
+
+  void refund_frames(SlotIdx<DomainTag> dom_idx, u32 count) noexcept {
+    if (auto* dom = arenas_.domains.get_idx_mut(dom_idx)) {
+      if (auto next = dom->budget.frames.refund(FrameCount{count})) {
+        dom->budget.frames = *next;
+      }
+    }
+  }
+
+
+  void try_reap_dead_domain(SlotIdx<DomainTag> dom_idx) noexcept {
+    const auto* d = arenas_.domains.get_idx(dom_idx);
+    if (d == nullptr || d->phase != DomainPhase::Dead || d->children > 0) return;
+    // Don't reap while another domain still holds a live MemoryRecord owned by this domain
+    for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
+      auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
+      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner.idx == dom_idx) {
+        return;
+      }
+    }
+    const auto parent_opt = d->parent;
+    const u32 frames_lim = d->budget.frames.limit() ? d->budget.frames.limit()->raw : 0u;
+    const u32 objs_lim = d->budget.objects.limit() ? d->budget.objects.limit()->raw : 0u;
+    const u32 obj_refund = (objs_lim == 0xFFFF'FFFFu) ? 0xFFFF'FFFFu : (objs_lim + 1u);
+
+    arenas_.domains.release(dom_idx);
+    if (parent_opt) {
+      if (auto* p = arenas_.domains.get_idx_mut(*parent_opt)) {
+        if (p->children > 0) --p->children;
+      }
+      refund_frames(*parent_opt, frames_lim);
+      refund_objects(*parent_opt, obj_refund);
+      try_reap_dead_domain(*parent_opt);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Scheduler helpers
+  // -------------------------------------------------------------------------
+  void settle_stop(CpuId cpu, qstd::Optional<GenId<ThreadTag>> entry_tid) noexcept {
+    if (!entry_tid) return;
+    const GenId<ThreadTag> tid = *entry_tid;
+    auto t_res = arenas_.threads.get_mut(tid);
+    if (!t_res) return;
+    auto* act = (*t_res)->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr) return;
+    const auto* stp = act->stop.get_if<StopStopping>();
+    if (stp == nullptr) return;
+
+    act->stop = StopStopped{stp->active_tokens};
+    if (current_[cpu.index()] == tid) {
+      current_[cpu.index()].reset();
+    }
+    if (act->exec.holds<ExecRunning>() || act->exec.holds<ExecReady>()) {
+      act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
+    }
+    KernelThreadStore ts{&arenas_};
+    rq_sync(rq_, ts, tid.idx);
+  }
+
+  void demote_running_to_ready(CpuId cpu, GenId<ThreadTag> tid) noexcept {
+    if (auto* t = arenas_.threads.get_idx_mut(tid.idx)) {
+      if (auto* act = t->lifecycle.get_if<ThreadActive>()) {
+        act->exec = ExecReady{t->prio.effective()};
+        act->arrival = Instant{now_.ns + 1u};
+        KernelThreadStore ts{&arenas_};
+        rq_sync(rq_, ts, tid.idx);
+      }
+    }
+    current_[cpu.index()].reset();
+  }
+
+
+  template <HwDevice H>
+  Exit schedule_cpu(H&, CpuId cpu) noexcept {
+    KernelThreadStore ts{&arenas_};
+    // Preempt current thread if a strictly higher priority thread is ready
+    if (auto cur = current_[cpu.index()]) {
+      Priority cur_prio{0};
+      if (const auto* t = arenas_.threads.get_idx(cur->idx)) {
+        cur_prio = t->prio.effective();
+      }
+      if (auto best = rq_best_for(rq_, ts, cpu)) {
+        if (auto bk = ts.rq_key(*best); bk && bk->level > cur_prio) {
+          demote_running_to_ready(cpu, *cur);
+        }
+      }
+    }
+
+    if (auto cur = current_[cpu.index()]) {
+      return ExitRun{*cur};
+    }
+    if (auto best = rq_best_for(rq_, ts, cpu)) {
+      rq_unlink(rq_, ts, *best);
+      if (auto* t = arenas_.threads.get_idx_mut(*best)) {
+        if (auto* act = t->lifecycle.get_if<ThreadActive>()) {
+          act->exec = ExecRunning{cpu, false};
+        }
+      }
+      if (auto gid = arenas_.threads.gen_id(*best)) {
+        current_[cpu.index()] = *gid;
+        return ExitRun{*gid};
+      }
+    }
+    return ExitIdle{};
+  }
+
+  BootConfig config_{};
+  KernelArenas arenas_{};
+  ReadyQueues rq_{ReadyQueues::empty()};
+  qstd::Array<qstd::Optional<GenId<ThreadTag>>, kMaxCpus> current_{};
+  GenId<DomainTag> root_domain_{*SlotIdx<DomainTag>::from_raw(0), Gen<DomainTag>::initial()};
+  Instant now_{Instant::zero()};
+  qstd::Optional<u8> halted_{};
+  u32 dying_domains_{0};
+};
+
+
+}  // namespace quark::core

@@ -1,0 +1,720 @@
+// SPDX-License-Identifier: BSD-2-Clause
+export module quark.core:kernel_mem;
+
+import quark.std;
+import quark.abi;
+import :arena;
+import :hw;
+import :cap;
+import :frames;
+import :range_tree;
+import :records;
+import :kernel_state;
+
+export namespace quark::core {
+
+class KernelMemBase : protected KernelStateBase {
+ protected:
+  using KernelStateBase::KernelStateBase;
+
+  // -------------------------------------------------------------------------
+  // Memory page table helpers
+  // -------------------------------------------------------------------------
+  qstd::Optional<SlotIdx<FrameTag>> mem_get_frame(SlotIdx<MemoryTag> mem_idx, u32 page) const noexcept {
+    const auto* m = arenas_.memories.get_idx(mem_idx);
+    if (m == nullptr || page >= m->page_count.raw()) return qstd::nullopt;
+    auto cur = m->pages_head;
+    u32 chunk_num = page / static_cast<u32>(kPageChunkEntries);
+    const usize offset = static_cast<usize>(page % static_cast<u32>(kPageChunkEntries));
+    while (chunk_num > 0 && cur) {
+      const auto* c = arenas_.page_chunks.get_idx(*cur);
+      if (c == nullptr) return qstd::nullopt;
+      cur = c->next;
+      --chunk_num;
+    }
+    if (!cur) return qstd::nullopt;
+    const auto* c = arenas_.page_chunks.get_idx(*cur);
+    return c ? c->entries[offset].frame : qstd::nullopt;
+  }
+
+  template <HwDevice H>
+  void release_memory_if_unreferenced(
+      const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
+    auto* m = arenas_.memories.get_idx_mut(mem_idx);
+    if (m == nullptr || m->handle_refs > 0 || m->map_refs > 0) return;
+    const auto owner = m->owner;
+    const u32 pages = m->page_count.raw();
+    auto cur = m->pages_head;
+    while (cur) {
+      const SlotIdx<PageChunkTag> cid = *cur;
+      qstd::Optional<SlotIdx<PageChunkTag>> next{};
+      if (const auto* chunk = arenas_.page_chunks.get_idx(cid)) {
+        next = chunk->next;
+        for (usize i = 0; i < kPageChunkEntries; ++i) {
+          if (chunk->entries[i].frame) {
+            const SlotIdx<FrameTag> fidx = *chunk->entries[i].frame;
+            qstd::Optional<FlushEpoch> drain_ep{};
+            if (auto view = arenas_.frames.get(fidx)) {
+              if (const auto* a = view->get_if<FrameAllocated>();
+                  a != nullptr && a->pending_flush &&
+                  hw.flush_status(*a->pending_flush) == SyncStatus::Pending) {
+                drain_ep = *a->pending_flush;
+              }
+            }
+            arenas_.frames.dec_sharer_or_drain(fidx, drain_ep);
+          }
+        }
+      }
+      arenas_.page_chunks.release(cid);
+      cur = next;
+    }
+    arenas_.memories.release(mem_idx);
+    refund_frames(owner.idx, pages);
+    refund_objects(owner.idx, 1u);
+    try_reap_dead_domain(owner.idx);
+  }
+
+
+
+  template <HwDevice H>
+  qstd::Expected<HandleId, SyscallError> sys_mem_create(
+      H& hw,
+      GenId<DomainTag> dom,
+      NonZeroU32 pages,
+      PageProt prot,
+      CoherenceClass coh,
+      qstd::Optional<HandleId> target) noexcept {
+    GenId<DomainTag> owner_dom = dom;
+    if (target) {
+      auto resolved = resolve_domain(dom.idx, *target, DomainRights(DomainRight::Install));
+      if (!resolved) return qstd::Unexpected{resolved.error()};
+      owner_dom = resolved->id;
+    }
+    sweep_draining_frames(hw);
+    if (auto f = charge_frames(owner_dom.idx, pages.raw()); !f) return qstd::Unexpected{f.error()};
+    if (auto c = charge_objects(owner_dom.idx, 1u); !c) {
+      refund_frames(owner_dom.idx, pages.raw());
+      return qstd::Unexpected{c.error()};
+    }
+
+    const u64 num_chunks =
+        (static_cast<u64>(pages.raw()) + static_cast<u64>(kPageChunkEntries) - 1u) /
+        static_cast<u64>(kPageChunkEntries);
+    const usize avail_chunks = arenas_.page_chunks.capacity() - arenas_.page_chunks.live_count();
+    if (pages.raw() > arenas_.frames.free_count() || num_chunks > static_cast<u64>(avail_chunks)) {
+      refund_frames(owner_dom.idx, pages.raw());
+      refund_objects(owner_dom.idx, 1u);
+      return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+    }
+
+    qstd::Optional<SlotIdx<PageChunkTag>> head{};
+    qstd::Optional<SlotIdx<PageChunkTag>> tail{};
+    u32 remaining = pages.raw();
+
+    auto rollback_chunks = [&]() noexcept {
+      auto cur = head;
+      while (cur) {
+        const SlotIdx<PageChunkTag> cid = *cur;
+        qstd::Optional<SlotIdx<PageChunkTag>> next{};
+        if (const auto* chunk = arenas_.page_chunks.get_idx(cid)) {
+          next = chunk->next;
+          for (usize i = 0; i < kPageChunkEntries; ++i) {
+            if (chunk->entries[i].frame) {
+              arenas_.frames.dec_sharer(*chunk->entries[i].frame);
+            }
+          }
+        }
+        arenas_.page_chunks.release(cid);
+        cur = next;
+      }
+      refund_frames(owner_dom.idx, pages.raw());
+      refund_objects(owner_dom.idx, 1u);
+    };
+
+    for (u64 ci = 0; ci < num_chunks; ++ci) {
+      PageChunkRecord chunk{};
+      const u32 take = qstd::min_val(remaining, static_cast<u32>(kPageChunkEntries));
+      for (u32 pi = 0; pi < take; ++pi) {
+        auto frame = arenas_.frames.alloc();
+        if (!frame) {
+          for (u32 k = 0; k < pi; ++k) {
+            if (chunk.entries[k].frame) arenas_.frames.dec_sharer(*chunk.entries[k].frame);
+          }
+          rollback_chunks();
+          return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+        }
+        hw.zero(arenas_.frames.phys_of(*frame));
+        chunk.entries[pi] = PageEntry{*frame, false};
+      }
+      auto cid = arenas_.page_chunks.alloc(chunk);
+      if (!cid) {
+        for (u32 k = 0; k < take; ++k) {
+          if (chunk.entries[k].frame) arenas_.frames.dec_sharer(*chunk.entries[k].frame);
+        }
+        rollback_chunks();
+        return qstd::Unexpected{SyscallError{cid.error()}};
+      }
+      if (tail) {
+        if (auto* t = arenas_.page_chunks.get_idx_mut(*tail)) t->next = cid->idx;
+      } else {
+        head = cid->idx;
+      }
+      tail = cid->idx;
+      remaining -= take;
+    }
+
+    auto mid = arenas_.memories.alloc(MemoryRecord{
+        .owner = owner_dom,
+        .page_count = pages,
+        .max_prot = prot,
+        .coherence = coh,
+        .pages_head = head,
+        .handle_refs = 0,
+        .map_refs = 0,
+    });
+    if (!mid) {
+      rollback_chunks();
+      return qstd::Unexpected{SyscallError{mid.error()}};
+    }
+    auto h = cap_insert(dom.idx, MemoryCap{*mid, memory_rights_for(prot)});
+    if (!h) {
+      arenas_.memories.release(mid->idx);
+      rollback_chunks();
+      return qstd::Unexpected{h.error()};
+    }
+    return *h;
+  }
+
+  template <HwDevice H>
+  qstd::Expected<HandleId, SyscallError> sys_mem_clone_cow(
+      H& hw,
+      GenId<DomainTag> dom,
+      HandleId src_h,
+      qstd::Optional<PageProt> req_prot,
+      qstd::Optional<HandleId> target) noexcept {
+    auto resolved = resolve_memory(dom.idx, src_h, MemoryRights(MemoryRight::Clone));
+    if (!resolved) return qstd::Unexpected{resolved.error()};
+    auto src_mem_res = arenas_.memories.get(resolved->id);
+    if (!src_mem_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const MemoryRecord src = **src_mem_res;
+    const PageProt out_prot = req_prot.value_or(src.max_prot);
+
+    // W^X exec minting requires Read right + DomainPolicy::exec_mint == Allow
+    if (out_prot == PageProt::ReadExec && src.max_prot != PageProt::ReadExec) {
+      if (!resolved->rights.contains(MemoryRight::Read)) {
+        return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+      }
+      const auto* d = arenas_.domains.get_idx(dom.idx);
+      if (d == nullptr || d->policy.exec_mint != PolicyRule::Allow) {
+        return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+      }
+    }
+
+    auto dst_h = sys_mem_create(hw, dom, src.page_count, out_prot, src.coherence, target);
+    if (!dst_h) return qstd::Unexpected{dst_h.error()};
+    auto dst_cap = cap_lookup(dom.idx, *dst_h);
+    if (!dst_cap || !dst_cap->template holds<MemoryCap>()) {
+      return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    }
+    const auto dst_mid = dst_cap->template get<MemoryCap>().id;
+
+    // Copy contents frame-by-frame and sync icache for ReadExec
+    for (u32 p = 0; p < src.page_count.raw(); ++p) {
+      auto sf = mem_get_frame(resolved->id.idx, p);
+      auto df = mem_get_frame(dst_mid.idx, p);
+      if (sf && df) {
+        const PhysFrame spf = arenas_.frames.phys_of(*sf);
+        const PhysFrame dpf = arenas_.frames.phys_of(*df);
+        hw.copy(spf, dpf);
+        if (out_prot == PageProt::ReadExec) {
+          hw.sync_instructions(dpf);
+        }
+      }
+    }
+    return *dst_h;
+  }
+
+  template <HwDevice H>
+  qstd::Expected<Va, SyscallError> sys_region_map_one(
+      H& hw,
+      GenId<DomainTag> dom,
+      HandleId reg_h,
+      HandleId mem_h,
+      MemPage backing_page,
+      qstd::Optional<RegionPage> va_page,
+      NonZeroU32 pages,
+      PageProt prot) noexcept {
+    auto rres = resolve_region(dom.idx, reg_h, region_right_for_prot(prot));
+    if (!rres) return qstd::Unexpected{rres.error()};
+    auto reg_res = arenas_.regions.get(rres->id);
+    if (!reg_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const RegionRecord reg_copy = **reg_res;
+
+    MemoryRights req_mem = MemoryRights(MemoryRight::Read);
+    if (page_prot_is_writable(prot)) req_mem = req_mem | MemoryRights(MemoryRight::Write);
+    if (page_prot_is_executable(prot)) req_mem = req_mem | MemoryRights(MemoryRight::Exec);
+    auto mres = resolve_memory(dom.idx, mem_h, req_mem);
+    if (!mres) return qstd::Unexpected{mres.error()};
+    auto mem_res = arenas_.memories.get(mres->id);
+    if (!mem_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const MemoryRecord mem_copy = **mem_res;
+
+    u32 end_pg = 0;
+    if (qstd::add_overflow(backing_page.raw, pages.raw(), end_pg) ||
+        end_pg > mem_copy.page_count.raw()) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+
+    ProtSet handle_set = ProtSet::empty();
+    if (mres->rights.contains(MemoryRight::Read)) handle_set = handle_set | ProtSet::read();
+    if (mres->rights.contains(MemoryRight::Write)) handle_set = handle_set | ProtSet::write();
+    if (mres->rights.contains(MemoryRight::Exec)) handle_set = handle_set | ProtSet::exec();
+    const ProtSet max_ceiling =
+        reg_copy.ceiling.intersect(handle_set).intersect(ProtSet::ceiling_of(mem_copy.max_prot));
+    if (!max_ceiling.allows(prot)) {
+      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+    }
+
+    const u64 gran = granule_bytes(config_.granule);
+    u64 byte_len = 0;
+    if (qstd::mul_overflow(static_cast<u64>(pages.raw()), gran, byte_len)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    qstd::Optional<VaRange> target_range{};
+    if (va_page) {
+      u64 byte_off = 0;
+      if (qstd::mul_overflow(va_page->raw, gran, byte_off)) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      auto start = reg_copy.range.base.checked_add(byte_off);
+      if (!start) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      target_range = VaRange::create(*start, byte_len);
+      if (!target_range || !reg_copy.range.contains(*target_range)) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      if (range_has_overlap(rstore, rres->id.idx, *target_range)) {
+        return qstd::Unexpected{SyscallError{ValidationError::Conflict}};
+      }
+    } else {
+      target_range = range_find_gap(rstore, rres->id.idx, byte_len);
+      if (!target_range) {
+        return qstd::Unexpected{SyscallError{ValidationError::Conflict}};
+      }
+    }
+
+    if (auto c = charge_objects(reg_copy.owner.idx, 1u); !c) {
+      return qstd::Unexpected{c.error()};
+    }
+
+    auto mid_rec = arenas_.mappings.alloc(MappingRecord{
+        .region = rres->id.idx,
+        .va_range = *target_range,
+        .link = RangeLink::empty(),
+        .memory = mres->id.idx,
+        .page_offset = backing_page,
+        .prot = prot,
+        .max_ceiling = max_ceiling,
+    });
+    if (!mid_rec) {
+      refund_objects(reg_copy.owner.idx, 1u);
+      return qstd::Unexpected{SyscallError{mid_rec.error()}};
+    }
+
+    // Install PTEs in hardware
+    for (u32 i = 0; i < pages.raw(); ++i) {
+      auto frame = mem_get_frame(mres->id.idx, backing_page.raw + i);
+      if (!frame) {
+        for (u32 j = 0; j < i; ++j) {
+          hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
+          if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
+            arenas_.frames.dec_map_ref(*pf);
+          }
+        }
+        arenas_.mappings.release(mid_rec->idx);
+        refund_objects(reg_copy.owner.idx, 1u);
+        return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+      }
+      const Va page_va{target_range->base.raw + static_cast<u64>(i) * gran};
+      if (auto mr = hw.map(reg_copy.owner.idx, page_va, arenas_.frames.phys_of(*frame), prot,
+                           mem_copy.coherence);
+          !mr) {
+        for (u32 j = 0; j < i; ++j) {
+          hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
+          if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
+            arenas_.frames.dec_map_ref(*pf);
+          }
+        }
+        arenas_.mappings.release(mid_rec->idx);
+        refund_objects(reg_copy.owner.idx, 1u);
+        return qstd::Unexpected{SyscallError{mr.error()}};
+      }
+      (void)arenas_.frames.inc_map_ref(*frame);
+    }
+
+    range_insert_entry(rstore, rres->id.idx, RangeEntryMapping{mid_rec->idx});
+    if (auto* m = arenas_.memories.get_idx_mut(mres->id.idx)) {
+      ++m->map_refs;
+    }
+    return target_range->base;
+  }
+
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> sys_region_protect_one(
+      H& hw,
+      GenId<DomainTag> dom,
+      HandleId reg_h,
+      Va va,
+      NonZeroU32 pages,
+      PageProt prot) noexcept {
+    auto rres = resolve_region(dom.idx, reg_h, region_right_for_prot(prot));
+    if (!rres) return qstd::Unexpected{rres.error()};
+    auto reg_res = arenas_.regions.get(rres->id);
+    if (!reg_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const RegionRecord reg_copy = **reg_res;
+
+    const u64 gran = granule_bytes(config_.granule);
+    if ((va.raw & (gran - 1u)) != 0) {
+      return qstd::Unexpected{SyscallError{ValidationError::UnalignedAddress}};
+    }
+    u64 byte_len = 0;
+    if (qstd::mul_overflow(static_cast<u64>(pages.raw()), gran, byte_len)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    auto req_range = VaRange::create(va, byte_len);
+    if (!req_range || !reg_copy.range.contains(*req_range)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    auto entry = range_first_ending_after(rstore, rres->id.idx, va);
+    if (!entry || !entry->holds<RangeEntryMapping>()) {
+      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+    }
+    const auto map_idx = entry->get<RangeEntryMapping>().id;
+    auto* mr = arenas_.mappings.get_idx_mut(map_idx);
+    if (mr == nullptr || mr->va_range != *req_range) {
+      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+    }
+    if (!mr->max_ceiling.allows(prot)) {
+      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+    }
+    const auto* mem = arenas_.memories.get_idx(mr->memory);
+    if (mem == nullptr || !page_prot_permitted_by(prot, mem->max_prot)) {
+      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+    }
+    mr->prot = prot;
+    for (u32 i = 0; i < pages.raw(); ++i) {
+      hw.protect(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran}, prot);
+    }
+    (void)hw.flush(reg_copy.owner.idx);
+    return {};
+  }
+
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> sys_region_unmap_one(
+      H& hw, GenId<DomainTag> dom, HandleId reg_h, Va va, NonZeroU32 pages) noexcept {
+    auto rres = resolve_region(dom.idx, reg_h, RegionRights(RegionRight::MapRo));
+    if (!rres) return qstd::Unexpected{rres.error()};
+    auto reg_res = arenas_.regions.get(rres->id);
+    if (!reg_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const RegionRecord reg_copy = **reg_res;
+
+    const u64 gran = granule_bytes(config_.granule);
+    if ((va.raw & (gran - 1u)) != 0) {
+      return qstd::Unexpected{SyscallError{ValidationError::UnalignedAddress}};
+    }
+    u64 byte_len = 0;
+    if (qstd::mul_overflow(static_cast<u64>(pages.raw()), gran, byte_len)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    auto req_range = VaRange::create(va, byte_len);
+    if (!req_range || !reg_copy.range.contains(*req_range)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    auto entry = range_first_ending_after(rstore, rres->id.idx, va);
+    if (!entry || !entry->holds<RangeEntryMapping>()) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    const auto map_idx = entry->get<RangeEntryMapping>().id;
+    const auto* mr = arenas_.mappings.get_idx(map_idx);
+    if (mr == nullptr || mr->va_range != *req_range) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    const auto mem_idx = mr->memory;
+    const auto backing_page = mr->page_offset;
+
+    for (u32 i = 0; i < pages.raw(); ++i) {
+      hw.unmap(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran});
+    }
+    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+    for (u32 i = 0; i < pages.raw(); ++i) {
+      if (auto pf = mem_get_frame(mem_idx, backing_page.raw + i)) {
+        arenas_.frames.record_pending_flush(*pf, ep);
+        arenas_.frames.dec_map_ref(*pf);
+      }
+    }
+    range_remove_entry(rstore, rres->id.idx, RangeEntryMapping{map_idx});
+    arenas_.mappings.release(map_idx);
+    refund_objects(reg_copy.owner.idx, 1u);
+    if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
+      if (m->map_refs > 0) --m->map_refs;
+    }
+    release_memory_if_unreferenced(hw, mem_idx);
+    return {};
+  }
+
+
+
+  template <HwDevice H>
+  void unmap_and_free_mapping(H& hw, SlotIdx<DomainTag> space, SlotIdx<MapRecTag> map_idx) noexcept {
+    const auto* mr = arenas_.mappings.get_idx(map_idx);
+    if (mr == nullptr) return;
+    const VaRange vr = mr->va_range;
+    const SlotIdx<MemoryTag> mem_idx = mr->memory;
+    const MemPage backing_page = mr->page_offset;
+    const u64 gran = granule_bytes(config_.granule);
+    const u32 pages = static_cast<u32>(vr.len() / gran);
+
+    for (u32 i = 0; i < pages; ++i) {
+      hw.unmap(space, Va{vr.base.raw + static_cast<u64>(i) * gran});
+    }
+    const FlushEpoch ep = hw.flush(space);
+    for (u32 i = 0; i < pages; ++i) {
+      if (auto pf = mem_get_frame(mem_idx, backing_page.raw + i)) {
+        arenas_.frames.record_pending_flush(*pf, ep);
+        arenas_.frames.dec_map_ref(*pf);
+      }
+    }
+    arenas_.mappings.release(map_idx);
+    refund_objects(space, 1u);
+    if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
+      if (m->map_refs > 0) --m->map_refs;
+    }
+    release_memory_if_unreferenced(hw, mem_idx);
+  }
+
+  template <HwDevice H>
+  void destroy_region_contents(H& hw, SlotIdx<RegionTag> reg_idx) noexcept {
+    const auto* r = arenas_.regions.get_idx(reg_idx);
+    if (r == nullptr) return;
+    const SlotIdx<DomainTag> owner_idx = r->owner.idx;
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    while (auto entry = arenas_.regions.get_idx(reg_idx)
+                            ? arenas_.regions.get_idx(reg_idx)->entries
+                            : qstd::nullopt) {
+      range_remove_entry(rstore, reg_idx, *entry);
+      if (const auto* cr = entry->get_if<RangeEntryRegion>()) {
+        destroy_region_contents(hw, cr->id);
+        arenas_.regions.release(cr->id);
+        refund_objects(owner_idx, 1u);
+      } else if (const auto* mp = entry->get_if<RangeEntryMapping>()) {
+        unmap_and_free_mapping(hw, owner_idx, mp->id);
+      }
+    }
+  }
+
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> destroy_region_tree(
+      H& hw, SlotIdx<RegionTag> reg_idx) noexcept {
+    const auto* reg = arenas_.regions.get_idx(reg_idx);
+    if (reg == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    if (!reg->parent) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    const SlotIdx<RegionTag> parent_idx = *reg->parent;
+    const SlotIdx<DomainTag> owner_idx = reg->owner.idx;
+    destroy_region_contents(hw, reg_idx);
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    range_remove_entry(rstore, parent_idx, RangeEntryRegion{reg_idx});
+    arenas_.regions.release(reg_idx);
+    refund_objects(owner_idx, 1u);
+    (void)hw.flush(owner_idx);
+    return {};
+  }
+
+  template <HwDevice H>
+  void destroy_memory(const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
+    arenas_.memories.revoke_handles(mem_idx);
+    release_memory_if_unreferenced(hw, mem_idx);
+  }
+
+
+  template <HwDevice H, typename SetComp>
+  bool dispatch_mem_syscall(H& hw, GenId<DomainTag> dom, SetComp&& set_comp, const Request& decoded) noexcept {
+    auto ok = [&](u64 r0 = 0, u64 r1 = 0, u64 r2 = 0) noexcept {
+      set_comp(Completion{Status::Ok, r0, r1, r2});
+    };
+    auto err = [&](SyscallError e) noexcept {
+      set_comp(Completion{e.status(), 0, 0, 0});
+    };
+    bool handled = true;
+    qstd::visit(
+        qstd::Overloaded{
+            [&](const req::MemCreate& r) noexcept {
+              auto h = sys_mem_create(hw, dom, r.pages, r.prot, r.coherence, r.target);
+              if (!h) { err(h.error()); return; }
+              ok(h->raw());
+            },
+
+            [&](const req::MemCloneCow& r) noexcept {
+              auto h = sys_mem_clone_cow(hw, dom, r.mem, r.prot, r.target);
+              if (!h) { err(h.error()); return; }
+              ok(h->raw());
+            },
+
+            [&](const req::RegionCreate& r) noexcept {
+              auto rres = resolve_region(dom.idx, r.parent, RegionRights(RegionRight::Subregion));
+              if (!rres) { err(rres.error()); return; }
+              auto preg = arenas_.regions.get(rres->id);
+              if (!preg) { err(CapError::Revoked); return; }
+              const RegionRecord pcopy = **preg;
+              if (pcopy.depth >= kMaxRegionDepth) {
+                err(ValidationError::InvalidRange); return;
+              }
+              if (!r.ceiling.subset_of(pcopy.ceiling)) {
+                err(ValidationError::WxViolation); return;
+              }
+              const u64 gran = granule_bytes(config_.granule);
+              u64 byte_len = 0;
+              if (qstd::mul_overflow(static_cast<u64>(r.pages.raw()), gran, byte_len)) {
+                err(ValidationError::InvalidRange); return;
+              }
+              KernelRangeStore rstore{&arenas_, config_.granule};
+              qstd::Optional<VaRange> sub_range{};
+              if (r.offset) {
+                u64 byte_off = 0;
+                if (qstd::mul_overflow(r.offset->raw, gran, byte_off)) {
+                  err(ValidationError::InvalidRange); return;
+                }
+                auto start = pcopy.range.base.checked_add(byte_off);
+                if (!start) { err(ValidationError::InvalidRange); return; }
+                sub_range = VaRange::create(*start, byte_len);
+                if (!sub_range || !pcopy.range.contains(*sub_range)) {
+                  err(ValidationError::InvalidRange); return;
+                }
+                if (range_has_overlap(rstore, rres->id.idx, *sub_range)) {
+                  err(ValidationError::Conflict); return;
+                }
+              } else {
+                sub_range = range_find_gap(rstore, rres->id.idx, byte_len);
+                if (!sub_range) { err(ValidationError::Conflict); return; }
+              }
+              if (auto c = charge_objects(pcopy.owner.idx, 1u); !c) { err(c.error()); return; }
+              auto rid = arenas_.regions.alloc(RegionRecord{
+                  .owner = pcopy.owner,
+                  .parent = rres->id.idx,
+                  .range = *sub_range,
+                  .ceiling = r.ceiling,
+                  .entries = qstd::nullopt,
+                  .link = RangeLink::empty(),
+                  .depth = static_cast<u8>(pcopy.depth + 1u),
+              });
+              if (!rid) { refund_objects(pcopy.owner.idx, 1u); err(rid.error()); return; }
+              range_insert_entry(rstore, rres->id.idx, RangeEntryRegion{rid->idx});
+              auto h = cap_insert(dom.idx, RegionCap{*rid, region_rights_for(r.ceiling)});
+              if (!h) {
+                range_remove_entry(rstore, rres->id.idx, RangeEntryRegion{rid->idx});
+                arenas_.regions.release(rid->idx);
+                refund_objects(pcopy.owner.idx, 1u);
+                err(h.error());
+                return;
+              }
+              ok(h->raw(), sub_range->base.raw, 0u);
+            },
+
+            [&](const req::RegionDestroy& r) noexcept {
+              auto rres = resolve_region(dom.idx, r.region, RegionRights(RegionRight::Destroy));
+              if (!rres) { err(rres.error()); return; }
+              if (auto dr = destroy_region_tree(hw, rres->id.idx); !dr) {
+                err(dr.error()); return;
+              }
+              ok();
+            },
+
+            [&](const req::RegionMap& r) noexcept {
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * MapItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, MapItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchRegionMap{r.region}, buf);
+                Status st = Status::Ok;
+                u64 mapped_va = 0;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& mi = item->get<ItemMap>();
+                  auto mres = sys_region_map_one(hw, dom, r.region, mi.backing, mi.backing_page,
+                                                 mi.va_page, mi.pages, mi.prot);
+                  if (!mres) {
+                    st = mres.error().status();
+                  } else {
+                    mapped_va = mres->raw;
+                    ++done;
+                  }
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_u64_le(buf, 0x20, mapped_va);
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st != Status::Ok) break;
+              }
+              ok(done);
+            },
+
+            [&](const req::RegionUnmap& r) noexcept {
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RangeItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, RangeItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchRegionUnmap{r.region}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& ui = item->get<ItemUnmap>();
+                  auto ures = sys_region_unmap_one(hw, dom, r.region, ui.va, ui.pages);
+                  st = ures ? Status::Ok : ures.error().status();
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const req::RegionProtect& r) noexcept {
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RangeItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, RangeItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchRegionProtect{r.region}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& pi = item->get<ItemProtect>();
+                  auto pres = sys_region_protect_one(hw, dom, r.region, pi.va, pi.pages, pi.prot);
+                  st = pres ? Status::Ok : pres.error().status();
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const auto&) noexcept { handled = false; },
+        },
+        decoded);
+    return handled;
+  }
+};
+
+}  // namespace quark::core
