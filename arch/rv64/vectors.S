@@ -109,7 +109,7 @@ rv64_wfi:
     .global rv64_enter_umode
     .type rv64_enter_umode, %function
 rv64_enter_umode:
-    addi sp, sp, -128
+    addi sp, sp, -144
     sd   ra,  0(sp)
     sd   s0,  8(sp)
     sd   s1,  16(sp)
@@ -123,8 +123,10 @@ rv64_enter_umode:
     sd   s9,  80(sp)
     sd   s10, 88(sp)
     sd   s11, 96(sp)
-    sd   a0,  104(sp)          // tf
-    sd   a2,  112(sp)          // out
+    sd   gp,  104(sp)          // Save S-mode gp & tp so U-mode values never leak into C++
+    sd   tp,  112(sp)
+    sd   a0,  120(sp)          // tf
+    sd   a2,  128(sp)          // out
 
     // Switch to user address space (Sv39, per-domain ASID; kernel entries are G=1)
     csrw satp, a1
@@ -170,10 +172,15 @@ rv64_enter_umode:
     ld   t1,  256(t0)
     fscsr t1
 
-    // Load sepc and sstatus from tf
+    // Load sepc and update sstatus via RMW (preserving UXL and reserved bits!)
     ld   t0, 256(a0)
     csrw sepc, t0
-    ld   t0, 264(a0)
+    csrr t0, sstatus
+    li   t1, (1 << 1) | (1 << 8) | (3 << 13) | (1 << 18) | (1 << 19)
+    not  t1, t1
+    and  t0, t0, t1            // Clear SIE, SPP (U-mode), FS, SUM, MXR
+    li   t1, (1 << 5) | (3 << 13)
+    or   t0, t0, t1            // Set SPIE=1, FS=Dirty
     csrw sstatus, t0
 
     // Save kernel SP in sscratch for trap entry
@@ -225,10 +232,10 @@ rv64_trap_entry:
     csrrw sp, sscratch, sp
     beqz  sp, .Ls_unexpected_trap
 
-    // Now sp == kernel SP (128-byte frame from rv64_enter_umode), sscratch == user SP.
-    // Temporarily stash t0 at 120(sp) so we can load tf from 104(sp).
-    sd   t0, 120(sp)
-    ld   t0, 104(sp)           // t0 = tf
+    // Now sp == kernel SP (144-byte frame from rv64_enter_umode), sscratch == user SP.
+    // Temporarily stash t0 at 136(sp) so we can load tf from 120(sp).
+    sd   t0, 136(sp)
+    ld   t0, 120(sp)           // t0 = tf
 
     sd   ra,  8(t0)
     sd   gp,  24(t0)
@@ -261,7 +268,7 @@ rv64_trap_entry:
     sd   t6,  248(t0)
 
     // Save user t0 and user SP (from sscratch), and clear sscratch = 0 (now in S-mode!)
-    ld   t1, 120(sp)
+    ld   t1, 136(sp)
     sd   t1, 40(t0)
     csrrw t1, sscratch, zero
     sd   t1, 16(t0)
@@ -320,14 +327,14 @@ rv64_trap_entry:
     or   t1, t1, t2
     csrw satp, t1
 
-    // Fill *out (at 112(sp)) with {scause, stval}
-    ld   t1, 112(sp)
+    // Fill *out (at 128(sp)) with {scause, stval}
+    ld   t1, 128(sp)
     csrr t2, scause
     sd   t2, 0(t1)
     csrr t2, stval
     sd   t2, 8(t1)
 
-    // Restore S-mode callee-saved registers & return from rv64_enter_umode
+    // Restore S-mode callee-saved registers + gp/tp & return from rv64_enter_umode
     ld   ra,  0(sp)
     ld   s0,  8(sp)
     ld   s1,  16(sp)
@@ -341,7 +348,9 @@ rv64_trap_entry:
     ld   s9,  80(sp)
     ld   s10, 88(sp)
     ld   s11, 96(sp)
-    addi sp, sp, 128
+    ld   gp,  104(sp)
+    ld   tp,  112(sp)
+    addi sp, sp, 144
     ret
 
 .Ls_unexpected_trap:

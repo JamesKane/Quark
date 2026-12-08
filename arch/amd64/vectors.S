@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: BSD-2-Clause
+    .section .text.vectors, "ax"
+    .code64
+
+// ---------------------------------------------------------------------------
+// Per-CPU scratch (pointed to by IA32_KERNEL_GS_BASE while in Ring 3)
+//   +0 : uint64_t kernel_rsp      (also written into tss64.rsp0)
+//   +8 : uint64_t user_rsp_tmp
+//   +16: Amd64TrapFrame* active_tf
+//   +24: Amd64TrapResult* active_out
+//   +32: uint64_t idle_irq_flag
+// ---------------------------------------------------------------------------
+    .section .bss.amd64_tables, "aw", @nobits
+    .balign 16
+cpu_local:
+    .skip 48
+
+    .balign 16
+tss64:
+    .skip 104
+
+    // Dedicated IST1..3 stacks (4 KiB each) for NMI (vec 2), #DF (vec 8), #MC (vec 18)
+    .balign 16
+ist1_stack_bottom:
+    .skip 4096
+ist1_stack_top:
+ist2_stack_bottom:
+    .skip 4096
+ist2_stack_top:
+ist3_stack_bottom:
+    .skip 4096
+ist3_stack_top:
+
+    .balign 16
+gdt64:
+    .skip 64                   // 8 slots (0x00..0x3F): null, kcs, kds, ucs32, uds, ucs64, tss(16B)
+
+    .balign 16
+idt64:
+    .skip 256 * 16             // 256 16-byte interrupt gates
+
+    .section .text.vectors, "ax"
+
+// ---------------------------------------------------------------------------
+// amd64_init_cpu_tables()
+// Populates GDT64 + 64-bit TSS, loads GDTR/TR, builds 256-entry IDT64,
+// configures STAR/LSTAR/SFMASK/IA32_KERNEL_GS_BASE for Ring 3 syscall.
+// ---------------------------------------------------------------------------
+    .global amd64_init_cpu_tables
+    .type amd64_init_cpu_tables, %function
+amd64_init_cpu_tables:
+    // Populate GDT64
+    leaq gdt64(%rip), %rdi
+    movq $0, 0(%rdi)                    // 0x00: Null
+    movabsq $0x00AF9A000000FFFF, %rax
+    movq %rax, 8(%rdi)                  // 0x08: Kernel 64-bit CS (DPL 0)
+    movabsq $0x00CF92000000FFFF, %rax
+    movq %rax, 16(%rdi)                 // 0x10: Kernel DS (DPL 0)
+    movq $0, 24(%rdi)                   // 0x18: User compat CS placeholder (STAR[63:48]=0x18)
+    movabsq $0x00CFF2000000FFFF, %rax
+    movq %rax, 32(%rdi)                 // 0x20: User DS (DPL 3 -> sel 0x23)
+    movabsq $0x00AFFA000000FFFF, %rax
+    movq %rax, 40(%rdi)                 // 0x28: User 64-bit CS (DPL 3 -> sel 0x2B)
+
+    // 16-byte TSS descriptor at gdt64 + 0x30 (sel 0x30) + IST1..3 stacks (offsets 36, 44, 52)
+    leaq tss64(%rip), %rax
+    leaq ist1_stack_top(%rip), %rcx
+    movq %rcx, 36(%rax)                 // tss64.ist1 (NMI)
+    leaq ist2_stack_top(%rip), %rcx
+    movq %rcx, 44(%rax)                 // tss64.ist2 (#DF)
+    leaq ist3_stack_top(%rip), %rcx
+    movq %rcx, 52(%rax)                 // tss64.ist3 (#MC)
+    movw $104, 102(%rax)                // iomap_base = sizeof(tss64) (no user IO port bitmap)
+    movq $103, %rcx                     // limit = 103
+    movq %rax, %rdx
+    andq $0xFFFFFF, %rdx
+    shlq $16, %rdx
+    orq  %rdx, %rcx                     // base[23:0]
+    movabsq $0x0000890000000000, %rdx   // P=1, DPL=0, Type=0x9 (64-bit available TSS)
+    orq  %rdx, %rcx
+    movq %rax, %rdx
+    shrq $24, %rdx
+    andq $0xFF, %rdx
+    shlq $56, %rdx
+    orq  %rdx, %rcx                     // base[31:24]
+    movq %rcx, 48(%rdi)
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movq %rdx, 56(%rdi)                 // base[63:32]
+
+    // Load GDTR & reload CS/DS/SS/TR
+    subq $16, %rsp
+    movw $63, 0(%rsp)
+    movq %rdi, 2(%rsp)
+    lgdt 0(%rsp)
+    addq $16, %rsp
+
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    movw %ax, %ss
+
+    pushq $0x08
+    leaq .Lcs_reloaded(%rip), %rax
+    pushq %rax
+    lretq
+.Lcs_reloaded:
+    movw $0x30, %ax
+    ltr  %ax
+
+    // Fill all 256 IDT gates with default spurious/unhandled handler, then install 0..32
+    leaq idt64(%rip), %rdi
+    leaq isr_default(%rip), %rax
+    movl $256, %ecx
+.Lfill_idt:
+    call .Lset_idt_gate
+    addq $16, %rdi
+    decl %ecx
+    jnz  .Lfill_idt
+
+    leaq idt64(%rip), %rdi
+    leaq isr_stub_table(%rip), %rsi
+    movl $33, %ecx                      // vectors 0..32 (32 = LAPIC timer)
+.Linstall_stubs:
+    movq (%rsi), %rax
+    call .Lset_idt_gate
+    addq $16, %rdi
+    addq $8, %rsi
+    decl %ecx
+    jnz  .Linstall_stubs
+
+    // Assign dedicated IST1..3 to NMI (vec 2), #DF (vec 8), #MC (vec 18)
+    leaq idt64(%rip), %rdi
+    movb $1, (2 * 16 + 4)(%rdi)
+    movb $2, (8 * 16 + 4)(%rdi)
+    movb $3, (18 * 16 + 4)(%rdi)
+
+    // Vector 255 = spurious APIC IRQ (just iretq)
+    leaq idt64(%rip), %rdi
+    addq $(255 * 16), %rdi
+    leaq isr_spurious(%rip), %rax
+    call .Lset_idt_gate
+
+    // Load IDTR
+    subq $16, %rsp
+    movw $(256 * 16 - 1), 0(%rsp)
+    leaq idt64(%rip), %rax
+    movq %rax, 2(%rsp)
+    lidt 0(%rsp)
+    addq $16, %rsp
+
+    // Configure SYSCALL MSRs:
+    //   STAR (0xC0000081): [47:32]=0x0008, [63:48]=0x0018
+    movl $0xC0000081, %ecx
+    xorl %eax, %eax
+    movl $0x00180008, %edx
+    wrmsr
+
+    //   LSTAR (0xC0000082): amd64_syscall_entry
+    movl $0xC0000082, %ecx
+    leaq amd64_syscall_entry(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    wrmsr
+
+    //   SFMASK (0xC0000084): mask TF(8)|IF(9)|DF(10)|IOPL(13:12)|NT(14)|AC(18) = 0x47700
+    movl $0xC0000084, %ecx
+    movl $0x00047700, %eax
+    xorl %edx, %edx
+    wrmsr
+
+    //   IA32_KERNEL_GS_BASE (0xC0000102): cpu_local (swapped in on Ring 3 syscall/trap)
+    movl $0xC0000102, %ecx
+    leaq cpu_local(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    wrmsr
+
+    //   IA32_GS_BASE (0xC0000101): 0 (user GS base)
+    movl $0xC0000101, %ecx
+    xorl %eax, %eax
+    xorl %edx, %edx
+    wrmsr
+    ret
+
+// Helper: write 64-bit interrupt gate (DPL=0, IST=0, CS=0x08, Type=0x8E) for handler %rax at (%rdi)
+.Lset_idt_gate:
+    movw %ax, 0(%rdi)                   // offset[15:0]
+    movw $0x08, 2(%rdi)                 // selector = kernel CS
+    movb $0, 4(%rdi)                    // IST = 0
+    movb $0x8E, 5(%rdi)                 // P=1, DPL=0, 64-bit interrupt gate
+    movq %rax, %rdx
+    shrq $16, %rdx
+    movw %dx, 6(%rdi)                   // offset[31:16]
+    shrq $16, %rdx
+    movl %edx, 8(%rdi)                  // offset[63:32]
+    movl $0, 12(%rdi)                   // reserved
+    ret
+    .size amd64_init_cpu_tables, . - amd64_init_cpu_tables
+
+// ---------------------------------------------------------------------------
+// Hardware primitives: invlpg, flush_tlb, rdtsc, wait_idle_irq
+// ---------------------------------------------------------------------------
+    .global amd64_invlpg
+    .type amd64_invlpg, %function
+amd64_invlpg:
+    invlpg (%rdi)
+    ret
+    .size amd64_invlpg, . - amd64_invlpg
+
+    .global amd64_flush_tlb
+    .type amd64_flush_tlb, %function
+amd64_flush_tlb:
+    movq %cr3, %rax
+    movq %rax, %cr3
+    ret
+    .size amd64_flush_tlb, . - amd64_flush_tlb
+
+    .global amd64_rdtsc
+    .type amd64_rdtsc, %function
+amd64_rdtsc:
+    lfence
+    rdtsc
+    shlq $32, %rdx
+    orq  %rdx, %rax
+    ret
+    .size amd64_rdtsc, . - amd64_rdtsc
+
+    .global amd64_wait_idle_irq
+    .type amd64_wait_idle_irq, %function
+amd64_wait_idle_irq:
+    leaq cpu_local(%rip), %rcx
+    movq $0, 32(%rcx)
+.Lidle_loop:
+    sti
+    hlt
+    cli
+    cmpq $0, 32(%rcx)
+    je   .Lidle_loop
+    ret
+    .size amd64_wait_idle_irq, . - amd64_wait_idle_irq
+
+// ---------------------------------------------------------------------------
+// void amd64_enter_ring3(Amd64TrapFrame* tf, uint64_t cr3_val, Amd64TrapResult* out)
+// Saves Ring 0 callee-saved regs on kernel RSP, records kernel RSP in TSS.rsp0
+// and cpu_local.kernel_rsp, loads FS_BASE + FXRSTOR + user CR3 + GPRs, and
+// transitions to Ring 3 via iretq (immune to non-canonical SYSRET bugs).
+// ---------------------------------------------------------------------------
+    .global amd64_enter_ring3
+    .type amd64_enter_ring3, %function
+amd64_enter_ring3:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    // Record kernel_rsp, active_tf, active_out in cpu_local and TSS.rsp0
+    leaq cpu_local(%rip), %rax
+    movq %rsp, 0(%rax)                  // cpu_local.kernel_rsp
+    movq %rdi, 16(%rax)                 // cpu_local.active_tf
+    movq %rdx, 24(%rax)                 // cpu_local.active_out
+    leaq tss64(%rip), %rcx
+    movq %rsp, 4(%rcx)                  // tss64.rsp0
+
+    // Load user FS_BASE (TLS) from tf->fs_base (offset 144)
+    movq 144(%rdi), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xC0000100, %ecx              // IA32_FS_BASE
+    wrmsr
+
+    // Restore 512-byte FXSAVE SSE/x87 state from tf + 160
+    fxrstor 160(%rdi)
+
+    // Switch CR3 to user domain's PML4 (kernel entries are G=1)
+    movq %rsi, %cr3
+
+    // Build IRETQ frame on kernel stack: SS=0x23, RSP, RFLAGS, CS=0x2B, RIP
+    pushq $0x23
+    pushq 128(%rdi)                     // tf->rsp
+    pushq 136(%rdi)                     // tf->rflags
+    pushq $0x2B
+    pushq 120(%rdi)                     // tf->rip
+
+    // Restore Ring 3 GPRs (rdi last!)
+    movq 0(%rdi),   %rax
+    movq 8(%rdi),   %rbx
+    movq 16(%rdi),  %rcx
+    movq 24(%rdi),  %rdx
+    movq 32(%rdi),  %rsi
+    movq 48(%rdi),  %rbp
+    movq 56(%rdi),  %r8
+    movq 64(%rdi),  %r9
+    movq 72(%rdi),  %r10
+    movq 80(%rdi),  %r11
+    movq 88(%rdi),  %r12
+    movq 96(%rdi),  %r13
+    movq 104(%rdi), %r14
+    movq 112(%rdi), %r15
+    movq 40(%rdi),  %rdi
+    iretq
+    .size amd64_enter_ring3, . - amd64_enter_ring3
+
+// ---------------------------------------------------------------------------
+// SYSCALL Entry (LSTAR) from Ring 3:
+//   Hardware puts user RIP in %rcx, user RFLAGS in %r11, masks IF/TF/DF/AC.
+// ---------------------------------------------------------------------------
+    .global amd64_syscall_entry
+    .type amd64_syscall_entry, %function
+amd64_syscall_entry:
+    cld
+    swapgs
+    movq %rsp, %gs:8                    // save user RSP
+    movq %gs:0, %rsp                    // switch to kernel RSP (amd64_enter_ring3 frame)
+
+    pushq %rdi
+    movq %gs:16, %rdi                   // %rdi = active_tf
+    movq %rax, 0(%rdi)
+    movq %rbx, 8(%rdi)
+    movq %rcx, 16(%rdi)
+    movq %rdx, 24(%rdi)
+    movq %rsi, 32(%rdi)
+    popq %rax
+    movq %rax, 40(%rdi)                 // saved user %rdi
+    movq %rbp, 48(%rdi)
+    movq %r8,  56(%rdi)
+    movq %r9,  64(%rdi)
+    movq %r10, 72(%rdi)
+    movq %r11, 80(%rdi)
+    movq %r12, 88(%rdi)
+    movq %r13, 96(%rdi)
+    movq %r14, 104(%rdi)
+    movq %r15, 112(%rdi)
+
+    movq %rcx, 120(%rdi)                // tf->rip = user RIP (already past syscall!)
+    movq %gs:8, %rax
+    movq %rax, 128(%rdi)                // tf->rsp = user RSP
+    movq %r11, 136(%rdi)                // tf->rflags = user RFLAGS
+
+    fxsave 160(%rdi)
+
+    // Restore kernel boot_pml4 into CR3 so Ring 0 never runs on a user PML4
+    leaq boot_pml4(%rip), %rax
+    movq %rax, %cr3
+
+    // Fill *out = {kind=0 (syscall), 0, 0, 0}
+    movq %gs:24, %rsi
+    movq $0, 0(%rsi)
+    movq $0, 8(%rsi)
+    movq $0, 16(%rsi)
+    movq $0, 24(%rsi)
+
+    swapgs                              // restore kernel GS_BASE = 0, KERNEL_GS_BASE = cpu_local
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+    .size amd64_syscall_entry, . - amd64_syscall_entry
+
+// ---------------------------------------------------------------------------
+// IDT Common Stub (Exceptions 0..31 & LAPIC Timer IRQ 32)
+// Stack at entry: [rsp+0]=vec, [rsp+8]=err, [rsp+16]=rip, [rsp+24]=cs,
+//                 [rsp+32]=rflags, [rsp+40]=rsp (if Ring 3), [rsp+48]=ss (if Ring 3)
+// ---------------------------------------------------------------------------
+isr_common:
+    // Clear DF & AC immediately (interrupt gates do not clear DF or AC!)
+    pushq $2
+    popfq
+    // Fatal hardware exceptions (NMI=2, #DF=8, #MC=18) always panic regardless of CPL
+    cmpq $2, 0(%rsp)
+    je   .Lring0_panic
+    cmpq $8, 0(%rsp)
+    je   .Lring0_panic
+    cmpq $18, 0(%rsp)
+    je   .Lring0_panic
+    // Check CS.RPL == 3 (Ring 3) vs 0 (Ring 0)
+    testq $3, 24(%rsp)
+    jz   .Lring0_trap
+
+    // Ring 3 trap/IRQ: hardware switched RSP to tss64.rsp0 (just above kernel saved frame)
+    swapgs
+    pushq %rdi
+    movq %gs:16, %rdi                   // %rdi = active_tf
+    movq %rax, 0(%rdi)
+    movq %rbx, 8(%rdi)
+    movq %rcx, 16(%rdi)
+    movq %rdx, 24(%rdi)
+    movq %rsi, 32(%rdi)
+    popq %rax
+    movq %rax, 40(%rdi)                 // saved user %rdi
+    movq %rbp, 48(%rdi)
+    movq %r8,  56(%rdi)
+    movq %r9,  64(%rdi)
+    movq %r10, 72(%rdi)
+    movq %r11, 80(%rdi)
+    movq %r12, 88(%rdi)
+    movq %r13, 96(%rdi)
+    movq %r14, 104(%rdi)
+    movq %r15, 112(%rdi)
+
+    // Extract RIP, RFLAGS, RSP from hardware interrupt frame
+    movq 16(%rsp), %rax
+    movq %rax, 120(%rdi)                // tf->rip
+    movq 40(%rsp), %rax
+    movq %rax, 128(%rdi)                // tf->rsp
+    movq 32(%rsp), %rax
+    movq %rax, 136(%rdi)                // tf->rflags
+
+    fxsave 160(%rdi)
+
+    // Read CR2 before switching CR3
+    movq %cr2, %rdx
+
+    // Restore kernel boot_pml4 into CR3
+    leaq boot_pml4(%rip), %rax
+    movq %rax, %cr3
+
+    // Fill *out = {kind = (vec >= 32 ? 2 : 1), vec, err, cr2}
+    movq %gs:24, %rsi
+    movq 0(%rsp), %rax                  // vec
+    movq 8(%rsp), %rcx                  // err
+    cmpq $32, %rax
+    jae  .Lis_irq
+    movq $1, 0(%rsi)
+    jmp  .Lfill_out
+.Lis_irq:
+    movq $2, 0(%rsi)
+.Lfill_out:
+    movq %rax, 8(%rsi)
+    movq %rcx, 16(%rsi)
+    movq %rdx, 24(%rsi)
+
+    // Reset RSP to saved kernel_rsp (discarding hardware IRET frame) & return!
+    movq %gs:0, %rsp
+    swapgs
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+
+.Lring0_trap:
+    // If vector == 32 (LAPIC timer during ExitIdle sti;hlt), signal flag + EOI & iretq!
+    cmpq $32, 0(%rsp)
+    jne  .Lring0_panic
+    pushq %rax
+    leaq cpu_local(%rip), %rax
+    movq $1, 32(%rax)
+    movl $0xFEE000B0, %eax              // LAPIC EOI register
+    movl $0, (%rax)
+    popq %rax
+    addq $16, %rsp                      // drop vec + err
+    iretq
+
+.Lring0_panic:
+    movq 0(%rsp), %rdi                  // vec
+    movq 8(%rsp), %rsi                  // err
+    movq 16(%rsp), %rdx                 // rip
+    movq %cr2, %rcx                     // cr2
+    andq $-16, %rsp
+    call amd64_ring0_panic
+1:
+    cli
+    hlt
+    jmp  1b
+
+isr_spurious:
+    iretq
+
+isr_default:
+    pushq $0
+    pushq $254
+    jmp  isr_common
+
+// Generate ISR stubs 0..32
+.macro ISR_NOERR vec
+isr_\vec:
+    pushq $0
+    pushq $\vec
+    jmp  isr_common
+.endm
+
+.macro ISR_ERR vec
+isr_\vec:
+    pushq $\vec
+    jmp  isr_common
+.endm
+
+ISR_NOERR 0
+ISR_NOERR 1
+ISR_NOERR 2
+ISR_NOERR 3
+ISR_NOERR 4
+ISR_NOERR 5
+ISR_NOERR 6
+ISR_NOERR 7
+ISR_ERR   8
+ISR_NOERR 9
+ISR_ERR   10
+ISR_ERR   11
+ISR_ERR   12
+ISR_ERR   13
+ISR_ERR   14
+ISR_NOERR 15
+ISR_NOERR 16
+ISR_ERR   17
+ISR_NOERR 18
+ISR_NOERR 19
+ISR_NOERR 20
+ISR_ERR   21
+ISR_NOERR 22
+ISR_NOERR 23
+ISR_NOERR 24
+ISR_NOERR 25
+ISR_NOERR 26
+ISR_NOERR 27
+ISR_NOERR 28
+ISR_ERR   29
+ISR_ERR   30
+ISR_NOERR 31
+ISR_NOERR 32
+
+    .section .rodata.isr_table, "a"
+    .balign 8
+isr_stub_table:
+    .quad isr_0, isr_1, isr_2, isr_3, isr_4, isr_5, isr_6, isr_7
+    .quad isr_8, isr_9, isr_10, isr_11, isr_12, isr_13, isr_14, isr_15
+    .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
+    .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
+    .quad isr_32

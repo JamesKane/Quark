@@ -25,6 +25,8 @@ static_assert(offsetof(Rv64TrapFrame, sstatus) == 264);
 static_assert(offsetof(Rv64TrapFrame, fp) == 272);
 static_assert(offsetof(Rv64FpState, fcsr) == 256);
 static_assert(sizeof(Rv64FpState) == 264);
+static_assert(offsetof(Rv64TrapResult, scause) == 0);
+static_assert(offsetof(Rv64TrapResult, stval) == 8);
 
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
@@ -169,7 +171,9 @@ struct Rv64Hw {
     return (access == DeviceAccess::ReadWrite) ? (base | kPteW | kPteD) : base;
   }
 
-  u64* walk_or_create_l0(SlotIdx<DomainTag> space, Va va, bool create) noexcept {
+  u64* walk_or_create_l0(SlotIdx<DomainTag> space, Va va, bool create,
+                         bool* allocated_nonleaf = nullptr) noexcept {
+    if (allocated_nonleaf != nullptr) *allocated_nonleaf = false;
     if (space.index() >= kMaxDomains || va.raw >= kRv64VaLimit) return nullptr;
     u64* l2 = domain_l2[space.index()];
     if (l2 == nullptr) return nullptr;
@@ -180,28 +184,39 @@ struct Rv64Hw {
     if (i2 == 0u || i2 == 2u) return nullptr;
 
     u64* l1 = nullptr;
+    bool new_l1 = false;
     if ((l2[i2] & kPteV) != 0u) {
       if ((l2[i2] & kPteRwxMask) != 0u) return nullptr;
       l1 = reinterpret_cast<u64*>(pte_to_pa(l2[i2]));
     } else if (create) {
       l1 = alloc_pt();
       if (l1 == nullptr) return nullptr;
+      new_l1 = true;
       l2[i2] = pa_to_ppn(reinterpret_cast<u64>(l1)) | kPteV;
     } else {
       return nullptr;
     }
 
     u64* l0 = nullptr;
+    bool new_l0 = false;
     if ((l1[i1] & kPteV) != 0u) {
-      if ((l1[i1] & kPteRwxMask) != 0u) return nullptr;
+      if ((l1[i1] & kPteRwxMask) != 0u) {
+        if (new_l1) { l2[i2] = 0ull; free_pt(l1); }
+        return nullptr;
+      }
       l0 = reinterpret_cast<u64*>(pte_to_pa(l1[i1]));
     } else if (create) {
       l0 = alloc_pt();
-      if (l0 == nullptr) return nullptr;
+      if (l0 == nullptr) {
+        if (new_l1) { l2[i2] = 0ull; free_pt(l1); }
+        return nullptr;
+      }
+      new_l0 = true;
       l1[i1] = pa_to_ppn(reinterpret_cast<u64>(l0)) | kPteV;
     } else {
       return nullptr;
     }
+    if (allocated_nonleaf != nullptr) *allocated_nonleaf = (new_l1 || new_l0);
     return &l0[i0];
   }
 
@@ -265,27 +280,42 @@ struct Rv64Hw {
     return FlushEpoch{++next_epoch};
   }
 
+  void fence_after_map(SlotIdx<DomainTag> space, Va va, bool new_nonleaf) noexcept {
+    // Base RISC-V requires full ASID sfence when a non-leaf page-table entry was installed,
+    // and single-address sfence for a new leaf entry (without Svvptc).
+    if (new_nonleaf) {
+      if (has_per_domain_asids()) {
+        rv64_sfence_asid(asid_for(space));
+      } else {
+        rv64_sfence_all();
+      }
+    } else {
+      rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    }
+  }
+
   Expected<void, ResourceError> map(
       SlotIdx<DomainTag> space, Va va, PhysFrame frame, PageProt prot, CoherenceClass) noexcept {
     auto pa = frame_to_pa(frame);
     if (!pa) return Unexpected{ResourceError::ArenaExhausted};
-    u64* pte = walk_or_create_l0(space, va, true);
+    bool new_nonleaf = false;
+    u64* pte = walk_or_create_l0(space, va, true, &new_nonleaf);
     if (pte == nullptr || (*pte & kPteV) != 0u) {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_normal(*pa, prot);
-    // Base RISC-V allows caching invalid PTEs without Svvptc; fence the mapped VA.
-    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    fence_after_map(space, va, new_nonleaf);
     return {};
   }
 
   Expected<void, ResourceError> map_bootstrap_scratch(SlotIdx<DomainTag> space, Va va) noexcept {
-    u64* pte = walk_or_create_l0(space, va, true);
+    bool new_nonleaf = false;
+    u64* pte = walk_or_create_l0(space, va, true, &new_nonleaf);
     if (pte == nullptr || (*pte & kPteV) != 0u) {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_normal(reinterpret_cast<u64>(g_boot_scratch_page), PageProt::ReadWrite);
-    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    fence_after_map(space, va, new_nonleaf);
     return {};
   }
 
@@ -298,12 +328,13 @@ struct Rv64Hw {
 
   Expected<void, ResourceError> map_device(
       SlotIdx<DomainTag> space, Va va, PhysFrame frame, DeviceAccess access) noexcept {
-    u64* pte = walk_or_create_l0(space, va, true);
+    bool new_nonleaf = false;
+    u64* pte = walk_or_create_l0(space, va, true, &new_nonleaf);
     if (pte == nullptr || (*pte & kPteV) != 0u) {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_device(frame.addr.raw, access);
-    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    fence_after_map(space, va, new_nonleaf);
     return {};
   }
 
@@ -430,7 +461,8 @@ struct Rv64Hw {
   void line_unmask(SlotIdx<LineTag>) noexcept {}
   IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
 
-  IoCaps io_caps() const noexcept { return IoCaps{true, 38u, true}; }
+  // No IOMMU driver on QEMU virt bringup yet; do NOT claim DMA confinement!
+  IoCaps io_caps() const noexcept { return IoCaps{false, 38u, false}; }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(
       SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept {
@@ -652,8 +684,10 @@ extern "C" [[noreturn]] void kmain(void) {
       Entry ev = EntryTimer{};
       if (tr.scause == 8u) {  // ecall from U-mode
         tf->sepc += 4u;
+        const u32 sc_num =
+            (tf->x[17] <= 0xFFFF'FFFFull) ? static_cast<u32>(tf->x[17]) : 0xFFFF'FFFFu;
         ev = EntrySyscall{
-            static_cast<u32>(tf->x[17]),  // a7
+            sc_num,
             {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
         };
         g_hw.completion_pending[tidx.index()] = true;

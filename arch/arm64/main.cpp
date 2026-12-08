@@ -29,6 +29,9 @@ static_assert(offsetof(Arm64TrapFrame, fp) == 288);
 static_assert(offsetof(Arm64FpState, fpcr) == 512);
 static_assert(offsetof(Arm64FpState, fpsr) == 520);
 static_assert(sizeof(Arm64FpState) == 528);
+static_assert(offsetof(Arm64TrapResult, kind) == 0);
+static_assert(offsetof(Arm64TrapResult, esr) == 8);
+static_assert(offsetof(Arm64TrapResult, far) == 16);
 
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
@@ -671,8 +674,10 @@ extern "C" [[noreturn]] void kmain(void) {
       if (tr.kind == 0u) {
         const u64 ec = (tr.esr >> 26u) & 0x3Fu;
         if (ec == 0x15u) {  // SVC #0 from AArch64 EL0
+          const u32 sc_num =
+              (tf->x[8] <= 0xFFFF'FFFFull) ? static_cast<u32>(tf->x[8]) : 0xFFFF'FFFFu;
           ev = EntrySyscall{
-              static_cast<u32>(tf->x[8]),
+              sc_num,
               {tf->x[0], tf->x[1], tf->x[2], tf->x[3], tf->x[4], tf->x[5]},
           };
           g_hw.completion_pending[tidx.index()] = true;

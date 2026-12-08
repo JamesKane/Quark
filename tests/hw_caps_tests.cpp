@@ -1294,4 +1294,157 @@ QTEST(cross_lease_msi_conflict_rejected) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// 17. Regression: >4 failing contexts rotate across sweeps (cursor coverage)
+// ---------------------------------------------------------------------------
+QTEST(failed_io_sync_cursor_rotates_past_budget) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  sw.rid_lo = 0x0100u;
+  sw.rid_hi = 0x0110u;
+  sw.object_quota = 32u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {6u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+
+  // Create 6 streams (contexts 0..5, exceeding per-sweep budget of 4) with 1 DMA loan each
+  for (u32 i = 0; i < 6u; ++i) {
+    auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, static_cast<u64>(0x0100u + i), 0, 0, 0});
+    QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+    QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                            {sm->comp.r0, mem->comp.r0, i, static_cast<u64>(0x10u + i), 1u,
+                             static_cast<u64>(DeviceAccess::ReadOnly)})
+                 ->comp.status == Status::Ok);
+    hw.ctx_sync_override[i] = SyncStatus::Failed;
+  }
+
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 6u);
+  QEXPECT(k.arenas().streams.live_count() == 6u);
+
+  // Keep contexts 0..3 permanently failing; contexts 4 & 5 recover.
+  // First sweep tries 0..3 (budget=4), second sweep rotates to 4..5 and frees both!
+  hw.ctx_sync_override[4u] = SyncStatus::Done;
+  hw.ctx_sync_override[5u] = SyncStatus::Done;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 4u);
+  QEXPECT(k.arenas().streams.live_count() == 4u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  for (u32 i = 0; i < 4u; ++i) hw.ctx_sync_override[i] = SyncStatus::Done;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 18. Regression: async ReleaseQuarantine Pending token makes forward progress
+// ---------------------------------------------------------------------------
+QTEST(release_quarantine_async_pending_token_progress) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+
+  // Trigger quarantine via IO fault (no failed loans on stream)
+  hw.io_faults.push_back(
+      IoFault{*SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
+  (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+
+  // Each new io_invalidate token stays Pending for 2 sync_status polls before Done!
+  // Without per-stream pending_release_sync storage, retrying would restart and stay Busy forever.
+  hw.io_sync_pending_polls = 2u;
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 19. Regression: PartRevoke with live DMA loans & idempotent repeat count
+// ---------------------------------------------------------------------------
+QTEST(part_revoke_with_live_dma_loans) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0104u, 0x1u, 1u, 0, 0})->comp.status == Status::Ok);
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                          {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+
+  // PartRevoke while pending_io_sync=true -> revokes part (count=1), pins stream until drain
+  hw.pending_io_sync = true;
+  auto pr1 = invoke_syscall(k, hw, syscall::kPartRevoke, {lm->comp.r0, 0x0104u, 0, 0, 0, 0});
+  QREQUIRE(pr1.has_value() && pr1->comp.status == Status::Ok && pr1->comp.r0 == 1u);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().streams.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Repeat PartRevoke does NOT recount already-revoked part!
+  auto pr2 = invoke_syscall(k, hw, syscall::kPartRevoke, {lm->comp.r0, 0x0104u, 0, 0, 0, 0});
+  QREQUIRE(pr2.has_value() && pr2->comp.status == Status::Ok && pr2->comp.r0 == 0u);
+
+  // Finish pending IO sync -> loan and stream both reap!
+  hw.pending_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST_MAIN("hw_caps")

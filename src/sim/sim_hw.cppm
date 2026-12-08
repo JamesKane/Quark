@@ -247,6 +247,9 @@ class SimHw {
   bool fail_io_sync{false};
   bool pending_io_sync{false};
   std::map<u32, SyncStatus> ctx_sync_override{};
+  u32 io_sync_pending_polls{0};
+  u64 next_io_sync_seq{1};
+  mutable std::map<u64, u32> token_pending_polls{};
   qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
   u64 completed_flush_epoch{0xFFFF'FFFF'FFFF'FFFFull};
@@ -533,11 +536,23 @@ class SimHw {
     return IoSyncToken{(static_cast<u64>(context.raw()) << 16u) | 1u};
   }
 
-  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> context) noexcept {
-    return IoSyncToken{(static_cast<u64>(context.raw()) << 16u) | 2u};
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> context) {
+    const u64 seq = (next_io_sync_seq++) & 0xFFFFull;
+    const IoSyncToken tok{(static_cast<u64>(context.raw()) << 16u) | seq};
+    if (io_sync_pending_polls > 0u) {
+      token_pending_polls[tok.raw] = io_sync_pending_polls;
+    }
+    return tok;
   }
 
   SyncStatus sync_status(IoSyncToken tok) const noexcept {
+    if (auto pit = token_pending_polls.find(tok.raw); pit != token_pending_polls.end()) {
+      if (pit->second > 0u) {
+        --(pit->second);
+        return SyncStatus::Pending;
+      }
+      return SyncStatus::Done;
+    }
     const u32 ctx = static_cast<u32>(tok.raw >> 16u);
     if (auto it = ctx_sync_override.find(ctx); it != ctx_sync_override.end()) {
       return it->second;

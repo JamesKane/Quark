@@ -62,3 +62,6 @@ SECTIONS {
         *(.note.gnu*)
     }
 }
+
+ASSERT((amd64_user_smoke_end - amd64_user_smoke_start) <= 4096,
+       "amd64_user_smoke (including child worker) exceeds 1 page (4096 bytes)")

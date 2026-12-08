@@ -4,13 +4,13 @@
     .type _start, %function
 _start:
     csrr t0, mhartid
-    bnez t0, .Lpark
+    bnez t0, .Lhart_park
 
     csrw mie, zero
     csrw mip, zero
     csrw satp, zero
-    la   t0, .Lpark
-    csrw mtvec, t0             // Park cleanly on any unexpected M-mode trap
+    la   t0, .Learly_trap
+    csrw mtvec, t0             // Power off immediately on any unexpected M-mode trap
 
     // Configure PMP entry 0 (TOR all of physical address space, RWX) so S/U-mode can execute
     li   t0, -1
@@ -50,7 +50,9 @@ _start:
     mret
 
 .Ls_mode_entry:
-    // Now running in S-mode!
+    // Now running in S-mode! Install early stvec before touching MMU/kmain.
+    la   t0, .Learly_trap
+    csrw stvec, t0
     // Deny U-mode direct counter access (use TimeNow syscall) & clear sscratch/sie
     csrw scounteren, zero
     csrw sscratch, zero
@@ -67,9 +69,19 @@ _start:
 
     call kmain
 
-.Lpark:
+.Lhart_park:
     wfi
-    j    .Lpark
+    j    .Lhart_park
+
+    .balign 4
+.Learly_trap:
+    // Unexpected early M-mode or S-mode trap: power off via SiFive Test Finisher (code=2)
+    li   t0, 0x00100000
+    li   t1, 0x00023333
+    sw   t1, 0(t0)
+1:
+    wfi
+    j    1b
     .size _start, . - _start
 
 // ---------------------------------------------------------------------------

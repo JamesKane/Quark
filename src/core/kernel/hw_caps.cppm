@@ -175,15 +175,15 @@ class KernelHwBase : protected KernelIpcBase {
       }
     }
     // Retry failed IOMMU invalidations on revoked streams or dead-domain loans using a
-    // rotating cursor & per-sweep context budget (1 io_invalidate per stream context) so a
-    // permanently failing stream never starves recovery of other streams.
+    // rotating cursor & per-sweep stream budget (1 io_invalidate per stream; each stream
+    // owns a dedicated device_ctx) so a permanently failing stream never starves others.
     if (failed_loans_ > 0 && arenas_.loans.high_water() > 0) {
       const usize hw_len = arenas_.loans.high_water();
       usize start = failed_loan_cursor_ % hw_len;
-      constexpr usize kRetryCtxBudget = 4;
-      qstd::Array<u32, kRetryCtxBudget> tried_streams{};
+      constexpr usize kRetryStreamBudget = 4;
+      qstd::Array<u32, kRetryStreamBudget> tried_streams{};
       usize tried_count = 0;
-      for (usize step = 0; step < hw_len && tried_count < kRetryCtxBudget && failed_loans_ > 0;
+      for (usize step = 0; step < hw_len && tried_count < kRetryStreamBudget && failed_loans_ > 0;
            ++step) {
         const usize pos = (start + step) % hw_len;
         failed_loan_cursor_ = (pos + 1u) % hw_len;
@@ -210,7 +210,7 @@ class KernelHwBase : protected KernelIpcBase {
         const IoSyncToken tok = hw.io_invalidate(st->device_ctx);
         const SyncStatus ss = hw.sync_status(tok);
         if (ss == SyncStatus::Failed) continue;
-        // Apply Done/Pending across all eligible sync_failed loans sharing this stream context
+        // Apply Done/Pending across every sync_failed loan on this stream
         for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
           auto jidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
           auto* ln = arenas_.loans.get_idx_mut(jidx);
@@ -305,6 +305,7 @@ class KernelHwBase : protected KernelIpcBase {
     if (auto* sm = arenas_.streams.get_idx_mut(sidx)) {
       sm->revoked = true;
       sm->quarantined = true;
+      sm->pending_release_sync.reset();
     }
     (void)hw.io_block(dctx);
     arenas_.streams.revoke_handles(sidx);
@@ -314,6 +315,7 @@ class KernelHwBase : protected KernelIpcBase {
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
     refund_objects(owner, 1u);
+    // Note: may release `lease` and unreferenced ancestors; callers must not hold LeaseRecord*.
     destroy_lease_if_unreferenced(hw, lease);
     try_reap_dead_domain(owner);
   }
@@ -824,7 +826,7 @@ class KernelHwBase : protected KernelIpcBase {
               for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
                 auto pidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
                 auto* pr = arenas_.parts.get_idx_mut(pidx);
-                if (pr == nullptr || pr->rid != r.rid ||
+                if (pr == nullptr || pr->revoked || pr->rid != r.rid ||
                     !lease_is_descendant_of(pr->lease, lres->id.idx)) {
                   continue;
                 }
@@ -834,6 +836,7 @@ class KernelHwBase : protected KernelIpcBase {
                 arenas_.parts.revoke_handles(pidx);
                 ++revoked_cnt;
               }
+              // Single RID has at most one live stream (enforced by HwMintStream), so work is bounded.
               for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
                 auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
                 if (const auto* sr = arenas_.streams.get_idx(sidx);
@@ -1102,9 +1105,17 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!sres) { err(sres.error()); return; }
                         auto* sr = arenas_.streams.get_idx_mut(sres->id.idx);
                         if (sr == nullptr || sr->revoked) { err(CapError::Revoked); return; }
-                        // Invalidate IOTLB while device is still blocked, retrying any failed loans.
-                        const IoSyncToken inv_tok = hw.io_invalidate(sr->device_ctx);
+                        // Poll any existing pending release invalidation token first so async
+                        // IOMMUs make forward progress across retries without restarting!
+                        const IoSyncToken inv_tok = sr->pending_release_sync
+                                                        ? *sr->pending_release_sync
+                                                        : hw.io_invalidate(sr->device_ctx);
                         const SyncStatus ss = hw.sync_status(inv_tok);
+                        if (ss == SyncStatus::Pending) {
+                          sr->pending_release_sync = inv_tok;
+                        } else {
+                          sr->pending_release_sync.reset();
+                        }
                         bool has_unsettled_loans = false;
                         for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
                           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));

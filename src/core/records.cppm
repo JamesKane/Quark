@@ -653,6 +653,7 @@ struct StreamRecord {
   u64 last_fault_iova{0};
   u32 dma_loans{0};
   u32 handle_refs{0};
+  qstd::Optional<IoSyncToken> pending_release_sync{};
   constexpr bool operator==(const StreamRecord&) const noexcept = default;
 };
 

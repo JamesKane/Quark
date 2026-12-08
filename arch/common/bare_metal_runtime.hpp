@@ -5,7 +5,8 @@
 
 namespace quark::arch {
 
-// Tie ABI wire constants & sizes used by arch/*/user_smoke.S to the ABI module
+// Tie ABI wire constants & sizes used by arch/*/user_smoke.S & map_init_image_tracked
+static_assert(quark::abi::syscall::kCapClose == 0x00u);
 static_assert(quark::abi::syscall::kCapCopy == 0x03u);
 static_assert(quark::abi::syscall::kDomainCreate == 0x06u);
 static_assert(quark::abi::syscall::kDomainKill == 0x07u);
@@ -18,6 +19,7 @@ static_assert(quark::abi::syscall::kFaultResolve == 0x13u);
 static_assert(quark::abi::syscall::kMemCreate == 0x18u);
 static_assert(quark::abi::syscall::kMemCloneCow == 0x19u);
 static_assert(quark::abi::syscall::kRegionMap == 0x1Cu);
+static_assert(quark::abi::syscall::kRegionUnmap == 0x1Du);
 static_assert(quark::abi::syscall::kEndpointCreate == 0x1Fu);
 static_assert(quark::abi::syscall::kIpcCall == 0x20u);
 static_assert(quark::abi::syscall::kIpcRecv == 0x21u);
