@@ -8,6 +8,8 @@ import quark.std;
 import quark.abi;
 import quark.core;
 
+#include "bare_metal_arenas.hpp"
+
 namespace {
 
 using namespace qstd;
@@ -26,39 +28,113 @@ static_assert(offsetof(Arm64FpState, fpcr) == 512);
 static_assert(offsetof(Arm64FpState, fpsr) == 520);
 static_assert(sizeof(Arm64FpState) == 528);
 
+// Tie ABI wire constants & offsets used by arch/arm64/user_smoke.S to the ABI module
+static_assert(syscall::kCapCopy == 0x03u);
+static_assert(syscall::kDomainCreate == 0x06u);
+static_assert(syscall::kDomainKill == 0x07u);
+static_assert(syscall::kThreadCreate == 0x0Au);
+static_assert(syscall::kThreadStart == 0x0Bu);
+static_assert(syscall::kThreadExit == 0x0Cu);
+static_assert(syscall::kThreadYield == 0x0Du);
+static_assert(syscall::kFaultBind == 0x12u);
+static_assert(syscall::kFaultResolve == 0x13u);
+static_assert(syscall::kMemCreate == 0x18u);
+static_assert(syscall::kMemCloneCow == 0x19u);
+static_assert(syscall::kRegionMap == 0x1Cu);
+static_assert(syscall::kEndpointCreate == 0x1Fu);
+static_assert(syscall::kIpcCall == 0x20u);
+static_assert(syscall::kIpcRecv == 0x21u);
+static_assert(syscall::kIpcReply == 0x22u);
+static_assert(syscall::kTimeNow == 0x38u);
+static_assert(syscall::kDebugOp == 0x39u);
+static_assert(syscall::kDomainRootRegion == 0x3Bu);
+static_assert(static_cast<u16>(Status::TimedOut) == 0x08u);
+static_assert(MsgBlock::kSize == 304u);
+static_assert(FaultInfoWire::kSize == 32u);
+static_assert(MapItem::kSize == 40u);
+static_assert(CopyItem::kSize == 24u);
+static_assert(ReplyItem::kSize == 24u);
+
 constexpr usize kMaxDomains = 4;
 constexpr usize kMaxThreads = 8;
 constexpr usize kMaxFrames = 64;
-constexpr usize kMaxPtPages = 32;
+constexpr usize kMaxPtPages = 48;
 constexpr u64 kPageSize = 4096ull;
 constexpr u64 kArm64VaLimit = 1ull << 39u;  // Matches TCR_EL1.T0SZ = 25 in boot.S
 
+// QEMU virt GICv2 MMIO bases (identity-mapped as Device-nGnRnE in boot_l1_table[0])
+constexpr u64 kGicdBase = 0x0800'0000ull;
+constexpr u64 kGiccBase = 0x0801'0000ull;
+constexpr u32 kPpiVtimer = 27u;
+
+inline volatile u32* mmio32(u64 addr) noexcept { return reinterpret_cast<volatile u32*>(addr); }
+inline volatile u8* mmio8(u64 addr) noexcept { return reinterpret_cast<volatile u8*>(addr); }
+
+void gicv2_init() noexcept {
+  *mmio32(kGicdBase + 0x000u) = 0u;  // Disable distributor while configuring
+  *mmio32(kGicdBase + 0x100u) = (1u << kPpiVtimer);  // Enable PPI 27 (CNTV)
+  *mmio8(kGicdBase + 0x400u + kPpiVtimer) = 0x00u;   // Highest priority
+  *mmio32(kGicdBase + 0x000u) = 1u;                  // Enable distributor (Group 0)
+  *mmio32(kGiccBase + 0x004u) = 0xFFu;               // Priority mask: allow all
+  *mmio32(kGiccBase + 0x000u) = 1u;                  // Enable CPU interface
+}
+
+u32 gicv2_ack() noexcept { return *mmio32(kGiccBase + 0x00Cu); }
+void gicv2_eoi(u32 iar) noexcept { *mmio32(kGiccBase + 0x010u) = iar; }
+
+u64 ns_to_cntvct_ticks(u64 ns) noexcept {
+  const u64 freq = arm64_cntfrq();
+  if (freq == 0u) return 1u;
+  constexpr u64 kNsPerSec = 1'000'000'000ull;
+  constexpr u64 kMaxU64 = ~0ull;
+  const u64 sec = ns / kNsPerSec;
+  const u64 rem = ns % kNsPerSec;
+  u64 sec_ticks = 0;
+  if (qstd::mul_overflow(sec, freq, sec_ticks)) return kMaxU64;
+  u64 rem_prod = 0;
+  if (qstd::mul_overflow(rem, freq, rem_prod)) {
+    // Fallback for >= 18 GHz counters: avoid overflow while rounding up
+    const u64 rem_ticks = (rem / 1000ull) * (freq / 1'000'000ull) + 1ull;
+    u64 total = 0;
+    return qstd::add_overflow(sec_ticks, rem_ticks, total) ? kMaxU64 : total;
+  }
+  const u64 rem_ticks = (rem_prod + (kNsPerSec - 1ull)) / kNsPerSec;
+  u64 total = 0;
+  return qstd::add_overflow(sec_ticks, rem_ticks, total) ? kMaxU64 : total;
+}
+
+FaultInfo decode_el0_sync_fault(u64 esr, u64 far, u64 pc) noexcept {
+  const u64 ec = (esr >> 26u) & 0x3Fu;
+  switch (ec) {
+    case 0x20u:  // Instruction Abort from EL0 (FAR valid)
+      return FaultInfo{FaultClass::MemoryAccess, 4u, far, pc, esr};
+    case 0x24u: {  // Data Abort from EL0 (FAR valid; CM=bit 8 forces WnR=1 on cache maint)
+      const bool cm = (esr & (1ull << 8u)) != 0u;
+      const bool wnr = (esr & (1ull << 6u)) != 0u;
+      const u32 acc = (wnr && !cm) ? 2u : 1u;
+      return FaultInfo{FaultClass::MemoryAccess, acc, far, pc, esr};
+    }
+    case 0x22u:  // PC alignment fault (FAR valid)
+      return FaultInfo{FaultClass::MemoryAccess, 0u, far, pc, esr};
+    case 0x26u:  // SP alignment fault (FAR is UNKNOWN)
+      return FaultInfo{FaultClass::MemoryAccess, 0u, 0u, pc, esr};
+    case 0x34u:  // Watchpoint from EL0 (FAR valid)
+      return FaultInfo{FaultClass::Breakpoint, 0u, far, pc, esr};
+    case 0x30u:  // Breakpoint from EL0 (FAR is UNKNOWN)
+    case 0x32u:  // Software step from EL0 (FAR is UNKNOWN)
+    case 0x3Cu:  // BRK instruction in AArch64 (FAR is UNKNOWN)
+      return FaultInfo{FaultClass::Breakpoint, 0u, 0u, pc, esr};
+    case 0x2Cu:  // Trapped FP exception in AArch64 (FAR is UNKNOWN)
+      return FaultInfo{FaultClass::Arithmetic, 0u, 0u, pc, esr};
+    default:  // Other ECs: FAR is UNKNOWN
+      return FaultInfo{FaultClass::IllegalInstruction, 0u, 0u, pc, esr};
+  }
+}
+
 // Static .bss backing for kernel arenas
-constinit Array<Slot<DomainRecord, DomainTag>, kMaxDomains> g_domains{};
-constinit Array<Slot<ThreadRecord, ThreadTag>, kMaxThreads> g_threads{};
-constinit Array<Slot<SchedRecord, SchedTag>, 8> g_scheds{};
-constinit Array<Slot<MemoryRecord, MemoryTag>, 16> g_memories{};
-constinit Array<Slot<PageChunkRecord, PageChunkTag>, 16> g_page_chunks{};
-constinit Array<Slot<RegionRecord, RegionTag>, 8> g_regions{};
-constinit Array<Slot<MappingRecord, MapRecTag>, 16> g_mappings{};
-constinit Array<Slot<CapChunkRecord, CapChunkTag>, 8> g_cap_chunks{};
-constinit Array<Slot<CapDirRecord, CapDirTag>, 4> g_cap_dirs{};
-constinit Array<Slot<EndpointRecord, EndpointTag>, 8> g_endpoints{};
-constinit Array<Slot<CallRecord, CallTag>, 8> g_calls{};
-constinit Array<Slot<SignalRecord, SignalTag>, 8> g_signals{};
-constinit Array<Slot<WaitSetRecord, WaitSetTag>, 4> g_waitsets{};
-constinit Array<Slot<RegRecord, RegTag>, 8> g_regs{};
-constinit Array<Slot<AddrRec, AddrRecTag>, 8> g_addr_recs{};
-constinit Array<Slot<SuspendRecord, SuspendTag>, 8> g_suspends{};
-constinit Array<Slot<FaultRecord, FaultTag>, 8> g_faults{};
-constinit Array<Slot<LeaseRecord, LeaseTag>, 4> g_leases{};
-constinit Array<Slot<WindowRecord, WindowTag>, 4> g_windows{};
-constinit Array<Slot<LineRecord, LineTag>, 4> g_lines{};
-constinit Array<Slot<StreamRecord, StreamTag>, 4> g_streams{};
-constinit Array<Slot<LoanRecord, LoanTag>, 4> g_loans{};
-constinit Array<Slot<TrapRecord, TrapTag>, 4> g_traps{};
-constinit Array<Slot<PartRecord, PartTag>, 4> g_parts{};
-constinit Array<FrameView, kMaxFrames> g_frames{};
+constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 16, 32, 16,
+                                             kMaxDomains, kMaxFrames>
+    g_arenas{};
 
 // Real 4 KiB-aligned physical RAM pool for FrameTable frames, page tables & bootstrap scratch
 alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
@@ -109,7 +185,9 @@ struct Arm64Hw {
   Array<Arm64TrapFrame, kMaxThreads> trap_frames{};
   Array<bool, kMaxThreads> completion_pending{};
   u64 next_epoch{0};
-  bool saw_expected_mark{false};
+  u32 timer_irqs{0};
+  u32 mark_mask{0};
+  bool timer_armed{false};
 
   static Optional<u64> frame_to_pa(PhysFrame f) noexcept {
     if (f.addr.raw < kPageSize || (f.addr.raw & (kPageSize - 1ull)) != 0u) return nullopt;
@@ -233,7 +311,7 @@ struct Arm64Hw {
       free_pt(l1);
       domain_l1[space.index()] = nullptr;
     }
-    arm64_tlbi_vmalle1is();
+    arm64_tlbi_aside1is(static_cast<u64>(space.index() + 1u));
     return FlushEpoch{++next_epoch};
   }
 
@@ -246,7 +324,8 @@ struct Arm64Hw {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_normal(*pa, prot);
-    arm64_tlbi_vmalle1is();
+    // Invalid -> valid transition only requires write-ordering barrier, no TLBI.
+    arm64_dsb_ishst_isb();
     return {};
   }
 
@@ -256,7 +335,7 @@ struct Arm64Hw {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_normal(reinterpret_cast<u64>(g_boot_scratch_page), PageProt::ReadWrite);
-    arm64_tlbi_vmalle1is();
+    arm64_dsb_ishst_isb();
     return {};
   }
 
@@ -267,16 +346,19 @@ struct Arm64Hw {
       return Unexpected{ResourceError::ArenaExhausted};
     }
     *pte = pte_for_device(frame.addr.raw, access);
-    arm64_tlbi_vmalle1is();
+    arm64_dsb_ishst_isb();
     return {};
   }
 
+  // Contract: caller (core) invokes flush(space) after unmap/protect batches.
+  // Limitation: empty L2/L3 tables are reclaimed on space_retire(), not per-unmap.
   void unmap(SlotIdx<DomainTag> space, Va va) noexcept {
     if (u64* pte = walk_or_create_l3(space, va, false)) {
       *pte = 0ull;
     }
   }
 
+  // Contract: caller (core) invokes flush(space) after protect batches.
   void protect(SlotIdx<DomainTag> space, Va va, PageProt prot) noexcept {
     if (u64* pte = walk_or_create_l3(space, va, false); pte != nullptr && (*pte & kPteValid) != 0u) {
       const u64 pa = *pte & kPteAddrMask;
@@ -290,8 +372,8 @@ struct Arm64Hw {
     }
   }
 
-  FlushEpoch flush(SlotIdx<DomainTag>) noexcept {
-    arm64_tlbi_vmalle1is();
+  FlushEpoch flush(SlotIdx<DomainTag> space) noexcept {
+    arm64_tlbi_aside1is(static_cast<u64>(space.index() + 1u));
     return FlushEpoch{++next_epoch};
   }
 
@@ -451,7 +533,7 @@ struct Arm64Hw {
     Arm64TrapFrame tmp = trap_frames[thr.index()];
     auto* dst = reinterpret_cast<u8*>(&tmp);
     for (usize i = 0; i < need; ++i) dst[i] = src[i];
-    if (tmp.elr_el1 >= kArm64VaLimit || tmp.sp_el0 >= kArm64VaLimit) {
+    if (tmp.elr_el1 >= kArm64VaLimit || tmp.sp_el0 > kArm64VaLimit) {
       return Unexpected{ValidationError::InvalidRange};
     }
     tmp.spsr_el1 &= 0xF000'0000ull;  // Preserve only NZCV flags; mode forced to EL0t (0x0)
@@ -463,47 +545,37 @@ struct Arm64Hw {
   // HwDevice: Clock, timer, IPI, debug mark
   // -------------------------------------------------------------------------
   Instant now() const noexcept { return Instant{arm64_cntvct_ns()}; }
-  void set_timer(CpuId, Optional<Instant>) noexcept {}
+  void set_timer(CpuId, Optional<Instant> deadline) noexcept {
+    if (!deadline) {
+      arm64_timer_disable();
+      timer_armed = false;
+      return;
+    }
+    arm64_timer_set(ns_to_cntvct_ticks(deadline->ns));
+    timer_armed = true;
+  }
   void notify(CpuId) noexcept {}
   void debug_mark(u64 a, u64 b) noexcept {
     if (a == 0x1337u && b == 0xCAFEu) {
-      saw_expected_mark = true;
+      mark_mask |= 1u << 0u;
       arch_console_write("QUARK-ARM64 EL0 MARK 0x1337/0xCAFE\n");
+    } else if (a == 0x1001u && b == 0xABCDu) {
+      mark_mask |= 1u << 1u;
+      arch_console_write("QUARK-ARM64 EL0 MARK IPC\n");
+    } else if (a == 0x1002u && b == 0xF0F0u) {
+      mark_mask |= 1u << 2u;
+      arch_console_write("QUARK-ARM64 EL0 MARK ASID+FP\n");
+    } else if (a == 0x1003u && b == 0xFA17u) {
+      mark_mask |= 1u << 3u;
+      arch_console_write("QUARK-ARM64 EL0 MARK FAULT\n");
+    } else if (a == 0x1004u && b == 0x71E5u) {
+      mark_mask |= 1u << 4u;
+      arch_console_write("QUARK-ARM64 EL0 MARK TIMER\n");
     }
   }
 };
 
 static_assert(HwDevice<Arm64Hw>, "Arm64Hw must satisfy quark::core::HwDevice");
-
-KernelArenas init_arm64_arenas() noexcept {
-  KernelArenas a{};
-  a.domains = Arena<DomainRecord, DomainTag>::init(g_domains);
-  a.threads = Arena<ThreadRecord, ThreadTag>::init(g_threads);
-  a.scheds = Arena<SchedRecord, SchedTag>::init(g_scheds);
-  a.memories = Arena<MemoryRecord, MemoryTag>::init(g_memories);
-  a.page_chunks = Arena<PageChunkRecord, PageChunkTag>::init(g_page_chunks);
-  a.regions = Arena<RegionRecord, RegionTag>::init(g_regions);
-  a.mappings = Arena<MappingRecord, MapRecTag>::init(g_mappings);
-  a.cap_chunks = Arena<CapChunkRecord, CapChunkTag>::init(g_cap_chunks);
-  a.cap_dirs = Arena<CapDirRecord, CapDirTag>::init(g_cap_dirs);
-  a.endpoints = Arena<EndpointRecord, EndpointTag>::init(g_endpoints);
-  a.calls = Arena<CallRecord, CallTag>::init(g_calls);
-  a.signals = Arena<SignalRecord, SignalTag>::init(g_signals);
-  a.waitsets = Arena<WaitSetRecord, WaitSetTag>::init(g_waitsets);
-  a.regs = Arena<RegRecord, RegTag>::init(g_regs);
-  a.addr_recs = Arena<AddrRec, AddrRecTag>::init(g_addr_recs);
-  a.suspends = Arena<SuspendRecord, SuspendTag>::init(g_suspends);
-  a.faults = Arena<FaultRecord, FaultTag>::init(g_faults);
-  a.leases = Arena<LeaseRecord, LeaseTag>::init(g_leases);
-  a.windows = Arena<WindowRecord, WindowTag>::init(g_windows);
-  a.lines = Arena<LineRecord, LineTag>::init(g_lines);
-  a.streams = Arena<StreamRecord, StreamTag>::init(g_streams);
-  a.loans = Arena<LoanRecord, LoanTag>::init(g_loans);
-  a.traps = Arena<TrapRecord, TrapTag>::init(g_traps);
-  a.parts = Arena<PartRecord, PartTag>::init(g_parts);
-  a.frames = FrameTable::init(g_frames, Granule::K4);
-  return a;
-}
 
 bool boot_syscall_ok(Kernel& k, Arm64Hw& hw, GenId<ThreadTag> root_thr,
                      u32 num, Array<u64, 6> args, Completion& out) noexcept {
@@ -630,11 +702,13 @@ extern "C" [[noreturn]] void arm64_el1_panic(uint64_t esr, uint64_t elr, uint64_
 extern "C" [[noreturn]] void kmain(void) {
   BareMetalConsole console{};
   arm64_install_vectors();
+  arm64_timer_disable();
+  gicv2_init();
 
   BootConfig cfg{};
   cfg.user_va_limit = kArm64VaLimit;
   u8 rc = 1;
-  if (auto booted = Kernel::boot(g_hw, cfg, init_arm64_arenas()); booted) {
+  if (auto booted = Kernel::boot(g_hw, cfg, g_arenas.init()); booted) {
     Kernel k = move(booted->kernel);
 
     if (!map_init_image_tracked(k, g_hw, cfg, booted->handles) ||
@@ -647,17 +721,42 @@ extern "C" [[noreturn]] void kmain(void) {
     Exit cur_exit = ExitRun{booted->handles.root_thread};
     for (;;) {
       if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
-        if (halt->code == 0 && g_hw.saw_expected_mark && k.check_invariants().has_value()) {
+        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu && g_hw.timer_irqs >= 1u &&
+            k.check_invariants().has_value()) {
           console.console_write("QUARK-ARM64 EL0 OK\n");
           rc = boot_smoke(console);
         } else {
-          console.console_write("QUARK-ARM64 EL0 FAIL (halt)\n");
+          console.console_write("QUARK-ARM64 EL0 FAIL (halt code=");
+          write_hex64(halt->code);
+          console.console_write(")\n");
         }
         break;
       }
+      if (cur_exit.holds<ExitIdle>()) {
+        if (!g_hw.timer_armed) {
+          console.console_write("QUARK-ARM64 EL0 FAIL (idle no timer)\n");
+          break;
+        }
+        for (;;) {
+          arm64_wfi();
+          const u32 iar = gicv2_ack();
+          const u32 intid = iar & 0x3FFu;
+          if (intid == kPpiVtimer) {
+            arm64_timer_disable();
+            g_hw.timer_armed = false;
+            ++g_hw.timer_irqs;
+            gicv2_eoi(iar);
+            break;
+          }
+          if (intid < 1020u) gicv2_eoi(iar);
+        }
+        cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        continue;
+      }
+
       const auto* run = cur_exit.get_if<ExitRun>();
       if (run == nullptr) {
-        console.console_write("QUARK-ARM64 EL0 FAIL (idle)\n");
+        console.console_write("QUARK-ARM64 EL0 FAIL (exit)\n");
         break;
       }
 
@@ -682,6 +781,21 @@ extern "C" [[noreturn]] void kmain(void) {
       Arm64TrapResult tr{};
       arm64_enter_el0(tf, g_hw.ttbr0_for(trec->domain.idx), &tr);
 
+      if (tr.kind == 1u || tr.kind == 2u) {  // EL0 IRQ / FIQ
+        const u32 iar = gicv2_ack();
+        const u32 intid = iar & 0x3FFu;
+        if (intid == kPpiVtimer) {
+          arm64_timer_disable();
+          g_hw.timer_armed = false;
+          ++g_hw.timer_irqs;
+          gicv2_eoi(iar);
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else {
+          if (intid < 1020u) gicv2_eoi(iar);
+        }
+        continue;
+      }
+
       Entry ev = EntryTimer{};
       if (tr.kind == 0u) {
         const u64 ec = (tr.esr >> 26u) & 0x3Fu;
@@ -692,11 +806,10 @@ extern "C" [[noreturn]] void kmain(void) {
           };
           g_hw.completion_pending[tidx.index()] = true;
         } else {
-          const FaultClass fc = (ec == 0x20u || ec == 0x24u)
-                                    ? FaultClass::MemoryAccess
-                                    : FaultClass::IllegalInstruction;
-          ev = EntryFault{FaultInfo{fc, static_cast<u32>(ec), tr.far, tf->elr_el1, tr.esr}};
+          ev = EntryFault{decode_el0_sync_fault(tr.esr, tr.far, tf->elr_el1)};
         }
+      } else {  // kind == 3: EL0 SError (asynchronous; attributed to interrupted thread for now)
+        ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u, tf->elr_el1, tr.esr}};
       }
       cur_exit = k.entry(g_hw, CpuId::boot(), ev);
     }

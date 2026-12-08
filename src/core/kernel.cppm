@@ -167,7 +167,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   if (config.user_va_limit == 0 || config.user_va_limit > kUserVaLimit ||
       config.user.end().raw > config.user_va_limit ||
       config.init_pc.raw() >= config.user_va_limit ||
-      config.init_sp.raw() >= config.user_va_limit) {
+      config.init_sp.raw() > config.user_va_limit) {
     return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
   }
   Kernel k(config, qstd::move(arenas));

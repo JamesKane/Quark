@@ -1,15 +1,26 @@
 // SPDX-License-Identifier: BSD-2-Clause
-// Position-independent EL0 userspace smoke program for QEMU arm64.
-// Entered at init_pc with x0 = boot_info_va.
+// Position-independent EL0 userspace test suite for QEMU arm64:
+//   1. BootInfo + TimeNow + MemCreate + RegionMap + EL0 MMU RW (MARK 0x1337/0xCAFE)
+//   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
+//   3. Per-domain ASID/nG TLB isolation (same VA 0x1_0005_0000) + FP/SIMD isolation (MARK ASID+FP)
+//   4. Real EL0 Data Abort + FaultBind + demand-map + FaultResolve(Resume) (MARK FAULT)
+//   5. Real GICv2 + CNTV timer IRQ + ExitIdle WFI wakeup via timed IpcRecv (MARK TIMER)
+    .arch armv8-a+fp+simd
     .section .rodata.user_smoke, "a"
     .balign 16
     .global arm64_user_smoke_start
     .global arm64_user_smoke_end
 arm64_user_smoke_start:
-    // Save BootInfo pointer in x19
+    // Save BootInfo pointer and reserve 384 bytes on stack for MsgBlock (304B) + batch items (48B)
     mov  x19, x0
+    sub  sp, sp, #384
+    // Stack layout:
+    //   [sp + 0..303]   : MsgBlock (304 bytes)
+    //   [sp + 304..351] : MapItem (40B) / CopyItem (24B) / ReplyItem (24B)
 
-    // 1. Verify BootInfo::magic == 0x515541524B424F4F ("QUARKBOO")
+    // -----------------------------------------------------------------------
+    // 1. Verify BootInfo::magic == "QUARKBOO" (0x515541524B424F4F)
+    // -----------------------------------------------------------------------
     ldr  x1, [x19, #0x00]
     movz x2, #0x4F4F
     movk x2, #0x4B42, lsl #16
@@ -18,10 +29,10 @@ arm64_user_smoke_start:
     cmp  x1, x2
     b.ne .Lfail
 
-    // Load root_region handle into x20 (offset 0x30)
-    ldr  x20, [x19, #0x30]
+    ldr  x20, [x19, #0x30]    // x20 = root_region
+    ldr  x21, [x19, #0x38]    // x21 = root_sched
 
-    // 2. TimeNow (syscall 0x38): returns status in x0, ns in x1
+    // TimeNow (0x38)
     mov  x8, #0x38
     mov  x0, #0
     mov  x1, #0
@@ -33,7 +44,126 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
     cbz  x1, .Lfail
 
-    // 3. MemCreate (syscall 0x18): pages=1, prot=2 (ReadWrite), coh=0 (Cached), target=0
+    // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
+    mov  x8, #0x18
+    mov  x0, #1
+    mov  x1, #2               // PageProt::ReadWrite
+    mov  x2, #0               // CoherenceClass::Cached
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x9, x1               // x9 = root_priv_mem
+
+    // RegionMap root_priv_mem at va_page = 0x50 (0x0001_0005_0000)
+    mov  x0, x20
+    mov  x1, x9
+    mov  x2, #2               // ReadWrite
+    mov  x3, #0x50
+    bl   .Lmap_one
+    cbnz x0, .Lfail
+
+    // Verify EL0 read/write at 0x0001_0005_0000
+    movz x10, #0x0000
+    movk x10, #0x0005, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x5678
+    movk x11, #0x1234, lsl #16
+    movk x11, #0xBABE, lsl #32
+    movk x11, #0xCAFE, lsl #48
+    str  x11, [x10]
+    ldr  x12, [x10]
+    cmp  x11, x12
+    b.ne .Lfail
+
+    // MARK 0: 0x1337 / 0xCAFE
+    movz x1, #0x1337
+    movz x2, #0xCAFE
+    bl   .Ldebug_mark
+
+    // -----------------------------------------------------------------------
+    // 2. Create child domain, map child code (W^X MemCloneCow), stack, private page
+    // -----------------------------------------------------------------------
+    // DomainCreate (0x06): frames=16, objects=32, policy=0
+    mov  x8, #0x06
+    mov  x0, #16
+    mov  x1, #32
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x22, x1              // x22 = child_dom
+
+    // DomainRootRegion (0x3B): x23 = child_root_region
+    mov  x8, #0x3B
+    mov  x0, x22
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x23, x1              // x23 = child_root_region
+
+    // Create RW staging page for child code, map at root va_page=0x51 (0x0001_0005_1000)
+    mov  x8, #0x18
+    mov  x0, #1
+    mov  x1, #2               // ReadWrite
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x28, x1              // x28 = tmp_code_mem
+
+    mov  x0, x20
+    mov  x1, x28
+    mov  x2, #2               // ReadWrite
+    mov  x3, #0x51
+    bl   .Lmap_one
+    cbnz x0, .Lfail
+
+    // Copy child_worker_start..child_worker_end into 0x0001_0005_1000
+    adr  x9, .Lchild_worker_start
+    adr  x10, .Lchild_worker_end
+    movz x11, #0x0000
+    movk x11, #0x0005, lsl #16
+    movk x11, #0x0001, lsl #32
+    add  x11, x11, #0x1000
+.Lcopy_child_code:
+    cmp  x9, x10
+    b.hs .Lcopy_child_done
+    ldr  w12, [x9], #4
+    str  w12, [x11], #4
+    b    .Lcopy_child_code
+.Lcopy_child_done:
+
+    // MemCloneCow (0x19): clone tmp_code_mem as ReadExec (3) -> child_code_mem
+    mov  x8, #0x19
+    mov  x0, x28
+    mov  x1, #3               // PageProt::ReadExec
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x9, x1               // x9 = child_code_mem
+
+    // Map child_code_mem into child_root_region at va_page=0x10 (0x0001_0001_0000, RX)
+    mov  x0, x23
+    mov  x1, x9
+    mov  x2, #3               // ReadExec
+    mov  x3, #0x10
+    bl   .Lmap_one
+    cbnz x0, .Lfail
+
+    // Create & map child stack at child va_page=0x20 (0x0001_0002_0000, RW)
     mov  x8, #0x18
     mov  x0, #1
     mov  x1, #2
@@ -43,59 +173,407 @@ arm64_user_smoke_start:
     mov  x5, #0
     svc  #0
     cbnz x0, .Lfail
-    mov  x21, x1              // x21 = mem_handle
+    mov  x0, x23
+    mov  x2, #2
+    mov  x3, #0x20
+    bl   .Lmap_one
+    cbnz x0, .Lfail
 
-    // 4. RegionMap (syscall 0x1C): build 40-byte MapItem on EL0 stack
-    sub  sp, sp, #48
-    stp  xzr, xzr, [sp, #0]
-    stp  xzr, xzr, [sp, #16]
-    stp  xzr, xzr, [sp, #32]
-    mov  w9, #2               // PageProt::ReadWrite = 2 at offset 0x04
-    strb w9, [sp, #0x04]
-    str  x21, [sp, #0x08]     // backing = mem_handle
-    mov  w9, #1
-    str  w9, [sp, #0x14]      // pages = 1
-    mov  x9, #-1              // va_page = 0xFFFF_FFFF_FFFF_FFFF (auto-gap)
-    str  x9, [sp, #0x18]
+    // Create & map child private data page at SAME VA 0x0001_0005_0000 (va_page=0x50, RW)
+    mov  x8, #0x18
+    mov  x0, #1
+    mov  x1, #2
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x0, x23
+    mov  x2, #2
+    mov  x3, #0x50
+    bl   .Lmap_one
+    cbnz x0, .Lfail
 
-    mov  x8, #0x1C
-    mov  x0, x20              // root_region
-    mov  x1, sp               // items_va
+    // EndpointCreate (0x1F): x24 = ipc_ep, x25 = fault_ep
+    mov  x8, #0x1F
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x24, x1
+
+    mov  x8, #0x1F
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x25, x1
+
+    // CapCopy (0x03): copy ipc_ep into child_dom with rights Call|Recv (0x0006)
+    add  x9, sp, #304
+    stp  xzr, xzr, [x9, #0]
+    str  xzr, [x9, #16]
+    mov  w10, #0x0006         // Call | Recv
+    strh w10, [x9, #0x04]
+    str  x24, [x9, #0x08]     // h = ipc_ep
+    mov  x8, #0x03
+    mov  x0, x22              // dst_domain = child_dom
+    mov  x1, x9               // items_va
     mov  x2, #1               // count = 1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
     svc  #0
     cbnz x0, .Lfail
-    cmp  x1, #1
-    b.ne .Lfail
+    ldr  x26, [x9, #0x10]     // x26 = child_ep
 
-    // 5. Read mapped_va (offset 0x20), write & verify 0xCAFEBABE12345678 through real EL0 MMU!
-    ldr  x22, [sp, #0x20]
-    add  sp, sp, #48
-    cbz  x22, .Lfail
-
-    movz x9, #0x5678
-    movk x9, #0x1234, lsl #16
-    movk x9, #0xBABE, lsl #32
-    movk x9, #0xCAFE, lsl #48
-    str  x9, [x22]
-    ldr  x10, [x22]
-    cmp  x9, x10
-    b.ne .Lfail
-
-    // 6. DebugOp(mark=0, a=0x1337, b=0xCAFE) (syscall 0x39)
-    mov  x8, #0x39
-    mov  x0, #0
-    movz x1, #0x1337
-    movz x2, #0xCAFE
+    // FaultBind (0x12): bind fault_ep to child_dom
+    mov  x8, #0x12
+    mov  x0, x22              // target = child_dom
+    mov  x1, x25              // endpoint = fault_ep
+    mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
     svc  #0
     cbnz x0, .Lfail
 
-    // 7. DebugOp(finish=1, code=0) (syscall 0x39) -> clean ExitHalt{0}!
+    // ThreadCreate (0x0A): child_dom, pc=0x0001_0001_0000, sp=0x0001_0002_1000, arg=child_ep
+    mov  x8, #0x0A
+    mov  x0, x22
+    movz x1, #0x0000
+    movk x1, #0x0001, lsl #16
+    movk x1, #0x0001, lsl #32
+    movz x2, #0x1000
+    movk x2, #0x0002, lsl #16
+    movk x2, #0x0001, lsl #32
+    mov  x3, x26
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x27, x1              // x27 = child_thread
+
+    // ThreadStart (0x0B): child_thread, root_sched, cpu=0 (floating)
+    mov  x8, #0x0B
+    mov  x0, x27
+    mov  x1, x21
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+
+    // -----------------------------------------------------------------------
+    // 3. Cross-domain IPC + ASID TLB Isolation + FP/SIMD Isolation
+    // -----------------------------------------------------------------------
+    // Write root's private sentinel 0x1111_2222_3333_4444 to VA 0x0001_0005_0000
+    movz x10, #0x0000
+    movk x10, #0x0005, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x4444
+    movk x11, #0x3333, lsl #16
+    movk x11, #0x2222, lsl #32
+    movk x11, #0x1111, lsl #48
+    str  x11, [x10]
+
+    // Load root's FP/SIMD sentinel into v0
+    movz x12, #0xDDDD
+    movk x12, #0xCCCC, lsl #16
+    movk x12, #0xBBBB, lsl #32
+    movk x12, #0xAAAA, lsl #48
+    movz x13, #0xDEF0
+    movk x13, #0x9ABC, lsl #16
+    movk x13, #0x5678, lsl #32
+    movk x13, #0x1234, lsl #48
+    fmov d0, x12
+    ins  v0.d[1], x13
+
+    // Zero MsgBlock header at [sp] and set tag = 0x42
+    stp  xzr, xzr, [sp, #0]
+    stp  xzr, xzr, [sp, #16]
+    stp  xzr, xzr, [sp, #32]
+    mov  x9, #0x42
+    str  x9, [sp, #0]
+
+    // IpcCall (0x20): ep=ipc_ep, msg=sp, deadline=-1 (DeadlineNever)
+    mov  x8, #0x20
+    mov  x0, x24
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+
+    // Verify child replied with tag == 0x142
+    ldr  x9, [sp, #0]
+    cmp  x9, #0x142
+    b.ne .Lfail
+
+    // MARK 1: IPC
+    movz x1, #0x1001
+    movz x2, #0xABCD
+    bl   .Ldebug_mark
+
+    // Verify ASID TLB isolation: root [0x0001_0005_0000] MUST still be 0x1111_2222_3333_4444
+    movz x10, #0x0000
+    movk x10, #0x0005, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x4444
+    movk x11, #0x3333, lsl #16
+    movk x11, #0x2222, lsl #32
+    movk x11, #0x1111, lsl #48
+    ldr  x14, [x10]
+    cmp  x14, x11
+    b.ne .Lfail
+
+    // Verify FP/SIMD isolation: root v0 MUST still hold {0xAAAABBBBCCCCDDDD, 0x123456789ABCDEF0}
+    movz x12, #0xDDDD
+    movk x12, #0xCCCC, lsl #16
+    movk x12, #0xBBBB, lsl #32
+    movk x12, #0xAAAA, lsl #48
+    movz x13, #0xDEF0
+    movk x13, #0x9ABC, lsl #16
+    movk x13, #0x5678, lsl #32
+    movk x13, #0x1234, lsl #48
+    umov x14, v0.d[0]
+    umov x15, v0.d[1]
+    cmp  x14, x12
+    b.ne .Lfail
+    cmp  x15, x13
+    b.ne .Lfail
+
+    // MARK 2: ASID+FP
+    movz x1, #0x1002
+    movz x2, #0xF0F0
+    bl   .Ldebug_mark
+
+    // -----------------------------------------------------------------------
+    // 4. Real EL0 Data Abort + FaultBind + Demand-Map + FaultResolve(Resume)
+    // -----------------------------------------------------------------------
+    // IpcRecv (0x21) on fault_ep (x25), deadline = -1
+    mov  x8, #0x21
+    mov  x0, x25
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x28, x1              // x28 = fault_token
+
+    // Verify FaultInfoWire at [sp + 0x30]:
+    //   +0x30: fault_class == 0 (MemoryAccess)
+    //   +0x34: access == 2 (write)
+    //   +0x38: address == 0x0001_0006_0000
+    ldr  w9, [sp, #0x30]
+    cbnz w9, .Lfail
+    ldr  w9, [sp, #0x34]
+    cmp  w9, #2
+    b.ne .Lfail
+    ldr  x9, [sp, #0x38]
+    movz x10, #0x0000
+    movk x10, #0x0006, lsl #16
+    movk x10, #0x0001, lsl #32
+    cmp  x9, x10
+    b.ne .Lfail
+
+    // Allocate 1 RW page and demand-map it into child_root_region at va_page=0x60
+    mov  x8, #0x18
+    mov  x0, #1
+    mov  x1, #2
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x0, x23
+    mov  x2, #2
+    mov  x3, #0x60
+    bl   .Lmap_one
+    cbnz x0, .Lfail
+
+    // FaultResolve (0x13): token=x28, disposition=0 (FaultResume)
+    mov  x8, #0x13
+    mov  x0, x28
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+
+    // Wait for child's confirmation IpcCall on ipc_ep (tag == 0xFA17)
+    mov  x8, #0x21
+    mov  x0, x24
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    mov  x28, x1              // x28 = reply_token
+    ldr  x9, [sp, #0]
+    movz x10, #0xFA17
+    cmp  x9, x10
+    b.ne .Lfail
+
+    // Reply to child so it can ThreadExit(0)
+    add  x9, sp, #304
+    stp  xzr, xzr, [x9, #0]
+    str  x28, [x9, #0x08]     // token
+    mov  x10, sp
+    str  x10, [x9, #0x10]     // msg
+    mov  x8, #0x22
+    mov  x0, x9
+    mov  x1, #1
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+
+    // MARK 3: FAULT
+    movz x1, #0x1003
+    movz x2, #0xFA17
+    bl   .Ldebug_mark
+
+    // Yield once so child enters timed IpcRecv (1 ms) -> arms CNTV_CVAL_EL0 while root runs in EL0!
+    mov  x8, #0x0D
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+
+    // Spin in EL0 (exercising el0_irq_handler kind==1 when child's 1 ms timer fires!)
+    // then yield so child can run once its timer wakes it and send IpcCall(tag = 0x71E5).
+.Lwait_el0_irq:
+    mov  x9, #1024
+.Lspin_el0:
+    subs x9, x9, #1
+    b.ne .Lspin_el0
+    mov  x8, #0x0D            // ThreadYield
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    mov  x8, #0x21            // IpcRecv(ipc_ep, sp, DeadlinePoll=0)
+    mov  x0, x24
+    mov  x1, sp
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cmp  x0, #0x07            // Status::WouldBlock
+    b.eq .Lwait_el0_irq
+    cbnz x0, .Lfail_step5
+    mov  x28, x1              // x28 = reply_token
+    ldr  x9, [sp, #0]
+    movz x10, #0x71E5
+    cmp  x9, x10
+    b.ne .Lfail_step5
+    // Reply to child so it can exit, then DomainKill(child_dom) to test space_retire!
+    add  x9, sp, #304
+    stp  xzr, xzr, [x9, #0]
+    str  x28, [x9, #0x08]
+    mov  x10, sp
+    str  x10, [x9, #0x10]
+    mov  x8, #0x22
+    mov  x0, x9
+    mov  x1, #1
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail_step5
+
+    // DomainKill (0x07) child_dom -> exercises space_retire() while EL1 runs on boot_l1_table!
+    mov  x8, #0x07
+    mov  x0, x22
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail_step5
+
+    // -----------------------------------------------------------------------
+    // 5. Real Hardware Timer IRQ + ExitIdle WFI via timed IpcRecv
+    // -----------------------------------------------------------------------
+    // t0 = TimeNow()
+    mov  x8, #0x38
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail_step5
+    mov  x28, x1              // x28 = t0
+
+    // deadline = t0 + 2_000_000 ns (2 ms)
+    movz x9, #0x8480
+    movk x9, #0x001E, lsl #16 // 0x1E8480 = 2,000,000
+    add  x28, x28, x9
+
+    // IpcRecv (0x21) on ipc_ep with deadline -> MUST return Status::TimedOut (0x08)!
+    mov  x8, #0x21
+    mov  x0, x24
+    mov  x1, sp
+    mov  x2, x28
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cmp  x0, #0x08            // Status::TimedOut
+    b.ne .Lfail_step5
+
+    // t1 = TimeNow(); verify t1 >= deadline
+    mov  x8, #0x38
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail_step5
+    cmp  x1, x28
+    b.lo .Lfail_step5
+
+    // MARK 4: TIMER
+    movz x1, #0x1004
+    movz x2, #0x71E5
+    bl   .Ldebug_mark
+
+    // DebugOp(finish=1, code=0) -> clean ExitHalt{0}!
     mov  x8, #0x39
     mov  x0, #1
     mov  x1, #0
@@ -105,17 +583,238 @@ arm64_user_smoke_start:
     mov  x5, #0
     svc  #0
 
+.Lfail_step5:
+    mov  x1, #5
+    b    .Lfail_code
 .Lfail:
-    // DebugOp(finish=1, code=1) -> ExitHalt{1}
+    mov  x1, #1
+.Lfail_code:
     mov  x8, #0x39
     mov  x0, #1
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    b    .Lfail_code
+
+// Helper: .Lmap_one(x0=region, x1=mem, x2=prot, x3=va_page) -> x0=status
+.Lmap_one:
+    add  x9, sp, #304
+    stp  xzr, xzr, [x9, #0]
+    stp  xzr, xzr, [x9, #16]
+    stp  xzr, xzr, [x9, #32]
+    strb w2,  [x9, #0x04]     // prot
+    str  x1,  [x9, #0x08]     // backing
+    mov  w10, #1
+    str  w10, [x9, #0x14]     // pages = 1
+    str  x3,  [x9, #0x18]     // va_page
+    mov  x8, #0x1C
+    mov  x1, x9               // items_va
+    mov  x2, #1               // count = 1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    ret
+
+// Helper: .Ldebug_mark(x1=a, x2=b)
+.Ldebug_mark:
+    mov  x8, #0x39
+    mov  x0, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lfail
+    ret
+
+// ---------------------------------------------------------------------------
+// Child Domain Worker (copied into child_dom at 0x0001_0001_0000, ASID 2)
+// Entered with x0 = child_ep
+// ---------------------------------------------------------------------------
+    .balign 16
+.Lchild_worker_start:
+    mov  x19, x0              // x19 = child_ep
+    sub  sp, sp, #352         // [sp+0..303]=MsgBlock, [sp+304..327]=ReplyItem
+
+    // Write child's private sentinel 0x5555_6666_7777_8888 to SAME VA 0x0001_0005_0000
+    movz x10, #0x0000
+    movk x10, #0x0005, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x8888
+    movk x11, #0x7777, lsl #16
+    movk x11, #0x6666, lsl #32
+    movk x11, #0x5555, lsl #48
+    str  x11, [x10]
+
+    // Load child's FP/SIMD sentinel into v0
+    movz x12, #0xBABE
+    movk x12, #0xCAFE, lsl #16
+    movk x12, #0xBEEF, lsl #32
+    movk x12, #0xDEAD, lsl #48
+    movz x13, #0x3210
+    movk x13, #0x7654, lsl #16
+    movk x13, #0xBA98, lsl #32
+    movk x13, #0xFEDC, lsl #48
+    fmov d0, x12
+    ins  v0.d[1], x13
+
+    // IpcRecv (0x21) from root on child_ep
+    mov  x8, #0x21
+    mov  x0, x19
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lchild_fail
+    mov  x20, x1              // x20 = reply_token
+
+    // Verify tag == 0x42
+    ldr  x9, [sp, #0]
+    cmp  x9, #0x42
+    b.ne .Lchild_fail
+
+    // Verify child's private VA 0x0001_0005_0000 & v0 are still intact!
+    movz x10, #0x0000
+    movk x10, #0x0005, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x8888
+    movk x11, #0x7777, lsl #16
+    movk x11, #0x6666, lsl #32
+    movk x11, #0x5555, lsl #48
+    ldr  x14, [x10]
+    cmp  x14, x11
+    b.ne .Lchild_fail
+
+    movz x12, #0xBABE
+    movk x12, #0xCAFE, lsl #16
+    movk x12, #0xBEEF, lsl #32
+    movk x12, #0xDEAD, lsl #48
+    movz x13, #0x3210
+    movk x13, #0x7654, lsl #16
+    movk x13, #0xBA98, lsl #32
+    movk x13, #0xFEDC, lsl #48
+    umov x14, v0.d[0]
+    umov x15, v0.d[1]
+    cmp  x14, x12
+    b.ne .Lchild_fail
+    cmp  x15, x13
+    b.ne .Lchild_fail
+
+    // IpcReply (0x22) with tag = 0x142
+    stp  xzr, xzr, [sp, #0]
+    stp  xzr, xzr, [sp, #16]
+    stp  xzr, xzr, [sp, #32]
+    mov  x9, #0x142
+    str  x9, [sp, #0]
+    add  x9, sp, #304
+    stp  xzr, xzr, [x9, #0]
+    str  x20, [x9, #0x08]     // token
+    mov  x10, sp
+    str  x10, [x9, #0x10]     // msg
+    mov  x8, #0x22
+    mov  x0, x9
     mov  x1, #1
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
     svc  #0
-    b    .Lfail
+    cbnz x0, .Lchild_fail
+
+    // Trigger real EL0 Data Abort by writing to unmapped VA 0x0001_0006_0000!
+    movz x10, #0x0000
+    movk x10, #0x0006, lsl #16
+    movk x10, #0x0001, lsl #32
+    movz x11, #0x5678
+    movk x11, #0x1234, lsl #16
+    movk x11, #0xB00C, lsl #32
+    movk x11, #0xFACE, lsl #48
+    str  x11, [x10]           // <-- Faults here! Root demand-maps & FaultResume!
+    ldr  x12, [x10]
+    cmp  x11, x12
+    b.ne .Lchild_fail
+
+    // Confirm fault recovery to root via IpcCall(tag = 0xFA17)
+    stp  xzr, xzr, [sp, #0]
+    stp  xzr, xzr, [sp, #16]
+    stp  xzr, xzr, [sp, #32]
+    movz x9, #0xFA17
+    str  x9, [sp, #0]
+    mov  x8, #0x20
+    mov  x0, x19
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lchild_fail
+
+    // Sleep 1 ms via timed IpcRecv while root spins in EL0 (exercises el0_irq_handler!)
+    mov  x8, #0x38            // TimeNow
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lchild_fail
+    movz x9, #0x4240
+    movk x9, #0x000F, lsl #16 // 1,000,000 ns (1 ms)
+    add  x2, x1, x9
+    mov  x8, #0x21            // IpcRecv(child_ep, sp, t0 + 1ms) -> TimedOut (0x08)
+    mov  x0, x19
+    mov  x1, sp
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cmp  x0, #0x08
+    b.ne .Lchild_fail
+
+    // Notify root that our timer woke us (tag = 0x71E5)
+    stp  xzr, xzr, [sp, #0]
+    stp  xzr, xzr, [sp, #16]
+    stp  xzr, xzr, [sp, #32]
+    movz x9, #0x71E5
+    str  x9, [sp, #0]
+    mov  x8, #0x20
+    mov  x0, x19
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    cbnz x0, .Lchild_fail
+
+    // ThreadExit (0x0C) cleanly
+    mov  x8, #0x0C
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+
+.Lchild_fail:
+    mov  x8, #0x0C
+    mov  x0, #1
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0
+    b    .Lchild_fail
+    .balign 16
+.Lchild_worker_end:
 
     .balign 16
 arm64_user_smoke_end:

@@ -11,9 +11,29 @@ arm64_install_vectors:
     adrp x0, arm64_vectors
     add  x0, x0, :lo12:arm64_vectors
     msr  vbar_el1, x0
+    msr  cntkctl_el1, xzr      // Explicitly deny EL0 direct counter access (use TimeNow)
     isb
     ret
     .size arm64_install_vectors, . - arm64_install_vectors
+
+    .global arm64_dsb_ishst_isb
+    .type arm64_dsb_ishst_isb, %function
+arm64_dsb_ishst_isb:
+    dsb  ishst
+    isb
+    ret
+    .size arm64_dsb_ishst_isb, . - arm64_dsb_ishst_isb
+
+    .global arm64_tlbi_aside1is
+    .type arm64_tlbi_aside1is, %function
+arm64_tlbi_aside1is:
+    lsl  x0, x0, #48
+    dsb  ishst
+    tlbi aside1is, x0
+    dsb  ish
+    isb
+    ret
+    .size arm64_tlbi_aside1is, . - arm64_tlbi_aside1is
 
 // ---------------------------------------------------------------------------
 // arm64_tlbi_vmalle1is() — inner-shareable TLB invalidation
@@ -80,6 +100,39 @@ arm64_cntvct_ns:
     mov  x0, #1
     ret
     .size arm64_cntvct_ns, . - arm64_cntvct_ns
+
+    .global arm64_cntfrq
+    .type arm64_cntfrq, %function
+arm64_cntfrq:
+    mrs  x0, cntfrq_el0
+    ret
+    .size arm64_cntfrq, . - arm64_cntfrq
+
+    .global arm64_timer_set
+    .type arm64_timer_set, %function
+arm64_timer_set:
+    msr  cntv_cval_el0, x0
+    mov  x1, #1
+    msr  cntv_ctl_el0, x1
+    isb
+    ret
+    .size arm64_timer_set, . - arm64_timer_set
+
+    .global arm64_timer_disable
+    .type arm64_timer_disable, %function
+arm64_timer_disable:
+    msr  cntv_ctl_el0, xzr
+    isb
+    ret
+    .size arm64_timer_disable, . - arm64_timer_disable
+
+    .global arm64_wfi
+    .type arm64_wfi, %function
+arm64_wfi:
+    dsb  sy
+    wfi
+    ret
+    .size arm64_wfi, . - arm64_wfi
 
 // ---------------------------------------------------------------------------
 // void arm64_enter_el0(Arm64TrapFrame* tf, uint64_t ttbr0, Arm64TrapResult* out)
@@ -212,6 +265,13 @@ arm64_enter_el0:
     mrs  x3, fpsr
     str  x3, [x2, #520]
 
+    // Switch TTBR0_EL1 back to kernel boot_l1_table (ASID 0) so EL1 never runs on a
+    // user domain's L1 that space_retire() might subsequently free and zero.
+    adrp x2, boot_l1_table
+    add  x2, x2, :lo12:boot_l1_table
+    msr  ttbr0_el1, x2
+    isb
+
     // Fill *out (at [sp+104])
     ldr  x1, [sp, #104]
     mov  x2, #\kind_imm
@@ -236,6 +296,12 @@ el0_sync_handler:
 
 el0_irq_handler:
     SAVE_EL0_AND_RETURN 1
+
+el0_fiq_handler:
+    SAVE_EL0_AND_RETURN 2
+
+el0_serror_handler:
+    SAVE_EL0_AND_RETURN 3
 
 el1_unexpected_handler:
     mrs  x0, esr_el1
@@ -274,9 +340,9 @@ arm64_vectors:
     .balign 128
     b el0_irq_handler         // +0x480: EL0 IRQ
     .balign 128
-    b el1_unexpected_handler  // +0x500: EL0 FIQ
+    b el0_fiq_handler         // +0x500: EL0 FIQ
     .balign 128
-    b el1_unexpected_handler  // +0x580: EL0 SError
+    b el0_serror_handler      // +0x580: EL0 SError
 
     .balign 128
     b el1_unexpected_handler

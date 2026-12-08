@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#pragma once
+// Requires prior module imports: `import quark.std; import quark.abi; import quark.core;`
+
+namespace quark::arch {
+
+// Zero-initialized static .bss backing for bare-metal KernelArenas.
+// All fields default-initialize to zero so CheckNoRuntimeBloat keeps .data minimal.
+template <qstd::usize MaxDomains, qstd::usize MaxThreads, qstd::usize MaxMemories,
+          qstd::usize MaxPageChunks, qstd::usize MaxRegions, qstd::usize MaxMappings,
+          qstd::usize MaxCapChunks, qstd::usize MaxCapDirs, qstd::usize MaxFrames>
+struct BareMetalArenaBacking {
+  qstd::Array<quark::core::Slot<quark::core::DomainRecord, quark::core::DomainTag>, MaxDomains>
+      domains{};
+  qstd::Array<quark::core::Slot<quark::core::ThreadRecord, quark::core::ThreadTag>, MaxThreads>
+      threads{};
+  qstd::Array<quark::core::Slot<quark::core::SchedRecord, quark::core::SchedTag>, 8> scheds{};
+  qstd::Array<quark::core::Slot<quark::core::MemoryRecord, quark::core::MemoryTag>, MaxMemories>
+      memories{};
+  qstd::Array<quark::core::Slot<quark::core::PageChunkRecord, quark::core::PageChunkTag>,
+              MaxPageChunks>
+      page_chunks{};
+  qstd::Array<quark::core::Slot<quark::core::RegionRecord, quark::core::RegionTag>, MaxRegions>
+      regions{};
+  qstd::Array<quark::core::Slot<quark::core::MappingRecord, quark::core::MapRecTag>, MaxMappings>
+      mappings{};
+  qstd::Array<quark::core::Slot<quark::core::CapChunkRecord, quark::core::CapChunkTag>,
+              MaxCapChunks>
+      cap_chunks{};
+  qstd::Array<quark::core::Slot<quark::core::CapDirRecord, quark::core::CapDirTag>, MaxCapDirs>
+      cap_dirs{};
+  qstd::Array<quark::core::Slot<quark::core::EndpointRecord, quark::core::EndpointTag>, 8>
+      endpoints{};
+  qstd::Array<quark::core::Slot<quark::core::CallRecord, quark::core::CallTag>, 8> calls{};
+  qstd::Array<quark::core::Slot<quark::core::SignalRecord, quark::core::SignalTag>, 8> signals{};
+  qstd::Array<quark::core::Slot<quark::core::WaitSetRecord, quark::core::WaitSetTag>, 4>
+      waitsets{};
+  qstd::Array<quark::core::Slot<quark::core::RegRecord, quark::core::RegTag>, 8> regs{};
+  qstd::Array<quark::core::Slot<quark::core::AddrRec, quark::core::AddrRecTag>, 8> addr_recs{};
+  qstd::Array<quark::core::Slot<quark::core::SuspendRecord, quark::core::SuspendTag>, 8>
+      suspends{};
+  qstd::Array<quark::core::Slot<quark::core::FaultRecord, quark::core::FaultTag>, 8> faults{};
+  qstd::Array<quark::core::Slot<quark::core::LeaseRecord, quark::core::LeaseTag>, 4> leases{};
+  qstd::Array<quark::core::Slot<quark::core::WindowRecord, quark::core::WindowTag>, 4> windows{};
+  qstd::Array<quark::core::Slot<quark::core::LineRecord, quark::core::LineTag>, 4> lines{};
+  qstd::Array<quark::core::Slot<quark::core::StreamRecord, quark::core::StreamTag>, 4> streams{};
+  qstd::Array<quark::core::Slot<quark::core::LoanRecord, quark::core::LoanTag>, 4> loans{};
+  qstd::Array<quark::core::Slot<quark::core::TrapRecord, quark::core::TrapTag>, 4> traps{};
+  qstd::Array<quark::core::Slot<quark::core::PartRecord, quark::core::PartTag>, 4> parts{};
+  qstd::Array<quark::core::FrameView, MaxFrames> frames{};
+
+  quark::core::KernelArenas init(quark::abi::Granule g = quark::abi::Granule::K4) noexcept {
+    using namespace quark::core;
+    KernelArenas a{};
+    a.domains = Arena<DomainRecord, DomainTag>::init(domains);
+    a.threads = Arena<ThreadRecord, ThreadTag>::init(threads);
+    a.scheds = Arena<SchedRecord, SchedTag>::init(scheds);
+    a.memories = Arena<MemoryRecord, MemoryTag>::init(memories);
+    a.page_chunks = Arena<PageChunkRecord, PageChunkTag>::init(page_chunks);
+    a.regions = Arena<RegionRecord, RegionTag>::init(regions);
+    a.mappings = Arena<MappingRecord, MapRecTag>::init(mappings);
+    a.cap_chunks = Arena<CapChunkRecord, CapChunkTag>::init(cap_chunks);
+    a.cap_dirs = Arena<CapDirRecord, CapDirTag>::init(cap_dirs);
+    a.endpoints = Arena<EndpointRecord, EndpointTag>::init(endpoints);
+    a.calls = Arena<CallRecord, CallTag>::init(calls);
+    a.signals = Arena<SignalRecord, SignalTag>::init(signals);
+    a.waitsets = Arena<WaitSetRecord, WaitSetTag>::init(waitsets);
+    a.regs = Arena<RegRecord, RegTag>::init(regs);
+    a.addr_recs = Arena<AddrRec, AddrRecTag>::init(addr_recs);
+    a.suspends = Arena<SuspendRecord, SuspendTag>::init(suspends);
+    a.faults = Arena<FaultRecord, FaultTag>::init(faults);
+    a.leases = Arena<LeaseRecord, LeaseTag>::init(leases);
+    a.windows = Arena<WindowRecord, WindowTag>::init(windows);
+    a.lines = Arena<LineRecord, LineTag>::init(lines);
+    a.streams = Arena<StreamRecord, StreamTag>::init(streams);
+    a.loans = Arena<LoanRecord, LoanTag>::init(loans);
+    a.traps = Arena<TrapRecord, TrapTag>::init(traps);
+    a.parts = Arena<PartRecord, PartTag>::init(parts);
+    a.frames = FrameTable::init(frames, g);
+    return a;
+  }
+};
+
+}  // namespace quark::arch

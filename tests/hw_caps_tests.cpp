@@ -952,4 +952,194 @@ QTEST(hw_caps_seeded_fuzz) {
   QEXPECT(total_io_faults >= 4u);
 }
 
+// ---------------------------------------------------------------------------
+// 11. Regression: stream & lease reap after revoked drain with open handle (#1 & #3)
+// ---------------------------------------------------------------------------
+QTEST(stream_and_lease_reap_after_revoked_drain) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 mgr_h = lm->comp.r0;
+  auto hold = grant_full_holder(k, hw, mgr_h);
+  QREQUIRE(hold.has_value());
+  const u64 hold_h = *hold;
+
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {hold_h, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  auto loan = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
+  QREQUIRE(loan.has_value() && loan->comp.status == Status::Ok);
+
+  // Force-end lease and close lease handles while stream handle is STILL OPEN and IO sync is pending
+  hw.pending_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {mgr_h, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  CloseItem ci[2]{};
+  ci[0].h = mgr_h;
+  ci[1].h = hold_h;
+  Array<u8, CloseItem::kSize * 2> cbuf{};
+  const auto c0 = ci[0].to_bytes();
+  const auto c1 = ci[1].to_bytes();
+  for (usize i = 0; i < CloseItem::kSize; ++i) {
+    cbuf[i] = c0[i];
+    cbuf[CloseItem::kSize + i] = c1[i];
+  }
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, cbuf).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 2u, 0, 0, 0, 0})->comp.status == Status::Ok);
+
+  // While loan is draining, stream AND child lease must stay pinned
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().streams.live_count() == 1u);
+  QEXPECT(k.arenas().leases.live_count() == 2u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Complete IO sync -> stream AND child lease must both reap even with open revoked stream_h!
+  hw.pending_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QEXPECT(k.arenas().leases.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Closing the stale revoked stream handle afterwards must remain clean
+  CloseItem sc{};
+  sc.h = stream_h;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sc.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 12. Regression: failed IO sync on revoked stream recovers on later entry (#2)
+// ---------------------------------------------------------------------------
+QTEST(failed_io_sync_recovers_on_revoked_stream) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(
+               k, hw, syscall::kDmaAttach,
+               {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+
+  // Force-end lease while IOMMU invalidation fails -> loan & revoked stream stay pinned
+  hw.fail_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().streams.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Hardware recovers -> sweep_draining_loans retries revoked stream's failed loan and frees both
+  hw.fail_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 13. Regression: ReleaseQuarantine retry outcomes (Failed, Pending -> Busy, Done)
+// ---------------------------------------------------------------------------
+QTEST(release_quarantine_retry_outcomes) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  const u64 stream_h = sm->comp.r0;
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+
+  // Case A: Failed -> Pending -> Done
+  auto loan1 = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
+  QREQUIRE(loan1.has_value() && loan1->comp.status == Status::Ok);
+  hw.fail_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan1->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+
+  // Outcome 1: still failed -> Busy
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+
+  // Outcome 2: Pending -> Busy (moves to draining_loans_)
+  hw.fail_io_sync = false;
+  hw.pending_io_sync = true;
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Finish pending drain -> ReleaseQuarantine now succeeds (Done)!
+  hw.pending_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+
+  // Case B: Direct Failed -> Done recovery in one ReleaseQuarantine call
+  auto loan2 = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem->comp.r0, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
+  QREQUIRE(loan2.has_value() && loan2->comp.status == Status::Ok);
+  hw.fail_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  hw.fail_io_sync = false;
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST_MAIN("hw_caps")

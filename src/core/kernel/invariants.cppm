@@ -570,6 +570,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
     // Verify every LoanRecord's memory & owner domain are live, draining_loans_ matches,
     // and stream dma_loans + FrameAllocated::dma_loans match
     u32 actual_draining_loans = 0;
+    u32 actual_failed_loans = 0;
     for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
       auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
       if (const auto* ln = arenas_.loans.get_idx(lidx)) {
@@ -577,9 +578,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           return qstd::Unexpected{InvariantError::DmaLoanMismatch};
         }
         if (ln->pending_sync.has_value()) ++actual_draining_loans;
+        if (ln->sync_failed) ++actual_failed_loans;
       }
     }
-    if (actual_draining_loans != draining_loans_) {
+    if (actual_draining_loans != draining_loans_ || actual_failed_loans != failed_loans_) {
       return qstd::Unexpected{InvariantError::DmaLoanMismatch};
     }
     for (usize i = 0; i < arenas_.streams.high_water(); ++i) {

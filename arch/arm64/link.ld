@@ -55,3 +55,6 @@ SECTIONS {
         *(.ARM.exidx*)
     }
 }
+
+ASSERT((arm64_user_smoke_end - arm64_user_smoke_start) <= 4096,
+       "arm64_user_smoke (including child worker) exceeds 1 page (4096 bytes)")

@@ -148,7 +148,10 @@ set_target_properties(kernel.elf PROPERTIES
   LINKER_LANGUAGE CXX
   LINK_DEPENDS "${QUARK_ARCH_DIR}/link.ld"
 )
-target_include_directories(kernel.elf PRIVATE "${QUARK_ARCH_DIR}/include")
+target_include_directories(kernel.elf PRIVATE
+  "${QUARK_ARCH_DIR}/include"
+  "${CMAKE_SOURCE_DIR}/arch/common"
+)
 target_link_libraries(kernel.elf PRIVATE quark_core quark_abi quark_std quark_rt)
 target_link_options(kernel.elf PRIVATE
   -T "${QUARK_ARCH_DIR}/link.ld"
@@ -162,6 +165,7 @@ set(QUARK_KERNEL_CPP_SOURCES
   ${QUARK_STD_MODULES}
   ${QUARK_ABI_MODULES}
   ${QUARK_CORE_MODULES}
+  "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_arenas.hpp"
   "${QUARK_ARCH_MAIN}"
 )
 add_custom_command(TARGET kernel.elf POST_BUILD
@@ -196,7 +200,7 @@ if(QEMU_BIN)
   if(QUARK_ARCH STREQUAL "arm64")
     set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
       TIMEOUT 30
-      PASS_REGULAR_EXPRESSION "QUARK-ARM64 EL0 MARK 0x1337/0xCAFE.*QUARK-ARM64 EL0 OK.*QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
+      PASS_REGULAR_EXPRESSION "QUARK-ARM64 EL0 MARK 0x1337/0xCAFE.*QUARK-ARM64 EL0 MARK IPC.*QUARK-ARM64 EL0 MARK ASID\\+FP.*QUARK-ARM64 EL0 MARK FAULT.*QUARK-ARM64 EL0 MARK TIMER.*QUARK-ARM64 EL0 OK.*QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
       FAIL_REGULAR_EXPRESSION "QUARK-ARM64 EL0 FAIL|UNEXPECTED EXCEPTION"
     )
   else()

@@ -686,6 +686,7 @@ class KernelStateBase {
   qstd::Optional<u8> halted_{};
   u32 dying_domains_{0};
   u32 draining_loans_{0};
+  u32 failed_loans_{0};
 };
 
 

@@ -1169,7 +1169,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             [&](const req::ThreadCreate& r) noexcept {
-              if (r.pc.raw() >= config_.user_va_limit || r.sp.raw() >= config_.user_va_limit) {
+              if (r.pc.raw() >= config_.user_va_limit || r.sp.raw() > config_.user_va_limit) {
                 err(ValidationError::InvalidRange);
                 return;
               }

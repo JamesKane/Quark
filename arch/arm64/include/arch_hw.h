@@ -22,7 +22,7 @@ typedef struct Arm64TrapFrame {
 } Arm64TrapFrame;
 
 typedef struct Arm64TrapResult {
-  uint64_t kind;  // 0 = EL0 Sync, 1 = EL0 IRQ
+  uint64_t kind;  // 0 = EL0 Sync, 1 = EL0 IRQ, 2 = EL0 FIQ, 3 = EL0 SError
   uint64_t esr;
   uint64_t far;
 } Arm64TrapResult;
@@ -32,9 +32,15 @@ void arch_console_write(const char* s);
 
 void arm64_install_vectors(void);
 void arm64_enter_el0(Arm64TrapFrame* tf, uint64_t ttbr0, Arm64TrapResult* out);
+void arm64_dsb_ishst_isb(void);
+void arm64_tlbi_aside1is(uint64_t asid);
 void arm64_tlbi_vmalle1is(void);
 void arm64_icache_sync(uint64_t addr, uint64_t len);
 uint64_t arm64_cntvct_ns(void);
+uint64_t arm64_cntfrq(void);
+void arm64_timer_set(uint64_t cval);
+void arm64_timer_disable(void);
+void arm64_wfi(void);
 
 extern const uint8_t arm64_user_smoke_start[];
 extern const uint8_t arm64_user_smoke_end[];
