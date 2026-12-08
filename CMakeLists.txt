@@ -1,0 +1,146 @@
+cmake_minimum_required(VERSION 4.0)
+
+option(QUARK_HOST_BUILD "Build host simulator, tests, and benchmarks instead of bare-metal kernel" OFF)
+option(QUARK_ENABLE_SANITIZERS "Enable ASan + UBSan on host builds" OFF)
+
+if(NOT QUARK_HOST_BUILD AND NOT CMAKE_TOOLCHAIN_FILE)
+  message(FATAL_ERROR
+    "Configure with a preset, e.g. `cmake --preset host`, `cmake --preset arm64`, "
+    "`cmake --preset amd64`, or `cmake --preset rv64`")
+endif()
+
+project(quark_cpp LANGUAGES C CXX ASM)
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+set(CMAKE_CXX_STANDARD 26)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_CXX_SCAN_FOR_MODULES ON)
+
+enable_testing()
+
+# ---------------------------------------------------------------------------
+# Portable freestanding C++26 kernel modules (compiled identically on host & bare metal)
+# ---------------------------------------------------------------------------
+file(GLOB_RECURSE QUARK_STD_MODULES CONFIGURE_DEPENDS "src/qstd/*.cppm")
+file(GLOB_RECURSE QUARK_ABI_MODULES CONFIGURE_DEPENDS "src/abi/*.cppm")
+file(GLOB_RECURSE QUARK_CORE_MODULES CONFIGURE_DEPENDS "src/core/*.cppm")
+
+add_library(quark_std STATIC)
+target_sources(quark_std PUBLIC FILE_SET CXX_MODULES FILES ${QUARK_STD_MODULES})
+
+add_library(quark_abi STATIC)
+target_sources(quark_abi PUBLIC FILE_SET CXX_MODULES FILES ${QUARK_ABI_MODULES})
+target_link_libraries(quark_abi PUBLIC quark_std)
+
+add_library(quark_core STATIC)
+target_sources(quark_core PUBLIC FILE_SET CXX_MODULES FILES ${QUARK_CORE_MODULES})
+target_link_libraries(quark_core PUBLIC quark_abi quark_std)
+
+# Apply strict kernel C++26 discipline flags on host builds as well
+if(QUARK_HOST_BUILD)
+  set(_host_kernel_flags
+    -fno-exceptions -fno-rtti
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion
+    -Wshadow -Wswitch-enum -Wunreachable-code -Werror
+  )
+  if(QUARK_ENABLE_SANITIZERS)
+    list(APPEND _host_kernel_flags -fsanitize=address,undefined -fno-omit-frame-pointer)
+  endif()
+
+  foreach(_t quark_std quark_abi quark_core)
+    target_compile_options(${_t} PRIVATE ${_host_kernel_flags})
+  endforeach()
+
+  # Host smoke / unit test executable
+  add_executable(quark_host_tests tests/host_smoke.cpp)
+  target_link_libraries(quark_host_tests PRIVATE quark_core quark_abi quark_std)
+  target_compile_options(quark_host_tests PRIVATE
+    -Wall -Wextra -Wpedantic -Werror
+    $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
+  )
+  if(QUARK_ENABLE_SANITIZERS)
+    target_link_options(quark_host_tests PRIVATE -fsanitize=address,undefined)
+  endif()
+
+  add_test(NAME quark_host_smoke COMMAND quark_host_tests)
+  return()
+endif()
+
+# ---------------------------------------------------------------------------
+# Bare-metal kernel build (amd64, arm64, rv64)
+# ---------------------------------------------------------------------------
+
+# Freestanding C23 runtime (memcpy/memset/memmove/memcmp, stack protector, int128)
+add_library(quark_rt STATIC
+  rt/string.c
+  rt/stack_protector.c
+)
+
+set(QUARK_ARCH_DIR "${CMAKE_SOURCE_DIR}/arch/${QUARK_ARCH}")
+set(QUARK_ARCH_EXTRA_SOURCES "")
+if(EXISTS "${QUARK_ARCH_DIR}/vectors.S")
+  list(APPEND QUARK_ARCH_EXTRA_SOURCES "${QUARK_ARCH_DIR}/vectors.S")
+endif()
+if(EXISTS "${QUARK_ARCH_DIR}/hal.c")
+  list(APPEND QUARK_ARCH_EXTRA_SOURCES "${QUARK_ARCH_DIR}/hal.c")
+endif()
+
+add_executable(kernel.elf
+  ${QUARK_ARCH_DIR}/boot.S
+  ${QUARK_ARCH_EXTRA_SOURCES}
+  arch/common/main.cpp
+)
+set_target_properties(kernel.elf PROPERTIES
+  LINKER_LANGUAGE CXX
+  LINK_DEPENDS "${QUARK_ARCH_DIR}/link.ld"
+)
+target_include_directories(kernel.elf PRIVATE "${QUARK_ARCH_DIR}/include")
+target_link_libraries(kernel.elf PRIVATE quark_core quark_abi quark_std quark_rt)
+target_link_options(kernel.elf PRIVATE
+  -T "${QUARK_ARCH_DIR}/link.ld"
+  -static
+  --gc-sections
+  --orphan-handling=error
+)
+
+# Post-build verification gates: zero runtime bloat & strict kernel discipline
+set(QUARK_KERNEL_CPP_SOURCES
+  ${QUARK_STD_MODULES}
+  ${QUARK_ABI_MODULES}
+  ${QUARK_CORE_MODULES}
+  "${CMAKE_SOURCE_DIR}/arch/common/main.cpp"
+)
+add_custom_command(TARGET kernel.elf POST_BUILD
+  COMMAND ${CMAKE_COMMAND}
+    -DNM=${CMAKE_NM}
+    -DREADELF=${CMAKE_READELF}
+    -DIMAGE=$<TARGET_FILE:kernel.elf>
+    -P "${CMAKE_SOURCE_DIR}/cmake/CheckNoRuntimeBloat.cmake"
+  COMMAND ${CMAKE_COMMAND}
+    "-DSOURCES=${QUARK_KERNEL_CPP_SOURCES}"
+    -DSTAMP=${CMAKE_BINARY_DIR}/kernel_discipline.stamp
+    -P "${CMAKE_SOURCE_DIR}/cmake/CheckKernelDiscipline.cmake"
+  COMMENT "Verifying zero C++ runtime bloat and kernel discipline in kernel.elf"
+  VERBATIM
+)
+
+# Automated QEMU boot smoke tests via CTest
+if(QUARK_ARCH STREQUAL "amd64")
+  find_program(QEMU_BIN qemu-system-x86_64)
+  set(QEMU_ARGS -machine q35 -cpu max -m 128M -nographic -no-reboot -kernel $<TARGET_FILE:kernel.elf>)
+elseif(QUARK_ARCH STREQUAL "arm64")
+  find_program(QEMU_BIN qemu-system-aarch64)
+  set(QEMU_ARGS -machine virt -cpu cortex-a76 -m 128M -nographic -no-reboot -kernel $<TARGET_FILE:kernel.elf>)
+elseif(QUARK_ARCH STREQUAL "rv64")
+  find_program(QEMU_BIN qemu-system-riscv64)
+  set(QEMU_ARGS -machine virt -m 128M -nographic -no-reboot -bios none -kernel $<TARGET_FILE:kernel.elf>)
+endif()
+
+if(QEMU_BIN)
+  add_test(NAME qemu_boot_smoke_${QUARK_ARCH} COMMAND ${QEMU_BIN} ${QEMU_ARGS})
+  set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
+    TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "QUARK-CPP26.*BOOT OK"
+  )
+endif()

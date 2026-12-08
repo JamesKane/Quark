@@ -1,0 +1,29 @@
+# Build outputs
+build/
+CMakeUserPresets.json
+compile_commands.json
+*.o
+*.obj
+*.a
+*.pcm
+*.bmi
+*.elf
+*.bin
+*.map
+*.d
+*.stamp
+
+# Clangd / LSP caches
+.cache/
+
+# Python (ABI codegen)
+__pycache__/
+*.py[cod]
+
+# macOS & editor artifacts
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*~

@@ -1,0 +1,93 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 4, "minor": 0, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "host-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "${sourceDir}/cmake/host-toolchain.cmake",
+      "cacheVariables": {
+        "QUARK_HOST_BUILD": "ON"
+      }
+    },
+    {
+      "name": "host",
+      "inherits": "host-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "QUARK_ENABLE_SANITIZERS": "ON"
+      }
+    },
+    {
+      "name": "host-release",
+      "inherits": "host-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "QUARK_ENABLE_SANITIZERS": "OFF"
+      }
+    },
+    {
+      "name": "bare-metal-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "toolchainFile": "${sourceDir}/cmake/toolchain.cmake",
+      "cacheVariables": {
+        "QUARK_HOST_BUILD": "OFF",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "amd64",
+      "inherits": "bare-metal-base",
+      "cacheVariables": { "QUARK_ARCH": "amd64" }
+    },
+    {
+      "name": "amd64-release",
+      "inherits": "amd64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "arm64",
+      "inherits": "bare-metal-base",
+      "cacheVariables": { "QUARK_ARCH": "arm64" }
+    },
+    {
+      "name": "arm64-release",
+      "inherits": "arm64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "rv64",
+      "inherits": "bare-metal-base",
+      "cacheVariables": { "QUARK_ARCH": "rv64" }
+    },
+    {
+      "name": "rv64-release",
+      "inherits": "rv64",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "host", "configurePreset": "host" },
+    { "name": "host-release", "configurePreset": "host-release" },
+    { "name": "amd64", "configurePreset": "amd64" },
+    { "name": "amd64-release", "configurePreset": "amd64-release" },
+    { "name": "arm64", "configurePreset": "arm64" },
+    { "name": "arm64-release", "configurePreset": "arm64-release" },
+    { "name": "rv64", "configurePreset": "rv64" },
+    { "name": "rv64-release", "configurePreset": "rv64-release" }
+  ],
+  "testPresets": [
+    { "name": "host", "configurePreset": "host", "output": { "outputOnFailure": true } },
+    { "name": "host-release", "configurePreset": "host-release", "output": { "outputOnFailure": true } },
+    { "name": "amd64", "configurePreset": "amd64", "output": { "outputOnFailure": true } },
+    { "name": "amd64-release", "configurePreset": "amd64-release", "output": { "outputOnFailure": true } },
+    { "name": "arm64", "configurePreset": "arm64", "output": { "outputOnFailure": true } },
+    { "name": "arm64-release", "configurePreset": "arm64-release", "output": { "outputOnFailure": true } },
+    { "name": "rv64", "configurePreset": "rv64", "output": { "outputOnFailure": true } },
+    { "name": "rv64-release", "configurePreset": "rv64-release", "output": { "outputOnFailure": true } }
+  ]
+}
