@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: BSD-2-Clause
+#include "arch_hw.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+import quark.std;
+import quark.abi;
+import quark.core;
+
+#include "bare_metal_arenas.hpp"
+#include "bare_metal_runtime.hpp"
+
+namespace {
+
+using namespace qstd;
+using namespace quark::abi;
+using namespace quark::core;
+using namespace quark::arch;
+
+// Tie C++ struct layout strictly to arch/rv64/vectors.S offsets
+static_assert(offsetof(Rv64TrapFrame, x) == 0);
+static_assert(offsetof(Rv64TrapFrame, sepc) == 256);
+static_assert(offsetof(Rv64TrapFrame, sstatus) == 264);
+static_assert(offsetof(Rv64TrapFrame, fp) == 272);
+static_assert(offsetof(Rv64FpState, fcsr) == 256);
+static_assert(sizeof(Rv64FpState) == 264);
+
+constexpr usize kMaxDomains = 4;
+constexpr usize kMaxThreads = 8;
+constexpr usize kMaxFrames = 64;
+constexpr usize kMaxPtPages = 48;
+constexpr u64 kPageSize = 4096ull;
+// Sv39 lower canonical half: bit 38 must be 0 -> user VA space is [0, 2^38)
+constexpr u64 kRv64VaLimit = 1ull << 38u;
+// QEMU virt ACLINT timebase = 10 MHz -> 100 ns per tick
+constexpr u64 kNsPerTick = 100ull;
+// sstatus for U-mode: SPP=0 (U-mode), SPIE=1 (bit 5), FS=Dirty (3 << 13), SUM=0, MXR=0
+constexpr u64 kUserSstatus = (1ull << 5u) | (3ull << 13u);
+
+u64 ns_to_mtime_ticks(u64 ns) noexcept {
+  constexpr u64 kMaxU64 = ~0ull;
+  if (ns > kMaxU64 - (kNsPerTick - 1ull)) return kMaxU64 / kNsPerTick;
+  return (ns + (kNsPerTick - 1ull)) / kNsPerTick;
+}
+
+u64 mtime_ticks_to_ns(u64 ticks) noexcept {
+  u64 out = 0;
+  if (qstd::mul_overflow(ticks, kNsPerTick, out)) return ~0ull;
+  return out;
+}
+
+FaultInfo decode_umode_sync_fault(u64 scause, u64 stval, u64 sepc) noexcept {
+  switch (scause) {
+    case 0u:   // Instruction address misaligned
+    case 1u:   // Instruction access fault
+    case 12u:  // Instruction page fault
+      return FaultInfo{FaultClass::MemoryAccess, 4u, stval, sepc, scause};
+    case 4u:   // Load address misaligned
+    case 5u:   // Load access fault
+    case 13u:  // Load page fault
+      return FaultInfo{FaultClass::MemoryAccess, 1u, stval, sepc, scause};
+    case 6u:   // Store/AMO address misaligned
+    case 7u:   // Store/AMO access fault
+    case 15u:  // Store/AMO page fault
+      return FaultInfo{FaultClass::MemoryAccess, 2u, stval, sepc, scause};
+    case 3u:  // Breakpoint
+      return FaultInfo{FaultClass::Breakpoint, 0u, 0u, sepc, scause};
+    default:  // Illegal instruction (2) and others
+      return FaultInfo{FaultClass::IllegalInstruction, 0u, 0u, sepc, scause};
+  }
+}
+
+// Static .bss backing for kernel arenas
+constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 16, 32, 16,
+                                             kMaxDomains, kMaxFrames>
+    g_arenas{};
+
+// Real 4 KiB-aligned physical RAM pool for FrameTable frames, page tables & bootstrap scratch
+alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
+alignas(4096) u64 g_pt_pool[kMaxPtPages][512]{};
+alignas(4096) u8 g_boot_scratch_page[kPageSize]{};
+
+// ---------------------------------------------------------------------------
+// Real RISC-V 64 HwDevice (Sv39 3-level 4 KiB MMU, U-mode TrapFrames+FP, Sstc)
+// ---------------------------------------------------------------------------
+struct Rv64Hw {
+  static constexpr u64 kPteV = 1ull << 0u;
+  static constexpr u64 kPteR = 1ull << 1u;
+  static constexpr u64 kPteW = 1ull << 2u;
+  static constexpr u64 kPteX = 1ull << 3u;
+  static constexpr u64 kPteU = 1ull << 4u;
+  static constexpr u64 kPteA = 1ull << 6u;
+  static constexpr u64 kPteD = 1ull << 7u;
+  static constexpr u64 kPteSwDevice = 1ull << 8u;  // RSW[0] marks device mappings for protect()
+  static constexpr u64 kPteRwxMask = kPteR | kPteW | kPteX;
+  static constexpr u64 kSatpSv39 = 8ull << 60u;
+
+  static constexpr usize kGeneralStateBytes = offsetof(Rv64TrapFrame, fp);
+  static constexpr usize kFloatStateBytes = sizeof(Rv64FpState);
+
+  Array<bool, kMaxPtPages> pt_used{};
+  Array<u64*, kMaxDomains> domain_l2{};
+  Array<Rv64TrapFrame, kMaxThreads> trap_frames{};
+  Array<bool, kMaxThreads> completion_pending{};
+  u64 next_epoch{0};
+  u32 umode_timer_irqs{0};
+  u32 idle_timer_irqs{0};
+  u32 mark_mask{0};
+  u16 asid_mask{0};
+  bool timer_armed{false};
+
+  bool has_per_domain_asids() const noexcept { return asid_mask >= kMaxDomains; }
+  u64 asid_for(SlotIdx<DomainTag> space) const noexcept {
+    return has_per_domain_asids() ? static_cast<u64>(space.index() + 1u) : 0ull;
+  }
+
+  static constexpr u64 pa_to_ppn(u64 pa) noexcept { return (pa >> 12u) << 10u; }
+  static constexpr u64 pte_to_pa(u64 pte) noexcept {
+    return ((pte >> 10u) & 0x0000'0FFF'FFFF'FFFFull) << 12u;
+  }
+
+  static Optional<u64> frame_to_pa(PhysFrame f) noexcept {
+    if (f.addr.raw < kPageSize || (f.addr.raw & (kPageSize - 1ull)) != 0u) return nullopt;
+    const u64 offset = f.addr.raw - kPageSize;
+    if (offset >= sizeof(g_phys_pool)) return nullopt;
+    return reinterpret_cast<u64>(g_phys_pool) + offset;
+  }
+
+  u64* alloc_pt() noexcept {
+    for (usize i = 0; i < kMaxPtPages; ++i) {
+      if (!pt_used[i]) {
+        pt_used[i] = true;
+        for (usize j = 0; j < 512; ++j) g_pt_pool[i][j] = 0ull;
+        return g_pt_pool[i];
+      }
+    }
+    return nullptr;
+  }
+
+  void free_pt(u64* pt) noexcept {
+    if (pt == nullptr) return;
+    for (usize i = 0; i < kMaxPtPages; ++i) {
+      if (g_pt_pool[i] == pt) {
+        pt_used[i] = false;
+        return;
+      }
+    }
+  }
+
+  static u64 pte_for_normal(u64 pa, PageProt prot) noexcept {
+    const u64 base = pa_to_ppn(pa) | kPteV | kPteA;
+    switch (prot) {
+      case PageProt::None:
+        // Valid leaf with U=0 so U-mode faults on any access while protect() preserves PA.
+        return base | kPteR;
+      case PageProt::ReadOnly:
+        return base | kPteU | kPteR;
+      case PageProt::ReadWrite:
+        return base | kPteU | kPteR | kPteW | kPteD;
+      case PageProt::ReadExec:
+        return base | kPteU | kPteR | kPteX;
+    }
+    return base | kPteR;
+  }
+
+  static u64 pte_for_device(u64 pa, DeviceAccess access) noexcept {
+    const u64 base = pa_to_ppn(pa) | kPteV | kPteA | kPteU | kPteR | kPteSwDevice;
+    return (access == DeviceAccess::ReadWrite) ? (base | kPteW | kPteD) : base;
+  }
+
+  u64* walk_or_create_l0(SlotIdx<DomainTag> space, Va va, bool create) noexcept {
+    if (space.index() >= kMaxDomains || va.raw >= kRv64VaLimit) return nullptr;
+    u64* l2 = domain_l2[space.index()];
+    if (l2 == nullptr) return nullptr;
+    const usize i2 = static_cast<usize>((va.raw >> 30u) & 0x1FFu);
+    const usize i1 = static_cast<usize>((va.raw >> 21u) & 0x1FFu);
+    const usize i0 = static_cast<usize>((va.raw >> 12u) & 0x1FFu);
+    // Refuse user walks into kernel megapage slots (0 = MMIO, 2 = Kernel RAM)
+    if (i2 == 0u || i2 == 2u) return nullptr;
+
+    u64* l1 = nullptr;
+    if ((l2[i2] & kPteV) != 0u) {
+      if ((l2[i2] & kPteRwxMask) != 0u) return nullptr;
+      l1 = reinterpret_cast<u64*>(pte_to_pa(l2[i2]));
+    } else if (create) {
+      l1 = alloc_pt();
+      if (l1 == nullptr) return nullptr;
+      l2[i2] = pa_to_ppn(reinterpret_cast<u64>(l1)) | kPteV;
+    } else {
+      return nullptr;
+    }
+
+    u64* l0 = nullptr;
+    if ((l1[i1] & kPteV) != 0u) {
+      if ((l1[i1] & kPteRwxMask) != 0u) return nullptr;
+      l0 = reinterpret_cast<u64*>(pte_to_pa(l1[i1]));
+    } else if (create) {
+      l0 = alloc_pt();
+      if (l0 == nullptr) return nullptr;
+      l1[i1] = pa_to_ppn(reinterpret_cast<u64>(l0)) | kPteV;
+    } else {
+      return nullptr;
+    }
+    return &l0[i0];
+  }
+
+  u64* walk_l0_const(SlotIdx<DomainTag> space, u64 va) const noexcept {
+    if (space.index() >= kMaxDomains || va >= kRv64VaLimit) return nullptr;
+    u64* l2 = domain_l2[space.index()];
+    if (l2 == nullptr) return nullptr;
+    const usize i2 = static_cast<usize>((va >> 30u) & 0x1FFu);
+    const usize i1 = static_cast<usize>((va >> 21u) & 0x1FFu);
+    const usize i0 = static_cast<usize>((va >> 12u) & 0x1FFu);
+    if (i2 == 0u || i2 == 2u) return nullptr;
+    if ((l2[i2] & kPteV) == 0u || (l2[i2] & kPteRwxMask) != 0u) return nullptr;
+    auto* l1 = reinterpret_cast<u64*>(pte_to_pa(l2[i2]));
+    if ((l1[i1] & kPteV) == 0u || (l1[i1] & kPteRwxMask) != 0u) return nullptr;
+    auto* l0 = reinterpret_cast<u64*>(pte_to_pa(l1[i1]));
+    return &l0[i0];
+  }
+
+  Optional<u64> satp_for(SlotIdx<DomainTag> space) const noexcept {
+    if (space.index() >= kMaxDomains || domain_l2[space.index()] == nullptr) {
+      return nullopt;
+    }
+    const u64 asid = asid_for(space) << 44u;
+    return kSatpSv39 | asid | (reinterpret_cast<u64>(domain_l2[space.index()]) >> 12u);
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Address spaces
+  // -------------------------------------------------------------------------
+  Expected<void, ResourceError> space_create(SlotIdx<DomainTag> space) noexcept {
+    if (space.index() >= kMaxDomains) return Unexpected{ResourceError::ArenaExhausted};
+    u64* l2 = alloc_pt();
+    if (l2 == nullptr) return Unexpected{ResourceError::ArenaExhausted};
+    l2[0] = boot_l2_table[0];  // MMIO (U=0, G=1)
+    l2[2] = boot_l2_table[2];  // Kernel RAM (U=0, G=1)
+    domain_l2[space.index()] = l2;
+    return {};
+  }
+
+  FlushEpoch space_retire(SlotIdx<DomainTag> space) noexcept {
+    if (space.index() < kMaxDomains && domain_l2[space.index()] != nullptr) {
+      u64* l2 = domain_l2[space.index()];
+      for (usize i = 0; i < 256; ++i) {
+        if (i == 0u || i == 2u) continue;
+        if ((l2[i] & kPteV) == 0u || (l2[i] & kPteRwxMask) != 0u) continue;
+        auto* l1 = reinterpret_cast<u64*>(pte_to_pa(l2[i]));
+        for (usize j = 0; j < 512; ++j) {
+          if ((l1[j] & kPteV) == 0u || (l1[j] & kPteRwxMask) != 0u) continue;
+          free_pt(reinterpret_cast<u64*>(pte_to_pa(l1[j])));
+        }
+        free_pt(l1);
+      }
+      free_pt(l2);
+      domain_l2[space.index()] = nullptr;
+    }
+    if (has_per_domain_asids()) {
+      rv64_sfence_asid(asid_for(space));
+    } else {
+      rv64_sfence_all();
+    }
+    return FlushEpoch{++next_epoch};
+  }
+
+  Expected<void, ResourceError> map(
+      SlotIdx<DomainTag> space, Va va, PhysFrame frame, PageProt prot, CoherenceClass) noexcept {
+    auto pa = frame_to_pa(frame);
+    if (!pa) return Unexpected{ResourceError::ArenaExhausted};
+    u64* pte = walk_or_create_l0(space, va, true);
+    if (pte == nullptr || (*pte & kPteV) != 0u) {
+      return Unexpected{ResourceError::ArenaExhausted};
+    }
+    *pte = pte_for_normal(*pa, prot);
+    // Base RISC-V allows caching invalid PTEs without Svvptc; fence the mapped VA.
+    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    return {};
+  }
+
+  Expected<void, ResourceError> map_bootstrap_scratch(SlotIdx<DomainTag> space, Va va) noexcept {
+    u64* pte = walk_or_create_l0(space, va, true);
+    if (pte == nullptr || (*pte & kPteV) != 0u) {
+      return Unexpected{ResourceError::ArenaExhausted};
+    }
+    *pte = pte_for_normal(reinterpret_cast<u64>(g_boot_scratch_page), PageProt::ReadWrite);
+    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    return {};
+  }
+
+  bool unmap_bootstrap_scratch(SlotIdx<DomainTag> space, Va va) noexcept {
+    unmap(space, va);
+    (void)flush(space);
+    const u64* pte = walk_l0_const(space, va.raw);
+    return pte == nullptr || (*pte & kPteV) == 0u;
+  }
+
+  Expected<void, ResourceError> map_device(
+      SlotIdx<DomainTag> space, Va va, PhysFrame frame, DeviceAccess access) noexcept {
+    u64* pte = walk_or_create_l0(space, va, true);
+    if (pte == nullptr || (*pte & kPteV) != 0u) {
+      return Unexpected{ResourceError::ArenaExhausted};
+    }
+    *pte = pte_for_device(frame.addr.raw, access);
+    rv64_sfence_vaddr_asid(va.raw, asid_for(space));
+    return {};
+  }
+
+  // Contract: caller (core) invokes flush(space) after unmap/protect batches.
+  // Limitation: empty L1/L0 tables are reclaimed on space_retire(), not per-unmap.
+  void unmap(SlotIdx<DomainTag> space, Va va) noexcept {
+    if (u64* pte = walk_or_create_l0(space, va, false)) {
+      *pte = 0ull;
+    }
+  }
+
+  // Contract: caller (core) invokes flush(space) after protect batches.
+  void protect(SlotIdx<DomainTag> space, Va va, PageProt prot) noexcept {
+    if (u64* pte = walk_or_create_l0(space, va, false); pte != nullptr && (*pte & kPteV) != 0u) {
+      const u64 pa = pte_to_pa(*pte);
+      const bool is_device = ((*pte & kPteSwDevice) != 0u);
+      if (prot == PageProt::None) {
+        // Clear U bit so U-mode faults on any access while preserving PA & Device marker.
+        *pte = pa_to_ppn(pa) | kPteV | kPteA | kPteR | (is_device ? kPteSwDevice : 0ull);
+      } else if (is_device) {
+        const DeviceAccess acc =
+            page_prot_is_writable(prot) ? DeviceAccess::ReadWrite : DeviceAccess::ReadOnly;
+        *pte = pte_for_device(pa, acc);
+      } else {
+        *pte = pte_for_normal(pa, prot);
+      }
+    }
+  }
+
+  FlushEpoch flush(SlotIdx<DomainTag> space) noexcept {
+    if (has_per_domain_asids()) {
+      rv64_sfence_asid(asid_for(space));
+    } else {
+      rv64_sfence_all();
+    }
+    return FlushEpoch{++next_epoch};
+  }
+
+  SyncStatus flush_status(FlushEpoch) const noexcept { return SyncStatus::Done; }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Frame operations & user memory access
+  // -------------------------------------------------------------------------
+  void zero(PhysFrame f) noexcept {
+    if (auto pa = frame_to_pa(f)) {
+      auto* p = reinterpret_cast<u8*>(*pa);
+      for (usize i = 0; i < kPageSize; ++i) p[i] = 0u;
+    }
+  }
+
+  void copy(PhysFrame src, PhysFrame dst) noexcept {
+    auto spa = frame_to_pa(src);
+    auto dpa = frame_to_pa(dst);
+    if (!spa || !dpa) return;
+    auto* d = reinterpret_cast<u8*>(*dpa);
+    const auto* s = reinterpret_cast<const u8*>(*spa);
+    for (usize i = 0; i < kPageSize; ++i) d[i] = s[i];
+  }
+
+  void sync_instructions(PhysFrame) noexcept { rv64_fence_i(); }
+
+  Expected<void, UserFault> read_user(
+      SlotIdx<DomainTag> space, UserPtr src, Span<u8> dst) const noexcept {
+    u64 cur = src.raw();
+    usize done = 0;
+    while (done < dst.size()) {
+      const u64* pte = walk_l0_const(space, cur);
+      if (pte == nullptr || (*pte & kPteSwDevice) != 0u ||
+          (*pte & (kPteV | kPteU | kPteR)) != (kPteV | kPteU | kPteR)) {
+        return Unexpected{UserFault{}};
+      }
+      const u64 off = cur & (kPageSize - 1ull);
+      const usize rem = dst.size() - done;
+      const usize room = static_cast<usize>(kPageSize - off);
+      const usize chunk = (rem < room) ? rem : room;
+      const auto* pa = reinterpret_cast<const u8*>(pte_to_pa(*pte) + off);
+      for (usize i = 0; i < chunk; ++i) dst[done + i] = pa[i];
+      done += chunk;
+      cur += chunk;
+    }
+    return {};
+  }
+
+  Expected<void, UserFault> write_user(
+      SlotIdx<DomainTag> space, UserPtr dst, Span<const u8> src) noexcept {
+    u64 cur = dst.raw();
+    usize done = 0;
+    while (done < src.size()) {
+      const u64* pte = walk_l0_const(space, cur);
+      if (pte == nullptr || (*pte & kPteSwDevice) != 0u ||
+          (*pte & (kPteV | kPteU | kPteW)) != (kPteV | kPteU | kPteW)) {
+        return Unexpected{UserFault{}};
+      }
+      const u64 off = cur & (kPageSize - 1ull);
+      const usize rem = src.size() - done;
+      const usize room = static_cast<usize>(kPageSize - off);
+      const usize chunk = (rem < room) ? rem : room;
+      auto* pa = reinterpret_cast<u8*>(pte_to_pa(*pte) + off);
+      for (usize i = 0; i < chunk; ++i) pa[i] = src[done + i];
+      done += chunk;
+      cur += chunk;
+    }
+    return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: PCI/Port/IRQ/IOMMU stubs (QEMU virt bringup)
+  // -------------------------------------------------------------------------
+  u32 config_read(Rid, u16, AccessWidth) noexcept { return 0u; }
+  void config_write(Rid, u16, AccessWidth, u32) noexcept {}
+  void function_control(Rid, FunctionMode) noexcept {}
+  u32 port_read(u16, AccessWidth) noexcept { return 0u; }
+  void port_write(u16, AccessWidth, u32) noexcept {}
+
+  Expected<MsiMessage, ValidationError> msi_route(
+      SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
+    return MsiMessage{PhysAddr{0}, 0u};
+  }
+  Expected<void, ValidationError> wire_route(
+      SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+    return {};
+  }
+  void line_mask(SlotIdx<LineTag>) noexcept {}
+  void line_unmask(SlotIdx<LineTag>) noexcept {}
+  IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
+
+  IoCaps io_caps() const noexcept { return IoCaps{true, 38u, true}; }
+  Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
+  Expected<void, ResourceError> io_map(
+      SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept {
+    return {};
+  }
+  void io_unmap(SlotIdx<DeviceCtxTag>, IoPage) noexcept {}
+  IoSyncToken io_block(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{0}; }
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{0}; }
+  SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
+  Optional<IoFault> io_next_fault() noexcept { return nullopt; }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Thread state (General GPRs + FP f0..f31/fcsr)
+  // -------------------------------------------------------------------------
+  void thread_init(SlotIdx<ThreadTag> thr, UserPtr pc, UserPtr sp, u64 arg0) noexcept {
+    if (thr.index() >= kMaxThreads) return;
+    Rv64TrapFrame& tf = trap_frames[thr.index()];
+    tf = Rv64TrapFrame{};
+    tf.x[10] = arg0;         // a0 = arg0
+    tf.x[2] = sp.raw();      // sp = user stack top
+    tf.sepc = pc.raw();      // sepc = entry PC
+    tf.sstatus = kUserSstatus;
+    completion_pending[thr.index()] = false;
+  }
+
+  void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr>) noexcept {
+    if (thr.index() >= kMaxThreads) return;
+    if (t0) trap_frames[thr.index()].x[4] = t0->raw();  // tp
+  }
+
+  void thread_discard(SlotIdx<ThreadTag> thr) noexcept {
+    if (thr.index() < kMaxThreads) {
+      trap_frames[thr.index()] = Rv64TrapFrame{};
+      completion_pending[thr.index()] = false;
+    }
+  }
+
+  usize state_len(StateFlavor flavor) const noexcept {
+    return (flavor == StateFlavor::Float) ? kFloatStateBytes : kGeneralStateBytes;
+  }
+
+  usize state_read(SlotIdx<ThreadTag> thr, StateFlavor flavor, Span<u8> dst) noexcept {
+    if (thr.index() >= kMaxThreads) return 0u;
+    const usize need = state_len(flavor);
+    if (dst.size() < need) return 0u;
+    const auto* src = (flavor == StateFlavor::Float)
+                          ? reinterpret_cast<const u8*>(&trap_frames[thr.index()].fp)
+                          : reinterpret_cast<const u8*>(&trap_frames[thr.index()]);
+    for (usize i = 0; i < need; ++i) dst[i] = src[i];
+    return need;
+  }
+
+  Expected<void, ValidationError> state_write(
+      SlotIdx<ThreadTag> thr, StateFlavor flavor, Span<const u8> src) noexcept {
+    if (thr.index() >= kMaxThreads) return Unexpected{ValidationError::InvalidRange};
+    const usize need = state_len(flavor);
+    if (src.size() < need) return Unexpected{ValidationError::InvalidRange};
+
+    if (flavor == StateFlavor::Float) {
+      Rv64FpState fp_tmp{};
+      auto* dst = reinterpret_cast<u8*>(&fp_tmp);
+      for (usize i = 0; i < need; ++i) dst[i] = src[i];
+      fp_tmp.fcsr &= 0xFFull;
+      trap_frames[thr.index()].fp = fp_tmp;
+      return {};
+    }
+
+    // Validate user PC/SP and force sstatus to U-mode (preventing S-mode escalation!)
+    Rv64TrapFrame tmp = trap_frames[thr.index()];
+    auto* dst = reinterpret_cast<u8*>(&tmp);
+    for (usize i = 0; i < need; ++i) dst[i] = src[i];
+    tmp.x[0] = 0ull;
+    if (tmp.sepc >= kRv64VaLimit || tmp.x[2] > kRv64VaLimit) {
+      return Unexpected{ValidationError::InvalidRange};
+    }
+    tmp.sstatus = kUserSstatus;
+    trap_frames[thr.index()] = tmp;
+    return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Clock, Sstc timer, IPI, debug mark
+  // -------------------------------------------------------------------------
+  Instant now() const noexcept { return Instant{mtime_ticks_to_ns(rv64_rdtime())}; }
+
+  void set_timer(CpuId, Optional<Instant> deadline) noexcept {
+    if (!deadline) {
+      rv64_timer_disable();
+      timer_armed = false;
+      return;
+    }
+    rv64_timer_set(ns_to_mtime_ticks(deadline->ns));
+    timer_armed = true;
+  }
+
+  void notify(CpuId) noexcept {}
+
+  void debug_mark(u64 a, u64 b) noexcept {
+    record_smoke_mark(mark_mask, "QUARK-RV64 UMODE", a, b);
+  }
+};
+
+static_assert(HwDevice<Rv64Hw>, "Rv64Hw must satisfy quark::core::HwDevice");
+
+constinit Rv64Hw g_hw{};
+
+}  // namespace
+
+extern "C" [[noreturn]] void rv64_s_panic(uint64_t scause, uint64_t sepc, uint64_t stval) {
+  arch_console_write("QUARK-RV64 S-MODE UNEXPECTED EXCEPTION SCAUSE=");
+  write_hex64(scause);
+  arch_console_write(" SEPC=");
+  write_hex64(sepc);
+  arch_console_write(" STVAL=");
+  write_hex64(stval);
+  arch_console_write("\n");
+  arch_poweroff(2);
+}
+
+extern "C" [[noreturn]] void kmain(void) {
+  BareMetalConsole console{};
+  rv64_install_vectors();
+  rv64_timer_disable();
+  g_hw.asid_mask = static_cast<u16>(rv64_probe_asid_mask());
+
+  BootConfig cfg{};
+  cfg.user_va_limit = kRv64VaLimit;
+  u8 rc = 1;
+  if (auto booted = Kernel::boot(g_hw, cfg, g_arenas.init()); booted) {
+    Kernel k = move(booted->kernel);
+
+    if (!map_init_image_tracked(k, g_hw, cfg, booted->handles,
+                                rv64_user_smoke_start, rv64_user_smoke_end) ||
+        !k.check_invariants().has_value()) {
+      console.console_write("QUARK-RV64 UMODE FAIL (init map)\n");
+      console.poweroff(1);
+    }
+
+    // Real U-mode execution loop with per-thread completion_pending tracking
+    Exit cur_exit = ExitRun{booted->handles.root_thread};
+    for (;;) {
+      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
+        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
+            g_hw.umode_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u &&
+            k.check_invariants().has_value()) {
+          console.console_write("QUARK-RV64 UMODE OK\n");
+          rc = boot_smoke(console);
+        } else {
+          console.console_write("QUARK-RV64 UMODE FAIL (halt code=");
+          write_hex64(halt->code);
+          console.console_write(")\n");
+        }
+        break;
+      }
+
+      if (cur_exit.holds<ExitIdle>()) {
+        if (!g_hw.timer_armed) {
+          console.console_write("QUARK-RV64 UMODE FAIL (idle no timer)\n");
+          break;
+        }
+        while ((rv64_sip_read() & (1ull << 5u)) == 0u) {
+          rv64_wfi();
+        }
+        rv64_timer_disable();
+        g_hw.timer_armed = false;
+        ++g_hw.idle_timer_irqs;
+        cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        continue;
+      }
+
+      const auto* run = cur_exit.get_if<ExitRun>();
+      if (run == nullptr) {
+        console.console_write("QUARK-RV64 UMODE FAIL (exit)\n");
+        break;
+      }
+
+      const SlotIdx<ThreadTag> tidx = run->thread.idx;
+      const auto* trec = k.arenas().threads.get_idx(tidx);
+      if (trec == nullptr) {
+        console.console_write("QUARK-RV64 UMODE FAIL (thread)\n");
+        break;
+      }
+      auto satp_val = g_hw.satp_for(trec->domain.idx);
+      if (!satp_val) {
+        console.console_write("QUARK-RV64 UMODE FAIL (no satp)\n");
+        break;
+      }
+      if (!g_hw.has_per_domain_asids()) {
+        rv64_sfence_all();
+      }
+      Rv64TrapFrame* tf = &g_hw.trap_frames[tidx.index()];
+
+      if (g_hw.completion_pending[tidx.index()]) {
+        if (auto comp = k.last_completion(run->thread)) {
+          tf->x[10] = static_cast<u64>(comp->status);  // a0
+          tf->x[11] = comp->r0;                        // a1
+          tf->x[12] = comp->r1;                        // a2
+          tf->x[13] = comp->r2;                        // a3
+        }
+        g_hw.completion_pending[tidx.index()] = false;
+      }
+
+      Rv64TrapResult tr{};
+      rv64_enter_umode(tf, *satp_val, &tr);
+
+      if ((tr.scause >> 63u) != 0u) {  // Interrupt from U-mode
+        const u64 code = tr.scause & ~(1ull << 63u);
+        if (code == 5u) {  // Supervisor Timer Interrupt (Sstc)
+          rv64_timer_disable();
+          g_hw.timer_armed = false;
+          ++g_hw.umode_timer_irqs;
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else {
+          rv64_s_panic(tr.scause, tf->sepc, tr.stval);
+        }
+        continue;
+      }
+
+      Entry ev = EntryTimer{};
+      if (tr.scause == 8u) {  // ecall from U-mode
+        tf->sepc += 4u;
+        ev = EntrySyscall{
+            static_cast<u32>(tf->x[17]),  // a7
+            {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
+        };
+        g_hw.completion_pending[tidx.index()] = true;
+      } else {
+        ev = EntryFault{decode_umode_sync_fault(tr.scause, tr.stval, tf->sepc)};
+      }
+      cur_exit = k.entry(g_hw, CpuId::boot(), ev);
+    }
+  } else {
+    console.console_write("QUARK-RV64 UMODE FAIL (boot)\n");
+  }
+  console.poweroff(rc);
+  for (;;) {
+  }
+}

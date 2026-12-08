@@ -166,6 +166,7 @@ set(QUARK_KERNEL_CPP_SOURCES
   ${QUARK_ABI_MODULES}
   ${QUARK_CORE_MODULES}
   "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_arenas.hpp"
+  "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_runtime.hpp"
   "${QUARK_ARCH_MAIN}"
 )
 add_custom_command(TARGET kernel.elf POST_BUILD
@@ -192,7 +193,7 @@ elseif(QUARK_ARCH STREQUAL "arm64")
   set(QEMU_ARGS -machine virt -cpu cortex-a76 -m 128M -nographic -no-reboot -kernel $<TARGET_FILE:kernel.elf>)
 elseif(QUARK_ARCH STREQUAL "rv64")
   find_program(QEMU_BIN qemu-system-riscv64)
-  set(QEMU_ARGS -machine virt -m 128M -nographic -no-reboot -bios none -kernel $<TARGET_FILE:kernel.elf>)
+  set(QEMU_ARGS -machine virt -cpu rv64,sstc=on -m 128M -nographic -no-reboot -bios none -kernel $<TARGET_FILE:kernel.elf>)
 endif()
 
 if(QEMU_BIN)
@@ -202,6 +203,12 @@ if(QEMU_BIN)
       TIMEOUT 30
       PASS_REGULAR_EXPRESSION "QUARK-ARM64 EL0 MARK 0x1337/0xCAFE.*QUARK-ARM64 EL0 MARK IPC.*QUARK-ARM64 EL0 MARK ASID\\+FP.*QUARK-ARM64 EL0 MARK FAULT.*QUARK-ARM64 EL0 MARK TIMER.*QUARK-ARM64 EL0 OK.*QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
       FAIL_REGULAR_EXPRESSION "QUARK-ARM64 EL0 FAIL|UNEXPECTED EXCEPTION"
+    )
+  elseif(QUARK_ARCH STREQUAL "rv64")
+    set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
+      TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "QUARK-RV64 UMODE MARK 0x1337/0xCAFE.*QUARK-RV64 UMODE MARK IPC.*QUARK-RV64 UMODE MARK ASID\\+FP.*QUARK-RV64 UMODE MARK FAULT.*QUARK-RV64 UMODE MARK TIMER.*QUARK-RV64 UMODE OK.*QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
+      FAIL_REGULAR_EXPRESSION "QUARK-RV64 UMODE FAIL|UNEXPECTED EXCEPTION"
     )
   else()
     set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES

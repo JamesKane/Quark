@@ -1142,4 +1142,156 @@ QTEST(release_quarantine_retry_outcomes) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// 14. Regression: rotating failed-sync retry across contexts & Pending branch
+// ---------------------------------------------------------------------------
+QTEST(failed_io_sync_rotating_retry_and_pending) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+
+  // Mint two streams (ctx 0 and ctx 1) and attach one DMA loan to each
+  auto s0 = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  auto s1 = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0105u, 0, 0, 0});
+  QREQUIRE(s0.has_value() && s0->comp.status == Status::Ok);
+  QREQUIRE(s1.has_value() && s1->comp.status == Status::Ok);
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {2u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                          {s0->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                          {s1->comp.r0, mem->comp.r0, 1u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+
+  // Force-end lease while both contexts fail -> both streams & loans stay pinned
+  hw.ctx_sync_override[0u] = SyncStatus::Failed;
+  hw.ctx_sync_override[1u] = SyncStatus::Failed;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
+  QEXPECT(k.arenas().streams.live_count() == 2u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Context 0 stays permanently Failed, while context 1 transitions Failed -> Pending -> Done!
+  hw.ctx_sync_override[1u] = SyncStatus::Pending;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  hw.ctx_sync_override[1u] = SyncStatus::Done;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  // Stream 1 & its loan MUST have recovered despite stream 0 still failing!
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().streams.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Finally recover context 0 too
+  hw.ctx_sync_override[0u] = SyncStatus::Done;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().streams.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 15. Regression: partial DmaAttach rollback drains before unpinning frames
+// ---------------------------------------------------------------------------
+QTEST(dma_attach_partial_rollback_waits_for_io_sync) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {2u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+
+  // Fail io_map on the 2nd page while IO invalidation is Pending!
+  hw.fail_io_map_after = 1u;
+  hw.pending_io_sync = true;
+  auto res = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 2u, static_cast<u64>(DeviceAccess::ReadOnly)});
+  QREQUIRE(res.has_value() && res->comp.status == Status::NoMemory);
+  // Page 0 must remain pinned in a draining loan until IO sync completes!
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  hw.pending_io_sync = false;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// 16. Regression: cross-lease (RID, index) MSI conflict rejected
+// ---------------------------------------------------------------------------
+QTEST(cross_lease_msi_conflict_rejected) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  LeaseSpecWire sw = make_child_lease_spec();  // rid_lo = 0x0100
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm1 = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm1.has_value() && lm1->comp.status == Status::Ok);
+  auto hold1 = grant_full_holder(k, hw, lm1->comp.r0);
+  QREQUIRE(hold1.has_value());
+
+  // Child lease under lm1 sharing the same rid_lo = 0x0100
+  LeaseSpecWire sw2 = make_child_lease_spec();
+  sw2.mmio_len[0] = 0x1000ull;
+  sw2.rid_hi = 0x0102u;
+  sw2.msi_budget = 2u;
+  sw2.object_quota = 4u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw2.to_bytes()).has_value());
+  auto lm2 = invoke_syscall(k, hw, syscall::kLeaseMint, {lm1->comp.r0, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm2.has_value() && lm2->comp.status == Status::Ok);
+  auto hold2 = grant_full_holder(k, hw, lm2->comp.r0);
+  QREQUIRE(hold2.has_value());
+
+  // Parent mints MSI (rid=0x0100, index=0) -> Ok; child minting same (rid=0x0100, index=0) -> Conflict!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kHwMint, {*hold1, 1u, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold2, 1u, 0u, 0, 0, 0})->comp.status == Status::Conflict);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST_MAIN("hw_caps")

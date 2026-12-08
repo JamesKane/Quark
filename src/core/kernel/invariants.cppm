@@ -577,6 +577,9 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         if (!arenas_.memories.get_idx(ln->memory) || !arenas_.domains.names(ln->owner)) {
           return qstd::Unexpected{InvariantError::DmaLoanMismatch};
         }
+        if (ln->pending_sync.has_value() && ln->sync_failed) {
+          return qstd::Unexpected{InvariantError::DmaLoanMismatch};
+        }
         if (ln->pending_sync.has_value()) ++actual_draining_loans;
         if (ln->sync_failed) ++actual_failed_loans;
       }
@@ -587,6 +590,9 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
     for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
       auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
       if (const auto* sr = arenas_.streams.get_idx(idx)) {
+        if (sr->revoked && sr->dma_loans == 0) {
+          return qstd::Unexpected{InvariantError::DmaLoanMismatch};
+        }
         u32 actual_loans = 0;
         for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));

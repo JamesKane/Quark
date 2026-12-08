@@ -58,3 +58,6 @@ SECTIONS {
         *(.riscv.attributes*)
     }
 }
+
+ASSERT((rv64_user_smoke_end - rv64_user_smoke_start) <= 4096,
+       "rv64_user_smoke (including child worker) exceeds 1 page (4096 bytes)")

@@ -23,11 +23,9 @@ _start:
     dsb  ish
     isb
 
-    mrs  x0, sctlr_el1
-    orr  x0, x0, #(1 << 0)
-    orr  x0, x0, #(1 << 2)
-    orr  x0, x0, #(1 << 12)
-    bic  x0, x0, #(1 << 1)
+    // Write full SCTLR_EL1 (RES1 bits + M|C|I|SA|SA0; A=0, UMA=0, nTWI=0, nTWE=0, WXN=0)
+    movz x0, #0x181D
+    movk x0, #0x30D0, lsl #16
     msr  sctlr_el1, x0
     isb
 
@@ -55,6 +53,6 @@ _start:
     .balign 4096
     .global boot_l1_table
 boot_l1_table:
-    .quad 0x0000000000000401
-    .quad 0x0000000040000705
+    .quad 0x0060000000000401   // 0x0000_0000..0x3FFF_FFFF: Device MMIO, PXN|UXN, EL1-only
+    .quad 0x0040000040000705   // 0x4000_0000..0x7FFF_FFFF: Kernel RAM, UXN, EL1-only
     .fill 510, 8, 0

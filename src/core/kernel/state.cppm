@@ -687,6 +687,7 @@ class KernelStateBase {
   u32 dying_domains_{0};
   u32 draining_loans_{0};
   u32 failed_loans_{0};
+  usize failed_loan_cursor_{0};
 };
 
 

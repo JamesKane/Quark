@@ -416,7 +416,8 @@ class KernelLifecycleBase : protected KernelHwBase {
     for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
       if (budget == 0) return;
       auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sr = arenas_.streams.get_idx(idx); sr != nullptr && sr->owner.idx == dom_idx) {
+      if (const auto* sr = arenas_.streams.get_idx(idx);
+          sr != nullptr && !sr->revoked && sr->owner.idx == dom_idx) {
         destroy_stream(hw, idx);
         --budget;
       }

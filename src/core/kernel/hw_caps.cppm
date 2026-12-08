@@ -174,28 +174,56 @@ class KernelHwBase : protected KernelIpcBase {
         }
       }
     }
-    // Retry failed IOMMU invalidations on revoked streams (bounded: at most 1 retry per entry)
-    // so revoked-stream loans are not permanently stuck when hardware recovers.
-    if (failed_loans_ > 0) {
-      for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
-        auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
-        auto* lr = arenas_.loans.get_idx_mut(lidx);
+    // Retry failed IOMMU invalidations on revoked streams or dead-domain loans using a
+    // rotating cursor & per-sweep context budget (1 io_invalidate per stream context) so a
+    // permanently failing stream never starves recovery of other streams.
+    if (failed_loans_ > 0 && arenas_.loans.high_water() > 0) {
+      const usize hw_len = arenas_.loans.high_water();
+      usize start = failed_loan_cursor_ % hw_len;
+      constexpr usize kRetryCtxBudget = 4;
+      qstd::Array<u32, kRetryCtxBudget> tried_streams{};
+      usize tried_count = 0;
+      for (usize step = 0; step < hw_len && tried_count < kRetryCtxBudget && failed_loans_ > 0;
+           ++step) {
+        const usize pos = (start + step) % hw_len;
+        failed_loan_cursor_ = (pos + 1u) % hw_len;
+        auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(pos));
+        const auto* lr = arenas_.loans.get_idx(lidx);
         if (lr == nullptr || !lr->sync_failed) continue;
-        auto* st = arenas_.streams.named_mut(lr->stream);
-        if (st == nullptr || !st->revoked) continue;
+        const auto* st = arenas_.streams.named_mut(lr->stream);
+        if (st == nullptr) continue;
+        const auto* owner_d = arenas_.domains.get_idx(lr->owner.idx);
+        const bool owner_dead = (owner_d == nullptr || owner_d->phase != DomainPhase::Alive);
+        if (!st->revoked && !owner_dead) continue;
+
+        bool already_tried = false;
+        for (usize t = 0; t < tried_count; ++t) {
+          if (tried_streams[t] == lr->stream.idx.raw()) {
+            already_tried = true;
+            break;
+          }
+        }
+        if (already_tried) continue;
+        tried_streams[tried_count++] = lr->stream.idx.raw();
+
+        const GenId<StreamTag> sid = lr->stream;
         const IoSyncToken tok = hw.io_invalidate(st->device_ctx);
         const SyncStatus ss = hw.sync_status(tok);
-        if (ss == SyncStatus::Done) {
-          lr->sync_failed = false;
+        if (ss == SyncStatus::Failed) continue;
+        // Apply Done/Pending across all eligible sync_failed loans sharing this stream context
+        for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
+          auto jidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
+          auto* ln = arenas_.loans.get_idx_mut(jidx);
+          if (ln == nullptr || !ln->sync_failed || ln->stream != sid) continue;
+          ln->sync_failed = false;
           if (failed_loans_ > 0) --failed_loans_;
-          finish_detach_loan(hw, lidx);
-        } else if (ss == SyncStatus::Pending) {
-          lr->sync_failed = false;
-          if (failed_loans_ > 0) --failed_loans_;
-          lr->pending_sync = tok;
-          ++draining_loans_;
+          if (ss == SyncStatus::Done) {
+            finish_detach_loan(hw, jidx);
+          } else {
+            ln->pending_sync = tok;
+            ++draining_loans_;
+          }
         }
-        break;
       }
     }
   }
@@ -258,21 +286,22 @@ class KernelHwBase : protected KernelIpcBase {
   template <HwDevice H>
   void destroy_stream(H& hw, SlotIdx<StreamTag> sidx) noexcept {
     const auto* sr = arenas_.streams.get_idx(sidx);
-    if (sr == nullptr) return;
+    if (sr == nullptr || sr->revoked) return;
+    const auto sid = arenas_.streams.gen_id(sidx);
+    if (!sid) return;
     const SlotIdx<DomainTag> owner = sr->owner.idx;
     const SlotIdx<LeaseTag> lease = sr->lease;
     const SlotIdx<DeviceCtxTag> dctx = sr->device_ctx;
-    if (auto sid = arenas_.streams.gen_id(sidx)) {
-      notify_source_dead(hw, WaitSource{WaitSourceStream{*sid}});
-    }
+    notify_source_dead(hw, WaitSource{WaitSourceStream{*sid}});
     // Detach all DMA loans attached to this stream (generation-checked!)
     for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
       auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
       if (const auto* lr = arenas_.loans.get_idx(lidx);
-          lr != nullptr && lr->stream.idx == sidx && arenas_.streams.names(lr->stream)) {
+          lr != nullptr && lr->stream == *sid) {
         detach_dma_loan(hw, lidx);
       }
     }
+    if (!arenas_.streams.names(*sid)) return;
     if (auto* sm = arenas_.streams.get_idx_mut(sidx)) {
       sm->revoked = true;
       sm->quarantined = true;
@@ -285,6 +314,7 @@ class KernelHwBase : protected KernelIpcBase {
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
     refund_objects(owner, 1u);
+    destroy_lease_if_unreferenced(hw, lease);
     try_reap_dead_domain(owner);
   }
 
@@ -806,12 +836,10 @@ class KernelHwBase : protected KernelIpcBase {
               }
               for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
                 auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-                if (auto* sr = arenas_.streams.get_idx_mut(sidx);
-                    sr != nullptr && sr->rid == r.rid &&
+                if (const auto* sr = arenas_.streams.get_idx(sidx);
+                    sr != nullptr && !sr->revoked && sr->rid == r.rid &&
                     lease_is_descendant_of(sr->lease, lres->id.idx)) {
-                  sr->revoked = true;
-                  sr->quarantined = true;
-                  (void)hw.io_block(sr->device_ctx);
+                  destroy_stream(hw, sidx);
                 }
               }
               ok(revoked_cnt);
@@ -1074,36 +1102,37 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!sres) { err(sres.error()); return; }
                         auto* sr = arenas_.streams.get_idx_mut(sres->id.idx);
                         if (sr == nullptr || sr->revoked) { err(CapError::Revoked); return; }
-                        // Retry any failed-sync loans on this stream before releasing quarantine
-                        bool still_failed = false;
+                        // Invalidate IOTLB while device is still blocked, retrying any failed loans.
+                        const IoSyncToken inv_tok = hw.io_invalidate(sr->device_ctx);
+                        const SyncStatus ss = hw.sync_status(inv_tok);
+                        bool has_unsettled_loans = false;
                         for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
                           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
                           auto* ln = arenas_.loans.get_idx_mut(lidx);
-                          if (ln == nullptr || ln->stream != sres->id || !ln->sync_failed) continue;
-                          const IoSyncToken tok = hw.io_invalidate(sr->device_ctx);
-                          const SyncStatus ss = hw.sync_status(tok);
-                          if (ss == SyncStatus::Done) {
-                            ln->sync_failed = false;
-                            if (failed_loans_ > 0) --failed_loans_;
-                            finish_detach_loan(hw, lidx);
-                          } else if (ss == SyncStatus::Pending) {
-                            ln->sync_failed = false;
-                            if (failed_loans_ > 0) --failed_loans_;
-                            ln->pending_sync = tok;
-                            ++draining_loans_;
-                            still_failed = true;
-                          } else {
-                            still_failed = true;
+                          if (ln == nullptr || ln->stream != sres->id) continue;
+                          if (ln->pending_sync.has_value()) {
+                            has_unsettled_loans = true;
+                          } else if (ln->sync_failed) {
+                            if (ss == SyncStatus::Done) {
+                              ln->sync_failed = false;
+                              if (failed_loans_ > 0) --failed_loans_;
+                              finish_detach_loan(hw, lidx);
+                            } else if (ss == SyncStatus::Pending) {
+                              ln->sync_failed = false;
+                              if (failed_loans_ > 0) --failed_loans_;
+                              ln->pending_sync = inv_tok;
+                              ++draining_loans_;
+                              has_unsettled_loans = true;
+                            } else {
+                              has_unsettled_loans = true;
+                            }
                           }
                         }
-                        if (still_failed) { err(StateError::Busy); return; }
+                        if (ss != SyncStatus::Done || has_unsettled_loans) {
+                          err(StateError::Busy); return;
+                        }
                         if (auto rb = hw.io_bind(sr->device_ctx, sr->rid); !rb) {
                           err(rb.error()); return;
-                        }
-                        const IoSyncToken inv_tok = hw.io_invalidate(sr->device_ctx);
-                        if (hw.sync_status(inv_tok) != SyncStatus::Done) {
-                          (void)hw.io_block(sr->device_ctx);
-                          err(StateError::Busy); return;
                         }
                         sr->quarantined = false;
                         ok();

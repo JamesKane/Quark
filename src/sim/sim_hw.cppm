@@ -246,6 +246,8 @@ class SimHw {
   std::map<u16, bool> bus_master_enabled{};
   bool fail_io_sync{false};
   bool pending_io_sync{false};
+  std::map<u32, SyncStatus> ctx_sync_override{};
+  qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
   u64 completed_flush_epoch{0xFFFF'FFFF'FFFF'FFFFull};
   qstd::Optional<u32> fail_map_after{};
@@ -510,6 +512,12 @@ class SimHw {
 
   qstd::Expected<void, ResourceError> io_map(
       SlotIdx<DeviceCtxTag> context, IoPage iova_page, PhysFrame frame, DeviceAccess access) {
+    if (fail_io_map_after) {
+      if (*fail_io_map_after == 0u) {
+        return qstd::Unexpected{ResourceError::ArenaExhausted};
+      }
+      --(*fail_io_map_after);
+    }
     iommu_maps[context.raw()][iova_page.raw] = IoMapEntry{frame, access};
     return {};
   }
@@ -522,12 +530,18 @@ class SimHw {
 
   IoSyncToken io_block(SlotIdx<DeviceCtxTag> context) {
     iommu_blocked[context.raw()] = true;
-    return IoSyncToken{1};
+    return IoSyncToken{(static_cast<u64>(context.raw()) << 16u) | 1u};
   }
 
-  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{2}; }
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> context) noexcept {
+    return IoSyncToken{(static_cast<u64>(context.raw()) << 16u) | 2u};
+  }
 
-  SyncStatus sync_status(IoSyncToken) const noexcept {
+  SyncStatus sync_status(IoSyncToken tok) const noexcept {
+    const u32 ctx = static_cast<u32>(tok.raw >> 16u);
+    if (auto it = ctx_sync_override.find(ctx); it != ctx_sync_override.end()) {
+      return it->second;
+    }
     if (fail_io_sync) return SyncStatus::Failed;
     if (pending_io_sync) return SyncStatus::Pending;
     return SyncStatus::Done;

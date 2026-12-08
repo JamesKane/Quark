@@ -327,7 +327,9 @@ arm64_user_smoke_start:
     movz x2, #0xABCD
     bl   .Ldebug_mark
 
-    // Verify ASID TLB isolation: root [0x0001_0005_0000] MUST still be 0x1111_2222_3333_4444
+    // Verify per-domain address-space isolation & FP/SIMD save/restore.
+    // Note: QEMU flushes its soft TLB on ASID changes, so this validates per-domain page tables
+    // and FP context switching rather than hardware ASID TLB retention.
     movz x10, #0x0000
     movk x10, #0x0005, lsl #16
     movk x10, #0x0001, lsl #32
@@ -803,10 +805,11 @@ arm64_user_smoke_start:
     mov  x5, #0
     svc  #0
 
+    // Confirm child failure immediately via DebugOp(finish=1, code=9) instead of hanging root
 .Lchild_fail:
-    mov  x8, #0x0C
+    mov  x8, #0x39
     mov  x0, #1
-    mov  x1, #0
+    mov  x1, #9
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
