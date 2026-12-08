@@ -6,6 +6,9 @@ export import quark.abi;
 export import :arena;
 export import :hw;
 export import :cap;
+export import :frames;
+export import :range_tree;
+export import :run_queue;
 
 export namespace quark::core {
 

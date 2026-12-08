@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: BSD-2-Clause
+export module quark.core:frames;
+
+import quark.std;
+import quark.abi;
+import :hw;
+
+export namespace quark::core {
+
+using qstd::u16;
+using qstd::u32;
+using qstd::u64;
+using qstd::usize;
+using namespace quark::abi;
+
+// ---------------------------------------------------------------------------
+// FrameView — 4-state physical frame envelope (FrameReserved is index 0 -> .bss)
+// ---------------------------------------------------------------------------
+struct FrameReserved {
+  constexpr bool operator==(const FrameReserved&) const noexcept = default;
+};
+
+struct FrameFree {
+  qstd::Optional<SlotIdx<FrameTag>> next_free{};
+  constexpr bool operator==(const FrameFree&) const noexcept = default;
+};
+
+struct FrameAllocated {
+  u16 map_refs{0};
+  u16 dma_loans{0};
+  u16 sharers{0};
+  qstd::Optional<SlotIdx<DrainTag>> pending_drain{};
+  constexpr bool operator==(const FrameAllocated&) const noexcept = default;
+};
+
+struct FrameDraining {
+  SlotIdx<DrainTag> pending_drain;
+  constexpr bool operator==(const FrameDraining&) const noexcept = default;
+};
+
+using FrameView = qstd::Variant<FrameReserved, FrameFree, FrameAllocated, FrameDraining>;
+
+static_assert(qstd::is_trivially_destructible_v<FrameView>);
+static_assert(qstd::is_trivially_copyable_v<FrameView>);
+
+// ---------------------------------------------------------------------------
+// Boot-sized physical FrameTable (move-only, O(1) intrusive freelist)
+// ---------------------------------------------------------------------------
+class FrameTable {
+ public:
+  constexpr FrameTable() noexcept = default;
+  FrameTable(const FrameTable&) = delete("FrameTable owns live frame freelist metadata and cannot be copied");
+  FrameTable& operator=(const FrameTable&) = delete("FrameTable owns live frame freelist metadata and cannot be copied");
+
+  constexpr FrameTable(FrameTable&& other) noexcept
+      : frames_(qstd::exchange(other.frames_, qstd::Span<FrameView>{})),
+        free_head_(qstd::exchange(other.free_head_, qstd::nullopt)),
+        free_count_(qstd::exchange(other.free_count_, 0u)),
+        granule_(other.granule_) {}
+
+  constexpr FrameTable& operator=(FrameTable&& other) noexcept {
+    if (this != &other) {
+      frames_ = qstd::exchange(other.frames_, qstd::Span<FrameView>{});
+      free_head_ = qstd::exchange(other.free_head_, qstd::nullopt);
+      free_count_ = qstd::exchange(other.free_count_, 0u);
+      granule_ = other.granule_;
+    }
+    return *this;
+  }
+
+  static constexpr FrameTable init(qstd::Span<FrameView> backing, Granule granule) noexcept {
+    qstd::Optional<SlotIdx<FrameTag>> head{};
+    u32 count = 0;
+    usize i = backing.size();
+    while (i > 0) {
+      --i;
+      if (auto idx = SlotIdx<FrameTag>::from_raw(static_cast<u32>(i))) {
+        backing[i] = FrameFree{head};
+        head = *idx;
+        ++count;
+      } else {
+        backing[i] = FrameReserved{};
+      }
+    }
+    return FrameTable(backing, head, count, granule);
+  }
+
+  static constexpr FrameTable restore(qstd::Span<FrameView> backing,
+                                      qstd::Optional<SlotIdx<FrameTag>> free_head,
+                                      u32 free_count,
+                                      Granule granule) noexcept {
+    return FrameTable(backing, free_head, free_count, granule);
+  }
+
+  constexpr usize capacity() const noexcept { return frames_.size(); }
+  constexpr u32 free_count() const noexcept { return free_count_; }
+  constexpr qstd::Optional<SlotIdx<FrameTag>> free_head() const noexcept { return free_head_; }
+  constexpr Granule granule() const noexcept { return granule_; }
+  constexpr qstd::Span<const FrameView> frames() const noexcept { return frames_; }
+
+  constexpr PhysFrame phys_of(SlotIdx<FrameTag> idx) const noexcept {
+    return PhysFrame{PhysAddr{(static_cast<u64>(idx.raw()) + 1ull) * granule_bytes(granule_)}};
+  }
+
+  constexpr qstd::Optional<SlotIdx<FrameTag>> alloc() noexcept {
+    if (!free_head_) {
+      return qstd::nullopt;
+    }
+    const SlotIdx<FrameTag> idx = *free_head_;
+    const usize i = idx.index();
+    const auto* f = frames_[i].get_if<FrameFree>();
+    if (f == nullptr) {
+      return qstd::nullopt;
+    }
+    const auto next_free = f->next_free;
+    frames_[i] = FrameAllocated{0u, 0u, 1u, qstd::nullopt};
+    free_head_ = next_free;
+    --free_count_;
+    return idx;
+  }
+
+  constexpr qstd::Optional<FrameView> get(SlotIdx<FrameTag> idx) const noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) {
+      return qstd::nullopt;
+    }
+    return frames_[i];
+  }
+
+  /// Transitions an allocated frame with zero refs into `FrameDraining`.
+  constexpr bool begin_drain(SlotIdx<FrameTag> idx, SlotIdx<DrainTag> drain) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return false;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr || a->sharers != 0 || a->dma_loans != 0 || a->map_refs != 0) {
+      return false;
+    }
+    frames_[i] = FrameDraining{drain};
+    return true;
+  }
+
+  /// Completes a frame drain and returns the frame to the free list.
+  constexpr bool finish_drain(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size() || !frames_[i].holds<FrameDraining>()) {
+      return false;
+    }
+    frames_[i] = FrameFree{free_head_};
+    free_head_ = idx;
+    ++free_count_;
+    return true;
+  }
+
+  constexpr bool inc_sharer(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return false;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return false;
+    u16 next = 0;
+    if (qstd::add_overflow(a->sharers, u16{1}, next)) return false;
+    a->sharers = next;
+    return true;
+  }
+
+  constexpr void dec_sharer(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return;
+    const u16 next_sharers = (a->sharers > 0) ? static_cast<u16>(a->sharers - 1u) : u16{0};
+    if (next_sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
+      frames_[i] = FrameFree{free_head_};
+      free_head_ = idx;
+      ++free_count_;
+    } else {
+      a->sharers = next_sharers;
+    }
+  }
+
+  constexpr bool inc_dma_loan(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return false;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return false;
+    u16 next = 0;
+    if (qstd::add_overflow(a->dma_loans, u16{1}, next)) return false;
+    a->dma_loans = next;
+    return true;
+  }
+
+  constexpr void dec_dma_loan(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return;
+    const u16 next_loans = (a->dma_loans > 0) ? static_cast<u16>(a->dma_loans - 1u) : u16{0};
+    if (a->sharers == 0 && next_loans == 0 && a->map_refs == 0) {
+      frames_[i] = FrameFree{free_head_};
+      free_head_ = idx;
+      ++free_count_;
+    } else {
+      a->dma_loans = next_loans;
+    }
+  }
+
+  constexpr bool inc_map_ref(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return false;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return false;
+    u16 next = 0;
+    if (qstd::add_overflow(a->map_refs, u16{1}, next)) return false;
+    a->map_refs = next;
+    return true;
+  }
+
+  constexpr void dec_map_ref(SlotIdx<FrameTag> idx) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return;
+    const u16 next_maps = (a->map_refs > 0) ? static_cast<u16>(a->map_refs - 1u) : u16{0};
+    if (a->sharers == 0 && a->dma_loans == 0 && next_maps == 0) {
+      frames_[i] = FrameFree{free_head_};
+      free_head_ = idx;
+      ++free_count_;
+    } else {
+      a->map_refs = next_maps;
+    }
+  }
+
+  /// Verifies freelist acyclicity, exact free count, and allocated ref invariants.
+  constexpr bool check_invariants() const noexcept {
+    u32 free_slots = 0;
+    for (usize i = 0; i < frames_.size(); ++i) {
+      if (frames_[i].holds<FrameFree>()) {
+        ++free_slots;
+      } else if (const auto* a = frames_[i].get_if<FrameAllocated>()) {
+        if (a->sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
+          return false;
+        }
+      }
+    }
+    if (free_slots != free_count_) {
+      return false;
+    }
+    u32 walked = 0;
+    auto cur = free_head_;
+    while (cur) {
+      if (walked >= frames_.size()) {
+        return false;  // cycle detected
+      }
+      const usize i = cur->index();
+      if (i >= frames_.size()) {
+        return false;
+      }
+      const auto* f = frames_[i].get_if<FrameFree>();
+      if (f == nullptr) {
+        return false;
+      }
+      ++walked;
+      cur = f->next_free;
+    }
+    return walked == free_count_;
+  }
+
+ private:
+  constexpr FrameTable(qstd::Span<FrameView> frames,
+                       qstd::Optional<SlotIdx<FrameTag>> free_head,
+                       u32 free_count,
+                       Granule granule) noexcept
+      : frames_(frames), free_head_(free_head), free_count_(free_count), granule_(granule) {}
+
+  qstd::Span<FrameView> frames_{};
+  qstd::Optional<SlotIdx<FrameTag>> free_head_{};
+  u32 free_count_{0};
+  Granule granule_{Granule::K4};
+};
+
+}  // namespace quark::core

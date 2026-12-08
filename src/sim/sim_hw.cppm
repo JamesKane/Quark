@@ -3,6 +3,7 @@
 module;
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -152,8 +153,12 @@ class SimHw {
 
   qstd::Expected<void, ResourceError> map(
       SlotIdx<DomainTag> space, Va va, PhysFrame frame, PageProt prot, CoherenceClass) {
-    if (spaces.find(space.raw()) == spaces.end() || !is_granule_aligned(va.raw)) {
-      record_violation();
+    if (spaces.find(space.raw()) == spaces.end()) {
+      record_violation("map on uncreated or retired address space", space.raw(), va.raw);
+      return qstd::Unexpected{ResourceError::ArenaExhausted};
+    }
+    if (!is_granule_aligned(va.raw)) {
+      record_violation("map at unaligned virtual address", space.raw(), va.raw);
       return qstd::Unexpected{ResourceError::ArenaExhausted};
     }
     if (fail_map_after) {
@@ -172,8 +177,12 @@ class SimHw {
 
   qstd::Expected<void, ResourceError> map_device(
       SlotIdx<DomainTag> space, Va va, PhysFrame frame, DeviceAccess access) {
-    if (spaces.find(space.raw()) == spaces.end() || !is_granule_aligned(va.raw)) {
-      record_violation();
+    if (spaces.find(space.raw()) == spaces.end()) {
+      record_violation("map_device on uncreated or retired address space", space.raw(), va.raw);
+      return qstd::Unexpected{ResourceError::ArenaExhausted};
+    }
+    if (!is_granule_aligned(va.raw)) {
+      record_violation("map_device at unaligned virtual address", space.raw(), va.raw);
       return qstd::Unexpected{ResourceError::ArenaExhausted};
     }
     const PageProt prot = (access == DeviceAccess::ReadWrite) ? PageProt::ReadWrite : PageProt::ReadOnly;
@@ -480,9 +489,11 @@ class SimHw {
     return (addr & (granule_bytes(granule) - 1u)) == 0;
   }
 
-  void record_violation() noexcept {
+  void record_violation(const char* reason, u32 space, u64 va) noexcept {
     ++violation_count;
     if (trap_on_violation) {
+      std::fprintf(stderr, "SimHw violation: %s (space=%u va=0x%llx)\n",
+                   reason, space, static_cast<unsigned long long>(va));
       __builtin_trap();
     }
   }

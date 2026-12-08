@@ -91,8 +91,22 @@ class Arena {
   constexpr Arena() noexcept = default;
   Arena(const Arena&) = delete("Arena owns live slot metadata and cannot be copied");
   Arena& operator=(const Arena&) = delete("Arena owns live slot metadata and cannot be copied");
-  constexpr Arena(Arena&&) noexcept = default;
-  constexpr Arena& operator=(Arena&&) noexcept = default;
+
+  constexpr Arena(Arena&& other) noexcept
+      : slots_(qstd::exchange(other.slots_, qstd::Span<Slot<T, Tag>>{})),
+        free_head_(qstd::exchange(other.free_head_, qstd::nullopt)),
+        live_(qstd::exchange(other.live_, 0u)),
+        high_water_(qstd::exchange(other.high_water_, 0u)) {}
+
+  constexpr Arena& operator=(Arena&& other) noexcept {
+    if (this != &other) {
+      slots_ = qstd::exchange(other.slots_, qstd::Span<Slot<T, Tag>>{});
+      free_head_ = qstd::exchange(other.free_head_, qstd::nullopt);
+      live_ = qstd::exchange(other.live_, 0u);
+      high_water_ = qstd::exchange(other.high_water_, 0u);
+    }
+    return *this;
+  }
 
   /// Initializes every slot in `backing` onto the O(1) intrusive free list.
   static constexpr Arena init(qstd::Span<Slot<T, Tag>> backing) noexcept {

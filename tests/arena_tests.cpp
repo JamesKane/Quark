@@ -18,43 +18,50 @@ static_assert(!qstd::is_copy_assignable_v<Arena<u32, DomainTag>>);
 static_assert(qstd::is_move_constructible_v<Arena<u32, DomainTag>>);
 static_assert(qstd::is_move_assignable_v<Arena<u32, DomainTag>>);
 
-// Verify default-constructed Slot is all-zero (SlotRetired at index 0) so static arrays live in .bss
 constinit qstd::Array<Slot<u32, DomainTag>, 4096> g_zero_init_arena_backing{};
 
-// Compile-time constexpr arena verification
-constexpr bool verify_constexpr_arena() noexcept {
+// Compile-time & runtime verification returning 0 on success or __LINE__ on failure
+constexpr int verify_constexpr_arena() noexcept {
   qstd::Array<Slot<u32, DomainTag>, 4> backing{};
-  if (!backing[0].state.holds<SlotRetired>() || backing[0].state.index() != 0) return false;
+  if (!backing[0].state.holds<SlotRetired>() || backing[0].state.index() != 0) return __LINE__;
   auto arena = Arena<u32, DomainTag>::init(backing);
-  if (arena.capacity() != 4 || arena.live_count() != 0 || arena.high_water() != 0) return false;
+  if (arena.capacity() != 4 || arena.live_count() != 0 || arena.high_water() != 0) return __LINE__;
 
   auto id0 = arena.alloc(100u);
   auto id1 = arena.alloc(200u);
-  if (!id0 || !id1 || arena.live_count() != 2 || arena.high_water() != 2) return false;
+  if (!id0 || !id1 || arena.live_count() != 2 || arena.high_water() != 2) return __LINE__;
 
   auto v0 = arena.get(*id0);
-  if (!v0 || **v0 != 100u) return false;
+  if (!v0 || **v0 != 100u) return __LINE__;
 
-  // Revoke handles -> occupied becomes unnamed; handle lookup fails, internal idx still lives
   arena.revoke_handles(id0->idx);
-  if (arena.get(*id0).has_value()) return false;
-  if (!arena.names(*id0)) return false;
-  if (arena.get_idx(id0->idx) == nullptr || *arena.get_idx(id0->idx) != 100u) return false;
+  if (arena.get(*id0).has_value()) return __LINE__;
+  if (!arena.names(*id0)) return __LINE__;
+  if (arena.get_idx(id0->idx) == nullptr || *arena.get_idx(id0->idx) != 100u) return __LINE__;
 
-  // Release -> returns to free list with bumped generation; re-alloc rejects stale id0 (ABA)
   arena.release(id0->idx);
-  if (arena.live_count() != 1) return false;
+  if (arena.live_count() != 1) return __LINE__;
   auto id0_new = arena.alloc(300u);
-  if (!id0_new || id0_new->idx != id0->idx || id0_new->gen == id0->gen) return false;
-  if (arena.get(*id0).has_value()) return false;
-  if (!arena.get(*id0_new) || **arena.get(*id0_new) != 300u) return false;
+  if (!id0_new || id0_new->idx != id0->idx || id0_new->gen == id0->gen) return __LINE__;
+  if (arena.get(*id0).has_value()) return __LINE__;
+  if (!arena.get(*id0_new) || **arena.get(*id0_new) != 300u) return __LINE__;
 
-  return !arena.live_above_high_water();
+  // Move resets source so moved-from Arena cannot allocate or alias backing
+  auto moved = qstd::move(arena);
+  if (arena.capacity() != 0 || arena.live_count() != 0 || arena.free_head().has_value()) return __LINE__;
+  if (arena.alloc(999u).has_value()) return __LINE__;
+  if (moved.live_count() != 2 || !moved.alloc(400u).has_value()) return __LINE__;
+
+  return moved.live_above_high_water() ? __LINE__ : 0;
 }
 
-static_assert(verify_constexpr_arena(), "constexpr Arena verification failed");
+static_assert(verify_constexpr_arena() == 0);
 
 }  // namespace
+
+QTEST(constexpr_arena_suite_under_sanitizers) {
+  QEXPECT(verify_constexpr_arena() == 0);
+}
 
 QTEST(default_slot_is_zero_bytes_for_bss) {
   QEXPECT(g_zero_init_arena_backing[0].state.holds<SlotRetired>());
