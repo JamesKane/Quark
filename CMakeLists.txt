@@ -52,10 +52,20 @@ if(QUARK_HOST_BUILD)
     target_compile_options(${_t} PRIVATE ${_host_kernel_flags})
   endforeach()
 
+  # Host simulator module (quark.sim)
+  file(GLOB_RECURSE QUARK_SIM_MODULES CONFIGURE_DEPENDS "src/sim/*.cppm")
+  add_library(quark_sim STATIC)
+  target_sources(quark_sim PUBLIC FILE_SET CXX_MODULES FILES ${QUARK_SIM_MODULES})
+  target_link_libraries(quark_sim PUBLIC quark_core quark_abi quark_std)
+  target_compile_options(quark_sim PRIVATE
+    -Wall -Wextra -Wpedantic -Werror
+    $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
+  )
+
   function(quark_add_host_test name source)
     add_executable(${name} ${source})
     target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/include")
-    target_link_libraries(${name} PRIVATE quark_core quark_abi quark_std)
+    target_link_libraries(${name} PRIVATE ${ARGN})
     target_compile_options(${name} PRIVATE
       -Wall -Wextra -Wpedantic -Werror
       $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
@@ -66,9 +76,12 @@ if(QUARK_HOST_BUILD)
     add_test(NAME ${name} COMMAND ${name})
   endfunction()
 
-  quark_add_host_test(quark_std_tests tests/qstd_tests.cpp)
-  quark_add_host_test(quark_abi_tests tests/abi_tests.cpp)
-  quark_add_host_test(quark_abi_conformance_tests tests/abi_conformance_tests.cpp)
+  quark_add_host_test(quark_std_tests tests/qstd_tests.cpp quark_std)
+  quark_add_host_test(quark_abi_tests tests/abi_tests.cpp quark_abi quark_std)
+  quark_add_host_test(quark_abi_conformance_tests tests/abi_conformance_tests.cpp quark_abi quark_std)
+  quark_add_host_test(quark_arena_tests tests/arena_tests.cpp quark_sim quark_core quark_abi quark_std)
+  quark_add_host_test(quark_cap_dir_tests tests/cap_dir_tests.cpp quark_sim quark_core quark_abi quark_std)
+  quark_add_host_test(quark_sim_hw_tests tests/sim_hw_tests.cpp quark_sim quark_core quark_abi quark_std)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
@@ -76,6 +89,19 @@ if(QUARK_HOST_BUILD)
       COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/gen-abi.py" --check
     )
   endif()
+
+  set(QUARK_HOST_DISCIPLINE_SOURCES
+    ${QUARK_STD_MODULES}
+    ${QUARK_ABI_MODULES}
+    ${QUARK_CORE_MODULES}
+    "${CMAKE_SOURCE_DIR}/arch/common/main.cpp"
+  )
+  add_test(NAME kernel_discipline_check
+    COMMAND ${CMAKE_COMMAND}
+      "-DSOURCES=${QUARK_HOST_DISCIPLINE_SOURCES}"
+      -DSTAMP=${CMAKE_BINARY_DIR}/host_kernel_discipline.stamp
+      -P "${CMAKE_SOURCE_DIR}/cmake/CheckKernelDiscipline.cmake"
+  )
   return()
 endif()
 

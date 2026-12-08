@@ -58,4 +58,17 @@ if(READELF)
       "${IMAGE} contains dynamic constructor/destructor sections (.init_array/.fini_array).\n"
       "All bare-metal kernel globals must be constinit or zero-initialized .bss.")
   endif()
+
+  # Enforce small .data so static arenas never silently fall out of .bss into .data
+  if(NOT DEFINED MAX_DATA_BYTES)
+    set(MAX_DATA_BYTES 4096)
+  endif()
+  if(sections MATCHES "\\.data[ \t]+PROGBITS[ \t]+[0-9a-fA-F]+[ \t]+[0-9a-fA-F]+[ \t]+([0-9a-fA-F]+)")
+    math(EXPR data_bytes "0x${CMAKE_MATCH_1}")
+    if(data_bytes GREATER MAX_DATA_BYTES)
+      message(FATAL_ERROR
+        "${IMAGE} .data section is ${data_bytes} bytes (limit ${MAX_DATA_BYTES}).\n"
+        "Static arenas and constinit globals must be zero-initialized so they live in .bss.")
+    endif()
+  endif()
 endif()

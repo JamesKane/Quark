@@ -3,16 +3,13 @@ export module quark.core;
 
 export import quark.std;
 export import quark.abi;
+export import :arena;
+export import :hw;
+export import :cap;
 
 export namespace quark::core {
 
-template <typename H>
-concept HwDevice = requires(H& hw, const char* msg) {
-  { hw.console_write(msg) } noexcept;
-  { hw.poweroff(qstd::u8{}) } noexcept;
-};
-
-template <HwDevice H>
+template <BootConsole H>
 constexpr qstd::u8 boot_smoke(H& hw) noexcept {
   auto prot = abi::page_prot_from_wire(3);
   if (!prot || prot.value() != abi::PageProt::ReadExec) {

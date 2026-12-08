@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Host-only deterministic hardware simulator (`SimHw`) and cloneable arena backing.
+module;
+
+#include <algorithm>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <utility>
+#include <vector>
+
+export module quark.sim;
+
+export import quark.core;
+
+export namespace quark::sim {
+
+using namespace quark::abi;
+using namespace quark::core;
+
+// ---------------------------------------------------------------------------
+// HostArenaStorage<T, Tag> — RAII cloneable backing buffer for Arena<T, Tag>
+// ---------------------------------------------------------------------------
+template <typename T, typename Tag>
+class HostArenaStorage {
+ public:
+  explicit HostArenaStorage(usize capacity) : storage_(capacity) {
+    arena_ = Arena<T, Tag>::init(qstd::Span<Slot<T, Tag>>(storage_.data(), storage_.size()));
+  }
+
+  HostArenaStorage(const HostArenaStorage& other) : storage_(other.storage_) {
+    arena_ = Arena<T, Tag>::restore(
+        qstd::Span<Slot<T, Tag>>(storage_.data(), storage_.size()),
+        other.arena_.free_head(),
+        other.arena_.live_count(),
+        other.arena_.high_water());
+  }
+
+  HostArenaStorage& operator=(const HostArenaStorage& other) {
+    if (this == &other) {
+      return *this;
+    }
+    storage_ = other.storage_;
+    arena_ = Arena<T, Tag>::restore(
+        qstd::Span<Slot<T, Tag>>(storage_.data(), storage_.size()),
+        other.arena_.free_head(),
+        other.arena_.live_count(),
+        other.arena_.high_water());
+    return *this;
+  }
+
+  Arena<T, Tag>& arena() noexcept { return arena_; }
+  const Arena<T, Tag>& arena() const noexcept { return arena_; }
+
+  HostArenaStorage clone() const { return HostArenaStorage(*this); }
+
+ private:
+  std::vector<Slot<T, Tag>> storage_;
+  Arena<T, Tag> arena_{};
+};
+
+// ---------------------------------------------------------------------------
+// SimHw — Deterministic host implementation of quark::core::HwDevice
+// ---------------------------------------------------------------------------
+struct MappedPage {
+  PhysFrame frame;
+  PageProt prot;
+  bool device{false};
+  bool operator==(const MappedPage&) const noexcept = default;
+};
+
+struct IoMapEntry {
+  PhysFrame frame;
+  DeviceAccess access;
+  bool operator==(const IoMapEntry&) const noexcept = default;
+};
+
+struct DebugMark {
+  u64 a{0};
+  u64 b{0};
+  bool operator==(const DebugMark&) const noexcept = default;
+};
+
+class SimHw {
+ public:
+  Granule granule{Granule::K4};
+  u64 now_ns{1'000};
+  u64 next_epoch{1};
+  std::map<u32, std::map<u64, MappedPage>> spaces{};
+  std::map<u64, std::vector<u8>> ram{};
+  std::vector<DebugMark> marks{};
+  u64 sync_icache_count{0};
+  u64 flush_count{0};
+  std::vector<u32> flushed{};
+  std::map<u32, std::map<u64, IoMapEntry>> iommu_maps{};
+  std::map<u32, bool> iommu_blocked{};
+  std::map<u16, bool> bus_master_enabled{};
+  bool fail_io_sync{false};
+  bool pending_io_sync{false};
+  bool io_confines{true};
+  u64 completed_flush_epoch{0xFFFF'FFFF'FFFF'FFFFull};
+  qstd::Optional<u32> fail_map_after{};
+  std::vector<qstd::Optional<Instant>> timers{};
+  std::map<std::pair<u32, u8>, std::vector<u8>> frames{};
+  std::deque<IoFault> io_faults{};
+  u64 notified{0};
+  std::vector<u16> kicks{};
+  u64 violation_count{0};
+  bool trap_on_violation{true};
+
+  explicit SimHw(Granule g = Granule::K4) : granule(g), timers(8) {}
+
+  bool operator==(const SimHw&) const = default;
+
+  void enable_async_flushes() noexcept {
+    completed_flush_epoch = (next_epoch > 0) ? (next_epoch - 1u) : 0u;
+  }
+
+  void complete_flushes() noexcept {
+    completed_flush_epoch = (next_epoch > 0) ? (next_epoch - 1u) : 0u;
+  }
+
+  void advance_time(u64 delta_ns) noexcept { now_ns += delta_ns; }
+
+  qstd::Optional<MappedPage> lookup_mapping(SlotIdx<DomainTag> space, u64 va) const noexcept {
+    const u64 mask = ~(granule_bytes(granule) - 1u);
+    const u64 page_va = va & mask;
+    auto sit = spaces.find(space.raw());
+    if (sit == spaces.end()) {
+      return qstd::nullopt;
+    }
+    auto pit = sit->second.find(page_va);
+    if (pit == sit->second.end()) {
+      return qstd::nullopt;
+    }
+    return pit->second;
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Address spaces
+  // -------------------------------------------------------------------------
+  qstd::Expected<void, ResourceError> space_create(SlotIdx<DomainTag> space) {
+    spaces[space.raw()] = {};
+    return {};
+  }
+
+  FlushEpoch space_retire(SlotIdx<DomainTag> space) {
+    spaces.erase(space.raw());
+    ++flush_count;
+    return FlushEpoch{next_epoch++};
+  }
+
+  qstd::Expected<void, ResourceError> map(
+      SlotIdx<DomainTag> space, Va va, PhysFrame frame, PageProt prot, CoherenceClass) {
+    if (spaces.find(space.raw()) == spaces.end() || !is_granule_aligned(va.raw)) {
+      record_violation();
+      return qstd::Unexpected{ResourceError::ArenaExhausted};
+    }
+    if (fail_map_after) {
+      if (*fail_map_after == 0) {
+        return qstd::Unexpected{ResourceError::ArenaExhausted};
+      }
+      fail_map_after = *fail_map_after - 1u;
+    }
+    const usize pg_bytes = static_cast<usize>(granule_bytes(granule));
+    if (ram.find(frame.addr.raw) == ram.end()) {
+      ram.emplace(frame.addr.raw, std::vector<u8>(pg_bytes, 0u));
+    }
+    spaces[space.raw()][va.raw] = MappedPage{frame, prot, false};
+    return {};
+  }
+
+  qstd::Expected<void, ResourceError> map_device(
+      SlotIdx<DomainTag> space, Va va, PhysFrame frame, DeviceAccess access) {
+    if (spaces.find(space.raw()) == spaces.end() || !is_granule_aligned(va.raw)) {
+      record_violation();
+      return qstd::Unexpected{ResourceError::ArenaExhausted};
+    }
+    const PageProt prot = (access == DeviceAccess::ReadWrite) ? PageProt::ReadWrite : PageProt::ReadOnly;
+    spaces[space.raw()][va.raw] = MappedPage{frame, prot, true};
+    return {};
+  }
+
+  void unmap(SlotIdx<DomainTag> space, Va va) {
+    if (auto it = spaces.find(space.raw()); it != spaces.end()) {
+      it->second.erase(va.raw);
+    }
+  }
+
+  void protect(SlotIdx<DomainTag> space, Va va, PageProt prot) {
+    if (auto sit = spaces.find(space.raw()); sit != spaces.end()) {
+      if (auto pit = sit->second.find(va.raw); pit != sit->second.end()) {
+        pit->second.prot = prot;
+      }
+    }
+  }
+
+  FlushEpoch flush(SlotIdx<DomainTag> space) {
+    ++flush_count;
+    flushed.push_back(space.raw());
+    return FlushEpoch{next_epoch++};
+  }
+
+  SyncStatus flush_status(FlushEpoch epoch) const noexcept {
+    return (epoch.raw <= completed_flush_epoch) ? SyncStatus::Done : SyncStatus::Pending;
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Memory contents & user pointer access
+  // -------------------------------------------------------------------------
+  void zero(PhysFrame frame) {
+    ram[frame.addr.raw].assign(static_cast<usize>(granule_bytes(granule)), 0u);
+  }
+
+  void copy(PhysFrame src, PhysFrame dst) {
+    const usize pg_bytes = static_cast<usize>(granule_bytes(granule));
+    auto it = ram.find(src.addr.raw);
+    if (it == ram.end()) {
+      ram[dst.addr.raw].assign(pg_bytes, 0u);
+    } else {
+      ram[dst.addr.raw] = it->second;
+    }
+  }
+
+  void sync_instructions(PhysFrame) noexcept { ++sync_icache_count; }
+
+  qstd::Expected<void, UserFault> read_user(
+      SlotIdx<DomainTag> space, UserPtr va, qstd::Span<u8> out) const noexcept {
+    auto sit = spaces.find(space.raw());
+    if (sit == spaces.end()) {
+      return qstd::Unexpected{UserFault::NotMapped};
+    }
+    const u64 pg_bytes = granule_bytes(granule);
+    const u64 pg_mask = ~(pg_bytes - 1u);
+    usize rem = out.size();
+    u64 cur_va = va.raw();
+    usize dst_off = 0;
+
+    while (rem > 0) {
+      if (cur_va >= kUserVaLimit) {
+        return qstd::Unexpected{UserFault::NotMapped};
+      }
+      const u64 page_va = cur_va & pg_mask;
+      const usize page_off = static_cast<usize>(cur_va - page_va);
+      const usize chunk = std::min(rem, static_cast<usize>(pg_bytes) - page_off);
+
+      auto pit = sit->second.find(page_va);
+      if (pit == sit->second.end()) {
+        return qstd::Unexpected{UserFault::NotMapped};
+      }
+      const auto& mp = pit->second;
+      if (mp.device) {
+        return qstd::Unexpected{UserFault::Device};
+      }
+      if (mp.prot == PageProt::None) {
+        return qstd::Unexpected{UserFault::NotPermitted};
+      }
+      auto rit = ram.find(mp.frame.addr.raw);
+      if (rit == ram.end()) {
+        return qstd::Unexpected{UserFault::NotMapped};
+      }
+      for (usize i = 0; i < chunk; ++i) {
+        out[dst_off + i] = rit->second[page_off + i];
+      }
+      cur_va += static_cast<u64>(chunk);
+      dst_off += chunk;
+      rem -= chunk;
+    }
+    return {};
+  }
+
+  qstd::Expected<void, UserFault> write_user(
+      SlotIdx<DomainTag> space, UserPtr va, qstd::Span<const u8> data) {
+    auto sit = spaces.find(space.raw());
+    if (sit == spaces.end()) {
+      return qstd::Unexpected{UserFault::NotMapped};
+    }
+    const u64 pg_bytes = granule_bytes(granule);
+    const u64 pg_mask = ~(pg_bytes - 1u);
+    usize rem = data.size();
+    u64 cur_va = va.raw();
+    usize src_off = 0;
+
+    while (rem > 0) {
+      if (cur_va >= kUserVaLimit) {
+        return qstd::Unexpected{UserFault::NotMapped};
+      }
+      const u64 page_va = cur_va & pg_mask;
+      const usize page_off = static_cast<usize>(cur_va - page_va);
+      const usize chunk = std::min(rem, static_cast<usize>(pg_bytes) - page_off);
+
+      auto pit = sit->second.find(page_va);
+      if (pit == sit->second.end()) {
+        return qstd::Unexpected{UserFault::NotMapped};
+      }
+      const auto& mp = pit->second;
+      if (mp.device) {
+        return qstd::Unexpected{UserFault::Device};
+      }
+      if (!page_prot_is_writable(mp.prot)) {
+        return qstd::Unexpected{UserFault::NotPermitted};
+      }
+      auto& frame_bytes = ram[mp.frame.addr.raw];
+      if (frame_bytes.size() < static_cast<usize>(pg_bytes)) {
+        frame_bytes.resize(static_cast<usize>(pg_bytes), 0u);
+      }
+      for (usize i = 0; i < chunk; ++i) {
+        frame_bytes[page_off + i] = data[src_off + i];
+      }
+      cur_va += static_cast<u64>(chunk);
+      src_off += chunk;
+      rem -= chunk;
+    }
+    return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Config space & I/O ports
+  // -------------------------------------------------------------------------
+  u32 config_read(Rid, u16, AccessWidth) noexcept { return 0x8086'1234u; }
+  void config_write(Rid, u16, AccessWidth, u32) noexcept {}
+  void function_control(Rid rid, FunctionMode mode) {
+    bus_master_enabled[rid.raw] = function_mode_is_master(mode);
+  }
+  u32 port_read(u16 port, AccessWidth) noexcept { return static_cast<u32>(port); }
+  void port_write(u16, AccessWidth, u32) noexcept {}
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Interrupt lines
+  // -------------------------------------------------------------------------
+  qstd::Expected<MsiMessage, ValidationError> msi_route(
+      SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
+    return MsiMessage{PhysAddr{0xFEE0'0000ull}, 0u};
+  }
+  qstd::Expected<void, ValidationError> wire_route(
+      SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+    return {};
+  }
+  void line_mask(SlotIdx<LineTag>) noexcept {}
+  void line_unmask(SlotIdx<LineTag>) noexcept {}
+  IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: IOMMU
+  // -------------------------------------------------------------------------
+  IoCaps io_caps() const noexcept { return IoCaps{io_confines, 48u, true}; }
+
+  qstd::Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> context, Rid) {
+    iommu_maps.try_emplace(context.raw());
+    iommu_blocked[context.raw()] = false;
+    return {};
+  }
+
+  qstd::Expected<void, ResourceError> io_map(
+      SlotIdx<DeviceCtxTag> context, IoPage iova_page, PhysFrame frame, DeviceAccess access) {
+    iommu_maps[context.raw()][iova_page.raw] = IoMapEntry{frame, access};
+    return {};
+  }
+
+  void io_unmap(SlotIdx<DeviceCtxTag> context, IoPage iova_page) {
+    if (auto it = iommu_maps.find(context.raw()); it != iommu_maps.end()) {
+      it->second.erase(iova_page.raw);
+    }
+  }
+
+  IoSyncToken io_block(SlotIdx<DeviceCtxTag> context) {
+    iommu_blocked[context.raw()] = true;
+    return IoSyncToken{1};
+  }
+
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{2}; }
+
+  SyncStatus sync_status(IoSyncToken) const noexcept {
+    if (fail_io_sync) return SyncStatus::Failed;
+    if (pending_io_sync) return SyncStatus::Pending;
+    return SyncStatus::Done;
+  }
+
+  qstd::Optional<IoFault> io_next_fault() {
+    if (io_faults.empty()) {
+      return qstd::nullopt;
+    }
+    IoFault f = io_faults.front();
+    io_faults.pop_front();
+    return f;
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Thread frames & register images
+  // -------------------------------------------------------------------------
+  void thread_init(SlotIdx<ThreadTag> thread, UserPtr pc, UserPtr sp, u64 arg) {
+    std::vector<u8> img(160, 0u);
+    write_le64(img, 5, arg);
+    write_le64(img, 15, pc.raw());
+    write_le64(img, 16, sp.raw());
+    write_le64(img, 17, 0x202ull);
+    frames[{thread.raw(), static_cast<u8>(StateFlavor::General)}] = std::move(img);
+    frames[{thread.raw(), static_cast<u8>(StateFlavor::Float)}] = std::vector<u8>(656, 0u);
+  }
+
+  void thread_set_tls(SlotIdx<ThreadTag> thread,
+                      qstd::Optional<UserPtr> tls0,
+                      qstd::Optional<UserPtr> tls1) {
+    auto it = frames.find({thread.raw(), static_cast<u8>(StateFlavor::General)});
+    if (it != frames.end()) {
+      write_le64(it->second, 18, tls0 ? tls0->raw() : 0ull);
+      write_le64(it->second, 19, tls1 ? tls1->raw() : 0ull);
+    }
+  }
+
+  void thread_discard(SlotIdx<ThreadTag> thread) {
+    frames.erase({thread.raw(), static_cast<u8>(StateFlavor::General)});
+    frames.erase({thread.raw(), static_cast<u8>(StateFlavor::Float)});
+  }
+
+  usize state_len(StateFlavor flavor) const noexcept {
+    return (flavor == StateFlavor::General) ? 160u : 656u;
+  }
+
+  usize state_read(SlotIdx<ThreadTag> thread, StateFlavor flavor, qstd::Span<u8> out) noexcept {
+    const usize n = state_len(flavor);
+    auto it = frames.find({thread.raw(), static_cast<u8>(flavor)});
+    if (it != frames.end()) {
+      for (usize i = 0; i < n; ++i) {
+        out[i] = it->second[i];
+      }
+    } else {
+      for (usize i = 0; i < n; ++i) {
+        out[i] = 0u;
+      }
+    }
+    return n;
+  }
+
+  qstd::Expected<void, ValidationError> state_write(
+      SlotIdx<ThreadTag> thread, StateFlavor flavor, qstd::Span<const u8> image) {
+    if (image.size() < state_len(flavor)) {
+      return qstd::Unexpected{ValidationError::InvalidRange};
+    }
+    std::vector<u8> img(image.begin(), image.end());
+    if (flavor == StateFlavor::General) {
+      const u64 rip = read_le64(img, 15);
+      const u64 rsp = read_le64(img, 16);
+      const u64 rflags = read_le64(img, 17);
+      const u64 tls0 = read_le64(img, 18);
+      const u64 tls1 = read_le64(img, 19);
+      if (rip == 0 || rip >= kUserVaLimit || rsp >= kUserVaLimit || tls0 >= kUserVaLimit ||
+          tls1 >= kUserVaLimit) {
+        return qstd::Unexpected{ValidationError::InvalidRange};
+      }
+      constexpr u64 kChoosable =
+          0x1ull | 0x4ull | 0x10ull | 0x40ull | 0x80ull | 0x100ull | 0x400ull | 0x800ull |
+          (u64{1} << 18u) | (u64{1} << 21u);
+      write_le64(img, 17, (rflags & kChoosable) | 0x200ull | 0x2ull);
+    }
+    frames[{thread.raw(), static_cast<u8>(flavor)}] = std::move(img);
+    return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // HwDevice: Time, cross-CPU notify, debug mark
+  // -------------------------------------------------------------------------
+  Instant now() const noexcept { return Instant{now_ns}; }
+
+  void set_timer(CpuId cpu, qstd::Optional<Instant> at) noexcept {
+    if (cpu.index() < timers.size()) {
+      timers[cpu.index()] = at;
+    }
+  }
+
+  void notify(CpuId cpu) {
+    ++notified;
+    kicks.push_back(cpu.raw);
+  }
+
+  void debug_mark(u64 a, u64 b) { marks.push_back(DebugMark{a, b}); }
+
+ private:
+  bool is_granule_aligned(u64 addr) const noexcept {
+    return (addr & (granule_bytes(granule) - 1u)) == 0;
+  }
+
+  void record_violation() noexcept {
+    ++violation_count;
+    if (trap_on_violation) {
+      __builtin_trap();
+    }
+  }
+
+  static void write_le64(std::vector<u8>& buf, usize word, u64 v) noexcept {
+    const usize base = word * 8;
+    for (usize i = 0; i < 8; ++i) {
+      buf[base + i] = static_cast<u8>((v >> (i * 8u)) & 0xFFu);
+    }
+  }
+
+  static u64 read_le64(const std::vector<u8>& buf, usize word) noexcept {
+    const usize base = word * 8;
+    u64 v = 0;
+    for (usize i = 0; i < 8; ++i) {
+      v |= static_cast<u64>(buf[base + i]) << (i * 8u);
+    }
+    return v;
+  }
+};
+
+static_assert(HwDevice<SimHw>, "SimHw must satisfy quark::core::HwDevice");
+
+}  // namespace quark::sim
