@@ -29,12 +29,12 @@ struct FrameAllocated {
   u16 map_refs{0};
   u16 dma_loans{0};
   u16 sharers{0};
-  qstd::Optional<SlotIdx<DrainTag>> pending_drain{};
+  qstd::Optional<FlushEpoch> pending_flush{};
   constexpr bool operator==(const FrameAllocated&) const noexcept = default;
 };
 
 struct FrameDraining {
-  SlotIdx<DrainTag> pending_drain;
+  FlushEpoch flush_epoch{0};
   constexpr bool operator==(const FrameDraining&) const noexcept = default;
 };
 
@@ -56,6 +56,7 @@ class FrameTable {
       : frames_(qstd::exchange(other.frames_, qstd::Span<FrameView>{})),
         free_head_(qstd::exchange(other.free_head_, qstd::nullopt)),
         free_count_(qstd::exchange(other.free_count_, 0u)),
+        draining_count_(qstd::exchange(other.draining_count_, 0u)),
         granule_(other.granule_) {}
 
   constexpr FrameTable& operator=(FrameTable&& other) noexcept {
@@ -63,6 +64,7 @@ class FrameTable {
       frames_ = qstd::exchange(other.frames_, qstd::Span<FrameView>{});
       free_head_ = qstd::exchange(other.free_head_, qstd::nullopt);
       free_count_ = qstd::exchange(other.free_count_, 0u);
+      draining_count_ = qstd::exchange(other.draining_count_, 0u);
       granule_ = other.granule_;
     }
     return *this;
@@ -94,6 +96,7 @@ class FrameTable {
 
   constexpr usize capacity() const noexcept { return frames_.size(); }
   constexpr u32 free_count() const noexcept { return free_count_; }
+  constexpr u32 draining_count() const noexcept { return draining_count_; }
   constexpr qstd::Optional<SlotIdx<FrameTag>> free_head() const noexcept { return free_head_; }
   constexpr Granule granule() const noexcept { return granule_; }
   constexpr qstd::Span<const FrameView> frames() const noexcept { return frames_; }
@@ -127,15 +130,27 @@ class FrameTable {
     return frames_[i];
   }
 
+  /// Records a pending TLB flush epoch on an allocated frame (keeping the latest epoch).
+  constexpr void record_pending_flush(SlotIdx<FrameTag> idx, FlushEpoch ep) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return;
+    if (auto* a = frames_[i].get_if<FrameAllocated>()) {
+      if (!a->pending_flush || ep.raw > a->pending_flush->raw) {
+        a->pending_flush = ep;
+      }
+    }
+  }
+
   /// Transitions an allocated frame with zero refs into `FrameDraining`.
-  constexpr bool begin_drain(SlotIdx<FrameTag> idx, SlotIdx<DrainTag> drain) noexcept {
+  constexpr bool begin_drain(SlotIdx<FrameTag> idx, FlushEpoch ep) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return false;
     auto* a = frames_[i].get_if<FrameAllocated>();
     if (a == nullptr || a->sharers != 0 || a->dma_loans != 0 || a->map_refs != 0) {
       return false;
     }
-    frames_[i] = FrameDraining{drain};
+    frames_[i] = FrameDraining{ep};
+    ++draining_count_;
     return true;
   }
 
@@ -148,19 +163,28 @@ class FrameTable {
     frames_[i] = FrameFree{free_head_};
     free_head_ = idx;
     ++free_count_;
+    if (draining_count_ > 0) --draining_count_;
     return true;
   }
 
-  /// Decrements sharers; if this was the last reference (sharers==1, dma_loans==0, map_refs==0),
-  /// transitions the frame into `FrameDraining{drain}` instead of returning it to the free list.
-  constexpr void dec_sharer_or_drain(SlotIdx<FrameTag> idx, SlotIdx<DrainTag> drain) noexcept {
+  /// Decrements sharers; if this was the last reference (sharers==1, dma_loans==0, map_refs==0)
+  /// and `drain_epoch` is set, transitions into `FrameDraining{*drain_epoch}` instead of freeing.
+  constexpr void dec_sharer_or_drain(
+      SlotIdx<FrameTag> idx, qstd::Optional<FlushEpoch> drain_epoch) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return;
     auto* a = frames_[i].get_if<FrameAllocated>();
     if (a == nullptr) return;
     const u16 next_sharers = (a->sharers > 0) ? static_cast<u16>(a->sharers - 1u) : u16{0};
     if (next_sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
-      frames_[i] = FrameDraining{drain};
+      if (drain_epoch) {
+        frames_[i] = FrameDraining{*drain_epoch};
+        ++draining_count_;
+      } else {
+        frames_[i] = FrameFree{free_head_};
+        free_head_ = idx;
+        ++free_count_;
+      }
     } else {
       a->sharers = next_sharers;
     }
@@ -247,16 +271,19 @@ class FrameTable {
   /// Verifies freelist acyclicity, exact free count, and allocated ref invariants.
   constexpr bool check_invariants() const noexcept {
     u32 free_slots = 0;
+    u32 draining_slots = 0;
     for (usize i = 0; i < frames_.size(); ++i) {
       if (frames_[i].holds<FrameFree>()) {
         ++free_slots;
+      } else if (frames_[i].holds<FrameDraining>()) {
+        ++draining_slots;
       } else if (const auto* a = frames_[i].get_if<FrameAllocated>()) {
         if (a->sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
           return false;
         }
       }
     }
-    if (free_slots != free_count_) {
+    if (free_slots != free_count_ || draining_slots != draining_count_) {
       return false;
     }
     u32 walked = 0;
@@ -289,6 +316,7 @@ class FrameTable {
   qstd::Span<FrameView> frames_{};
   qstd::Optional<SlotIdx<FrameTag>> free_head_{};
   u32 free_count_{0};
+  u32 draining_count_{0};
   Granule granule_{Granule::K4};
 };
 

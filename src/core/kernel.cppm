@@ -154,7 +154,7 @@ class Kernel {
     qstd::visit(
         qstd::Overloaded{
             [&](const EntrySyscall& sc) noexcept { handle_syscall(hw, cpu, sc.number, sc.args); },
-            [&](const EntryTimer&) noexcept {},
+            [&](const EntryTimer&) noexcept { process_expired_deadlines(hw); },
             [&](const EntryCrossCpu&) noexcept {},
             [&](const EntryFault&) noexcept {
               if (auto cur = current_[cpu.index()]) {
@@ -167,10 +167,13 @@ class Kernel {
         event);
 
     if (halted_) {
+      hw.set_timer(cpu, qstd::nullopt);
       return ExitHalt{*halted_};
     }
 
-    return schedule_cpu(hw, cpu);
+    const Exit ex = schedule_cpu(hw, cpu);
+    arm_cpu_timer(hw, cpu);
+    return ex;
   }
 
   constexpr qstd::Optional<Completion> last_completion(GenId<ThreadTag> tid) const noexcept {
@@ -297,12 +300,102 @@ class Kernel {
             }
           }
         }
+        for (usize j = 0; j < arenas_.endpoints.high_water(); ++j) {
+          auto eidx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ep = arenas_.endpoints.get_idx(eidx); ep != nullptr && ep->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.calls.high_water(); ++j) {
+          auto cidx = *SlotIdx<CallTag>::from_raw(static_cast<u32>(j));
+          if (const auto* c = arenas_.calls.get_idx(cidx); c != nullptr && c->caller_domain.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.signals.high_water(); ++j) {
+          auto sidx = *SlotIdx<SignalTag>::from_raw(static_cast<u32>(j));
+          if (const auto* s = arenas_.signals.get_idx(sidx); s != nullptr && s->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.waitsets.high_water(); ++j) {
+          auto widx = *SlotIdx<WaitSetTag>::from_raw(static_cast<u32>(j));
+          if (const auto* w = arenas_.waitsets.get_idx(widx); w != nullptr && w->owner.idx == didx) {
+            ++actual_objects;
+          }
+        }
+        for (usize j = 0; j < arenas_.regs.high_water(); ++j) {
+          auto ridx = *SlotIdx<RegTag>::from_raw(static_cast<u32>(j));
+          if (const auto* rg = arenas_.regs.get_idx(ridx)) {
+            if (const auto* w = arenas_.waitsets.get_idx(rg->waitset);
+                w != nullptr && w->owner.idx == didx) {
+              ++actual_objects;
+            }
+          }
+        }
         if (dom->budget.frames.is_bounded() && actual_frames != dom->budget.frames.used().raw) {
           return qstd::Unexpected{InvariantError::QuotaMismatch};
         }
         if (dom->budget.objects.is_bounded() && actual_objects != dom->budget.objects.used().raw) {
           return qstd::Unexpected{InvariantError::QuotaMismatch};
         }
+      }
+    }
+    // Verify EndpointRecord queued call list integrity
+    for (usize i = 0; i < arenas_.endpoints.high_water(); ++i) {
+      auto eidx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(i));
+      const auto* ep = arenas_.endpoints.get_idx(eidx);
+      if (ep == nullptr) continue;
+      u32 count = 0;
+      auto cur = ep->queue_head;
+      while (cur) {
+        if (count > arenas_.calls.capacity()) {
+          return qstd::Unexpected{InvariantError::EndpointQueueMalformed};
+        }
+        const auto* c = arenas_.calls.get_idx(*cur);
+        if (c == nullptr || c->endpoint.idx != eidx) {
+          return qstd::Unexpected{InvariantError::EndpointQueueMalformed};
+        }
+        ++count;
+        cur = c->on_endpoint.next;
+      }
+      if (count != ep->queued) {
+        return qstd::Unexpected{InvariantError::EndpointQueueMalformed};
+      }
+    }
+    // Verify WaitSetRecord registration and ready list integrity
+    for (usize i = 0; i < arenas_.waitsets.high_water(); ++i) {
+      auto widx = *SlotIdx<WaitSetTag>::from_raw(static_cast<u32>(i));
+      const auto* ws = arenas_.waitsets.get_idx(widx);
+      if (ws == nullptr) continue;
+      u32 rcount = 0;
+      auto cur = ws->regs_head;
+      while (cur) {
+        if (rcount > arenas_.regs.capacity()) {
+          return qstd::Unexpected{InvariantError::WaitSetMalformed};
+        }
+        const auto* r = arenas_.regs.get_idx(*cur);
+        if (r == nullptr || r->waitset != widx) {
+          return qstd::Unexpected{InvariantError::WaitSetMalformed};
+        }
+        ++rcount;
+        cur = r->next_reg;
+      }
+      if (rcount != ws->registrations) {
+        return qstd::Unexpected{InvariantError::WaitSetMalformed};
+      }
+      u32 ready_walk = 0;
+      auto rcur = ws->ready_head;
+      while (rcur) {
+        if (ready_walk > arenas_.regs.capacity()) {
+          return qstd::Unexpected{InvariantError::WaitSetMalformed};
+        }
+        const auto* r = arenas_.regs.get_idx(*rcur);
+        if (r == nullptr || r->waitset != widx || !r->ready) {
+          return qstd::Unexpected{InvariantError::WaitSetMalformed};
+        }
+        ++ready_walk;
+        rcur = r->ready->next;
       }
     }
     // Verify running CPU pointers match ThreadActive(ExecRunning(cpu))
@@ -318,6 +411,84 @@ class Kernel {
         }
       }
     }
+    // Verify owned_waits entries on every live thread point to live AddrRecs owned by that thread
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto tid = arenas_.threads.gen_id(tidx);
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (!tid || t == nullptr) continue;
+      for (usize k = 0; k < 4; ++k) {
+        if (t->prio.owned_waits[k]) {
+          const auto* ar = arenas_.addr_recs.get_idx(*t->prio.owned_waits[k]);
+          if (ar == nullptr || ar->owner_thread != *tid) {
+            return qstd::Unexpected{InvariantError::OwnedWaitMismatch};
+          }
+        }
+      }
+    }
+    // Recompute handle_refs for Memory, Endpoint, Signal, WaitSet across all live & reserved caps
+    auto count_cap_refs = [&](auto pred) noexcept -> u32 {
+      u32 count = 0;
+      for (usize di = 0; di < arenas_.domains.high_water(); ++di) {
+        auto didx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(di));
+        const auto* d = arenas_.domains.get_idx(didx);
+        if (d == nullptr || d->phase != DomainPhase::Alive) continue;
+        auto cur = d->cap_table.head;
+        while (cur) {
+          const auto* ch = arenas_.cap_chunks.get_idx(*cur);
+          if (ch == nullptr) break;
+          for (usize s = 0; s < kCapChunkSlots; ++s) {
+            if (const auto* lv = ch->slots[s].get_if<CapSlotLive>()) {
+              if (pred(lv->cap)) ++count;
+            } else if (const auto* rs = ch->slots[s].get_if<CapSlotReserved>()) {
+              if (pred(rs->cap)) ++count;
+            }
+          }
+          cur = ch->next;
+        }
+      }
+      return count;
+    };
+    for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
+      auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
+      if (const auto* m = arenas_.memories.get_idx(idx)) {
+        const u32 actual = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* mc = cap.get_if<MemoryCap>();
+          return mc != nullptr && mc->id.idx == idx;
+        });
+        if (actual != m->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
+    for (usize i = 0; i < arenas_.endpoints.high_water(); ++i) {
+      auto idx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(i));
+      if (const auto* ep = arenas_.endpoints.get_idx(idx)) {
+        const u32 actual = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* ec = cap.get_if<EndpointCap>();
+          return ec != nullptr && ec->id.idx == idx;
+        });
+        if (actual != ep->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
+    for (usize i = 0; i < arenas_.signals.high_water(); ++i) {
+      auto idx = *SlotIdx<SignalTag>::from_raw(static_cast<u32>(i));
+      if (const auto* sg = arenas_.signals.get_idx(idx)) {
+        const u32 actual = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* sc = cap.get_if<SignalCap>();
+          return sc != nullptr && sc->id.idx == idx;
+        });
+        if (actual != sg->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
+    for (usize i = 0; i < arenas_.waitsets.high_water(); ++i) {
+      auto idx = *SlotIdx<WaitSetTag>::from_raw(static_cast<u32>(i));
+      if (const auto* ws = arenas_.waitsets.get_idx(idx)) {
+        const u32 actual = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* wc = cap.get_if<WaitSetCap>();
+          return wc != nullptr && wc->id.idx == idx;
+        });
+        if (actual != ws->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
     return {};
   }
 
@@ -328,6 +499,30 @@ class Kernel {
   // -------------------------------------------------------------------------
   // Capability & Quota helpers
   // -------------------------------------------------------------------------
+  void inc_cap_handle_ref(const Capability& cap) noexcept {
+    if (const auto* mc = cap.get_if<MemoryCap>()) {
+      if (auto* m = arenas_.memories.get_idx_mut(mc->id.idx)) ++m->handle_refs;
+    } else if (const auto* ec = cap.get_if<EndpointCap>()) {
+      if (auto* e = arenas_.endpoints.get_idx_mut(ec->id.idx)) ++e->handle_refs;
+    } else if (const auto* sc = cap.get_if<SignalCap>()) {
+      if (auto* s = arenas_.signals.get_idx_mut(sc->id.idx)) ++s->handle_refs;
+    } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
+      if (auto* w = arenas_.waitsets.get_idx_mut(wc->id.idx)) ++w->handle_refs;
+    }
+  }
+
+  void dec_cap_handle_ref(const Capability& cap) noexcept {
+    if (const auto* mc = cap.get_if<MemoryCap>()) {
+      if (auto* m = arenas_.memories.get_idx_mut(mc->id.idx); m && m->handle_refs > 0) --m->handle_refs;
+    } else if (const auto* ec = cap.get_if<EndpointCap>()) {
+      if (auto* e = arenas_.endpoints.get_idx_mut(ec->id.idx); e && e->handle_refs > 0) --e->handle_refs;
+    } else if (const auto* sc = cap.get_if<SignalCap>()) {
+      if (auto* s = arenas_.signals.get_idx_mut(sc->id.idx); s && s->handle_refs > 0) --s->handle_refs;
+    } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
+      if (auto* w = arenas_.waitsets.get_idx_mut(wc->id.idx); w && w->handle_refs > 0) --w->handle_refs;
+    }
+  }
+
   qstd::Expected<HandleId, SyscallError> cap_insert(
       SlotIdx<DomainTag> dom_idx, Capability cap) noexcept {
     auto* dom = arenas_.domains.get_idx_mut(dom_idx);
@@ -337,12 +532,21 @@ class Kernel {
     auto h = cap_table_insert(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, cap);
     if (!h) return qstd::Unexpected{SyscallError{h.error()}};
     ++dom->live_caps;
-    if (const auto* mc = cap.get_if<MemoryCap>()) {
-      if (auto* m = arenas_.memories.get_idx_mut(mc->id.idx)) {
-        ++m->handle_refs;
-      }
-    }
+    inc_cap_handle_ref(cap);
     return *h;
+  }
+
+  /// Removes a handle and adjusts refcounts WITHOUT triggering destroy/close side-effects.
+  /// Used for moves, reply token consumption, and rollback paths.
+  qstd::Expected<Capability, SyscallError> cap_take(
+      SlotIdx<DomainTag> dom_idx, HandleId h) noexcept {
+    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
+    if (dom == nullptr) return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    auto removed = cap_table_remove(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, h);
+    if (!removed) return qstd::Unexpected{removed.error()};
+    if (dom->live_caps > 0) --dom->live_caps;
+    dec_cap_handle_ref(*removed);
+    return *removed;
   }
 
   qstd::Expected<Capability, SyscallError> cap_lookup(
@@ -418,6 +622,56 @@ class Kernel {
     return ResolvedCap<SchedTag, SchedRights>{c->id, c->rights};
   }
 
+  struct ResolvedEndpoint {
+    GenId<EndpointTag> id;
+    EndpointRights rights;
+    Badge badge;
+  };
+
+  qstd::Expected<ResolvedEndpoint, SyscallError> resolve_endpoint(
+      SlotIdx<DomainTag> dom_idx, HandleId h, EndpointRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<EndpointCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.endpoints.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedEndpoint{c->id, c->rights, c->badge};
+  }
+
+  qstd::Expected<ResolvedCap<CallTag, ReplyRights>, SyscallError> resolve_reply(
+      SlotIdx<DomainTag> dom_idx, HandleId h, ReplyRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<ReplyCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.calls.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<CallTag, ReplyRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<SignalTag, SignalRights>, SyscallError> resolve_signal(
+      SlotIdx<DomainTag> dom_idx, HandleId h, SignalRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<SignalCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.signals.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<SignalTag, SignalRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<WaitSetTag, WaitSetRights>, SyscallError> resolve_waitset(
+      SlotIdx<DomainTag> dom_idx, HandleId h, WaitSetRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<WaitSetCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.waitsets.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<WaitSetTag, WaitSetRights>{c->id, c->rights};
+  }
+
   static constexpr MemoryRights memory_rights_for(PageProt max_prot) noexcept {
     MemoryRights r = MemoryRights(MemoryRight::Copy) |
                      MemoryRights(MemoryRight::Read) |
@@ -460,16 +714,36 @@ class Kernel {
 
   template <HwDevice H>
   void sweep_draining_frames(const H& hw) noexcept {
+    if (arenas_.frames.draining_count() == 0) return;
     for (usize i = 0; i < arenas_.frames.capacity(); ++i) {
       auto fidx = *SlotIdx<FrameTag>::from_raw(static_cast<u32>(i));
       auto view = arenas_.frames.get(fidx);
       if (!view) continue;
       if (const auto* dr = view->get_if<FrameDraining>()) {
-        if (hw.flush_status(FlushEpoch{static_cast<u64>(dr->pending_drain.raw())}) == SyncStatus::Done) {
+        if (hw.flush_status(dr->flush_epoch) == SyncStatus::Done) {
           (void)arenas_.frames.finish_drain(fidx);
+          if (arenas_.frames.draining_count() == 0) return;
         }
       }
     }
+  }
+
+  template <HwDevice H>
+  void arm_cpu_timer(H& hw, CpuId cpu) const noexcept {
+    qstd::Optional<Instant> earliest{};
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (t == nullptr) continue;
+      const auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr) continue;
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr || !blk->deadline) continue;
+      if (!earliest || *blk->deadline < *earliest) {
+        earliest = *blk->deadline;
+      }
+    }
+    hw.set_timer(cpu, earliest);
   }
 
   qstd::Expected<void, SyscallError> charge_objects(SlotIdx<DomainTag> dom_idx, u32 count) noexcept {
@@ -528,17 +802,11 @@ class Kernel {
 
   template <HwDevice H>
   void release_memory_if_unreferenced(
-      const H& hw,
-      SlotIdx<MemoryTag> mem_idx,
-      qstd::Optional<FlushEpoch> pending_flush = qstd::nullopt) noexcept {
+      const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
     auto* m = arenas_.memories.get_idx_mut(mem_idx);
     if (m == nullptr || m->handle_refs > 0 || m->map_refs > 0) return;
     const auto owner = m->owner;
     const u32 pages = m->page_count.raw();
-    qstd::Optional<SlotIdx<DrainTag>> drain_tag{};
-    if (pending_flush && hw.flush_status(*pending_flush) == SyncStatus::Pending) {
-      drain_tag = SlotIdx<DrainTag>::from_raw(static_cast<u32>(pending_flush->raw));
-    }
     auto cur = m->pages_head;
     while (cur) {
       const SlotIdx<PageChunkTag> cid = *cur;
@@ -547,11 +815,16 @@ class Kernel {
         next = chunk->next;
         for (usize i = 0; i < kPageChunkEntries; ++i) {
           if (chunk->entries[i].frame) {
-            if (drain_tag) {
-              arenas_.frames.dec_sharer_or_drain(*chunk->entries[i].frame, *drain_tag);
-            } else {
-              arenas_.frames.dec_sharer(*chunk->entries[i].frame);
+            const SlotIdx<FrameTag> fidx = *chunk->entries[i].frame;
+            qstd::Optional<FlushEpoch> drain_ep{};
+            if (auto view = arenas_.frames.get(fidx)) {
+              if (const auto* a = view->get_if<FrameAllocated>();
+                  a != nullptr && a->pending_flush &&
+                  hw.flush_status(*a->pending_flush) == SyncStatus::Pending) {
+                drain_ep = *a->pending_flush;
+              }
             }
+            arenas_.frames.dec_sharer_or_drain(fidx, drain_ep);
           }
         }
       }
@@ -568,17 +841,25 @@ class Kernel {
   // -------------------------------------------------------------------------
   template <HwDevice H>
   qstd::Expected<void, SyscallError> sys_cap_close_one(
-      const H& hw, SlotIdx<DomainTag> dom_idx, HandleId h) noexcept {
-    auto* dom = arenas_.domains.get_idx_mut(dom_idx);
-    if (dom == nullptr) return qstd::Unexpected{SyscallError{StateError::PeerDead}};
-    auto removed = cap_table_remove(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, h);
+      H& hw, SlotIdx<DomainTag> dom_idx, HandleId h) noexcept {
+    auto removed = cap_take(dom_idx, h);
     if (!removed) return qstd::Unexpected{removed.error()};
-    if (dom->live_caps > 0) --dom->live_caps;
     if (const auto* mc = removed->get_if<MemoryCap>()) {
-      if (auto* m = arenas_.memories.get_idx_mut(mc->id.idx)) {
-        if (m->handle_refs > 0) --m->handle_refs;
-      }
       release_memory_if_unreferenced(hw, mc->id.idx);
+    } else if (const auto* rc = removed->get_if<ReplyCap>()) {
+      close_reply_token(rc->id);
+    } else if (const auto* ec = removed->get_if<EndpointCap>()) {
+      if (const auto* ep = arenas_.endpoints.get_idx(ec->id.idx); ep && ep->handle_refs == 0) {
+        destroy_endpoint(hw, ec->id.idx);
+      }
+    } else if (const auto* sc = removed->get_if<SignalCap>()) {
+      if (const auto* sg = arenas_.signals.get_idx(sc->id.idx); sg && sg->handle_refs == 0) {
+        destroy_signal(hw, sc->id.idx);
+      }
+    } else if (const auto* wc = removed->get_if<WaitSetCap>()) {
+      if (const auto* ws = arenas_.waitsets.get_idx(wc->id.idx); ws && ws->handle_refs == 0) {
+        destroy_waitset(hw, wc->id.idx);
+      }
     }
     return {};
   }
@@ -956,19 +1237,917 @@ class Kernel {
 
     for (u32 i = 0; i < pages.raw(); ++i) {
       hw.unmap(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran});
+    }
+    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+    for (u32 i = 0; i < pages.raw(); ++i) {
       if (auto pf = mem_get_frame(mem_idx, backing_page.raw + i)) {
+        arenas_.frames.record_pending_flush(*pf, ep);
         arenas_.frames.dec_map_ref(*pf);
       }
     }
-    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
     range_remove_entry(rstore, rres->id.idx, RangeEntryMapping{map_idx});
     arenas_.mappings.release(map_idx);
     refund_objects(reg_copy.owner.idx, 1u);
     if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
       if (m->map_refs > 0) --m->map_refs;
     }
-    release_memory_if_unreferenced(hw, mem_idx, ep);
+    release_memory_if_unreferenced(hw, mem_idx);
     return {};
+  }
+
+  // -------------------------------------------------------------------------
+  // IPC, Signal, WaitSet, AddrWait & Priority Inheritance Helpers
+  // -------------------------------------------------------------------------
+  static constexpr u32 kMaxPiDepth = 4;
+
+  void wake_thread_with_completion(GenId<ThreadTag> tid, Completion comp) noexcept {
+    auto t = arenas_.threads.get_mut(tid);
+    if (!t) return;
+    (*t)->last_completion = comp;
+    if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {
+      if (act->exec.holds<ExecBlocked>()) {
+        act->exec = ExecReady{(*t)->prio.effective()};
+        act->arrival = now_;
+        KernelThreadStore ts{&arenas_};
+        rq_sync(rq_, ts, tid.idx);
+      }
+    }
+  }
+
+  template <HwDevice H>
+  qstd::Expected<MsgBlock, SyscallError> read_msg_block(
+      const H& hw, SlotIdx<DomainTag> dom_idx, UserPtr ptr) const noexcept {
+    qstd::Array<u8, MsgBlock::kSize> buf{};
+    if (!hw.read_user(dom_idx, ptr, buf)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    const MsgBlock msg = MsgBlock::from_bytes(buf);
+    if (msg.data_len > kMsgDataLen || msg.cap_count > kMaxMsgCaps) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    if ((msg.flags & static_cast<u8>(~kMsgFlagMoveCapMask)) != 0 || msg.pad != 0) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidFlags}};
+    }
+    return msg;
+  }
+
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> write_msg_block(
+      H& hw, SlotIdx<DomainTag> dom_idx, UserPtr ptr, const MsgBlock& msg) noexcept {
+    const auto bytes = msg.to_bytes();
+    if (!hw.write_user(dom_idx, ptr, bytes)) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    return {};
+  }
+
+  static constexpr qstd::Expected<void, SyscallError> check_distinct_moves(
+      const MsgBlock& msg) noexcept {
+    for (u8 i = 0; i < msg.cap_count; ++i) {
+      if ((msg.flags & static_cast<u8>(1u << i)) == 0) continue;
+      for (u8 j = 0; j < msg.cap_count; ++j) {
+        if (j == i) continue;
+        if (msg.caps[j] == msg.caps[i]) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidFlags}};
+        }
+      }
+    }
+    return {};
+  }
+
+  void endpoint_enqueue_call(SlotIdx<EndpointTag> ep_idx, SlotIdx<CallTag> call_idx) noexcept {
+    qstd::Optional<SlotIdx<CallTag>> old_tail{};
+    if (const auto* ep = arenas_.endpoints.get_idx(ep_idx)) old_tail = ep->queue_tail;
+    if (auto* c = arenas_.calls.get_idx_mut(call_idx)) {
+      c->on_endpoint = Links<CallTag>{old_tail, qstd::nullopt};
+    }
+    if (old_tail) {
+      if (auto* t = arenas_.calls.get_idx_mut(*old_tail)) t->on_endpoint.next = call_idx;
+    } else if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      ep->queue_head = call_idx;
+    }
+    if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      ep->queue_tail = call_idx;
+      ++ep->queued;
+    }
+  }
+
+  void endpoint_requeue_front(SlotIdx<EndpointTag> ep_idx, SlotIdx<CallTag> call_idx) noexcept {
+    qstd::Optional<SlotIdx<CallTag>> old_head{};
+    if (const auto* ep = arenas_.endpoints.get_idx(ep_idx)) old_head = ep->queue_head;
+    if (auto* c = arenas_.calls.get_idx_mut(call_idx)) {
+      c->on_endpoint = Links<CallTag>{qstd::nullopt, old_head};
+    }
+    if (old_head) {
+      if (auto* h = arenas_.calls.get_idx_mut(*old_head)) h->on_endpoint.prev = call_idx;
+    } else if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      ep->queue_tail = call_idx;
+    }
+    if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      ep->queue_head = call_idx;
+      ++ep->queued;
+    }
+  }
+
+  qstd::Optional<SlotIdx<CallTag>> endpoint_dequeue_call(SlotIdx<EndpointTag> ep_idx) noexcept {
+    auto* ep = arenas_.endpoints.get_idx_mut(ep_idx);
+    if (ep == nullptr || !ep->queue_head) return qstd::nullopt;
+    const SlotIdx<CallTag> head = *ep->queue_head;
+    qstd::Optional<SlotIdx<CallTag>> next{};
+    if (auto* c = arenas_.calls.get_idx_mut(head)) {
+      next = c->on_endpoint.next;
+      c->on_endpoint = Links<CallTag>::empty();
+    }
+    if (next) {
+      if (auto* n = arenas_.calls.get_idx_mut(*next)) n->on_endpoint.prev.reset();
+    } else {
+      ep->queue_tail.reset();
+    }
+    ep->queue_head = next;
+    if (ep->queued > 0) --ep->queued;
+    return head;
+  }
+
+  void endpoint_unlink_queued_call(SlotIdx<EndpointTag> ep_idx, SlotIdx<CallTag> call_idx) noexcept {
+    const auto* ep = arenas_.endpoints.get_idx(ep_idx);
+    const auto* c = arenas_.calls.get_idx(call_idx);
+    if (ep == nullptr || c == nullptr) return;
+    const auto links = c->on_endpoint;
+    if (!links.prev && !links.next && ep->queue_head != call_idx) return;
+    if (links.prev) {
+      if (auto* p = arenas_.calls.get_idx_mut(*links.prev)) p->on_endpoint.next = links.next;
+    } else if (auto* epm = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      epm->queue_head = links.next;
+    }
+    if (links.next) {
+      if (auto* n = arenas_.calls.get_idx_mut(*links.next)) n->on_endpoint.prev = links.prev;
+    } else if (auto* epm = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      epm->queue_tail = links.prev;
+    }
+    if (auto* epm = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      if (epm->queued > 0) --epm->queued;
+    }
+    if (auto* cm = arenas_.calls.get_idx_mut(call_idx)) {
+      cm->on_endpoint = Links<CallTag>::empty();
+    }
+  }
+
+  void endpoint_link_serving(SlotIdx<EndpointTag> ep_idx, SlotIdx<CallTag> call_idx) noexcept {
+    qstd::Optional<SlotIdx<CallTag>> old_head{};
+    if (const auto* ep = arenas_.endpoints.get_idx(ep_idx)) old_head = ep->serving_head;
+    if (auto* c = arenas_.calls.get_idx_mut(call_idx)) {
+      c->on_endpoint = Links<CallTag>{qstd::nullopt, old_head};
+    }
+    if (old_head) {
+      if (auto* h = arenas_.calls.get_idx_mut(*old_head)) h->on_endpoint.prev = call_idx;
+    }
+    if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) ep->serving_head = call_idx;
+  }
+
+  void endpoint_unlink_serving(SlotIdx<EndpointTag> ep_idx, SlotIdx<CallTag> call_idx) noexcept {
+    const auto* c = arenas_.calls.get_idx(call_idx);
+    if (c == nullptr) return;
+    const auto links = c->on_endpoint;
+    if (links.prev) {
+      if (auto* p = arenas_.calls.get_idx_mut(*links.prev)) p->on_endpoint.next = links.next;
+    } else if (auto* ep = arenas_.endpoints.get_idx_mut(ep_idx)) {
+      if (ep->serving_head == call_idx) ep->serving_head = links.next;
+    }
+    if (links.next) {
+      if (auto* n = arenas_.calls.get_idx_mut(*links.next)) n->on_endpoint.prev = links.prev;
+    }
+    if (auto* cm = arenas_.calls.get_idx_mut(call_idx)) {
+      cm->on_endpoint = Links<CallTag>::empty();
+    }
+  }
+
+  void close_reply_token(GenId<CallTag> call_id) noexcept {
+    auto call_res = arenas_.calls.get(call_id);
+    if (!call_res) return;
+    const CallRecord call = **call_res;
+    endpoint_unlink_serving(call.endpoint.idx, call_id.idx);
+    arenas_.calls.release(call_id.idx);
+    refund_objects(call.caller_domain.idx, 1u);
+    if (call.phase == CallPhaseKind::InProgress) {
+      wake_thread_with_completion(call.caller_thread, Completion{Status::PeerDead, 0, 0, 0});
+    }
+  }
+
+  struct DeliveredCall {
+    HandleId token;
+    u64 data_len;
+    u64 cap_count;
+  };
+
+  template <HwDevice H>
+  qstd::Expected<DeliveredCall, SyscallError> deliver_call_to_receiver(
+      H& hw,
+      GenId<EndpointTag> ep_id,
+      SlotIdx<CallTag> call_idx,
+      GenId<ThreadTag> server_tid,
+      GenId<DomainTag> server_dom,
+      UserPtr msg_ptr) noexcept {
+    auto call_gid = arenas_.calls.gen_id(call_idx);
+    const auto* call_ptr = arenas_.calls.get_idx(call_idx);
+    if (!call_gid || call_ptr == nullptr) {
+      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    }
+    const CallRecord call = *call_ptr;
+
+    MsgBlock msg{};
+    if (const auto* ct = arenas_.threads.get_idx(call.caller_thread.idx)) {
+      msg = ct->msg_slot;
+    }
+    msg.badge = call.badge.raw;
+
+    auto token_h = cap_insert(server_dom.idx, ReplyCap{*call_gid, ReplyRights::all()});
+    if (!token_h) return qstd::Unexpected{token_h.error()};
+
+    qstd::Array<qstd::Optional<HandleId>, kMaxMsgCaps> installed{};
+    auto rollback_server = [&]() noexcept {
+      (void)cap_take(server_dom.idx, *token_h);
+      for (usize j = 0; j < kMaxMsgCaps; ++j) {
+        if (installed[j]) (void)cap_take(server_dom.idx, *installed[j]);
+      }
+    };
+
+    u8 cap_count = 0;
+    for (usize i = 0; i < kMaxMsgCaps; ++i) {
+      if (!call.caps[i]) continue;
+      Capability cap_to_install{DomainCap{root_domain_, DomainRights::empty()}};
+      if (const auto* cp = call.caps[i]->get_if<CallCapCopied>()) {
+        cap_to_install = cp->cap;
+      } else if (const auto* mv = call.caps[i]->get_if<CallCapMoving>()) {
+        const auto* cd = arenas_.domains.get_idx(call.caller_domain.idx);
+        if (cd == nullptr) {
+          rollback_server();
+          return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+        }
+        auto peeked = cap_table_peek_reserved(cd->cap_table, arenas_.cap_chunks, arenas_.cap_dirs,
+                                              mv->handle, call_idx);
+        if (!peeked) {
+          rollback_server();
+          return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+        }
+        auto att = cap_attenuate_bits(*peeked, mv->mask);
+        cap_to_install = att ? *att : *peeked;
+      }
+      auto nh = cap_insert(server_dom.idx, cap_to_install);
+      if (!nh) {
+        rollback_server();
+        return qstd::Unexpected{nh.error()};
+      }
+      installed[i] = *nh;
+      msg.caps[i] = nh->raw();
+      msg.rights[i] = cap_rights_bits(cap_to_install);
+      ++cap_count;
+    }
+    msg.cap_count = cap_count;
+    msg.flags = 0u;
+
+    if (auto wr = write_msg_block(hw, server_dom.idx, msg_ptr, msg); !wr) {
+      rollback_server();
+      return qstd::Unexpected{wr.error()};
+    }
+
+    // Commit moving caps in caller domain now that delivery succeeded
+    for (usize i = 0; i < kMaxMsgCaps; ++i) {
+      if (call.caps[i]) {
+        if (const auto* mv = call.caps[i]->get_if<CallCapMoving>()) {
+          if (auto* cd = arenas_.domains.get_idx_mut(call.caller_domain.idx)) {
+            if (auto committed = cap_table_commit_reserved(
+                    cd->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, mv->handle, call_idx)) {
+              if (cd->live_caps > 0) --cd->live_caps;
+              dec_cap_handle_ref(*committed);
+            }
+          }
+        }
+      }
+    }
+
+    if (auto* cm = arenas_.calls.get_idx_mut(call_idx)) {
+      cm->phase = CallPhaseKind::InProgress;
+      cm->server_domain = server_dom;
+      cm->server_thread = server_tid;
+    }
+    endpoint_link_serving(ep_id.idx, call_idx);
+    return DeliveredCall{*token_h, static_cast<u64>(msg.data_len), static_cast<u64>(msg.cap_count)};
+  }
+
+  template <HwDevice H>
+  void try_wake_endpoint_receiver(H& hw, GenId<EndpointTag> ep_id) noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto tid = arenas_.threads.gen_id(tidx);
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (!tid || t == nullptr || !t->out_va) continue;
+      const auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr) continue;
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr) continue;
+      const auto* rcv = blk->reason.get_if<BlockIpcReceive>();
+      if (rcv == nullptr || rcv->endpoint != ep_id) continue;
+
+      const GenId<DomainTag> server_dom = t->domain;
+      const UserPtr msg_ptr = *t->out_va;
+      auto call_idx = endpoint_dequeue_call(ep_id.idx);
+      if (!call_idx) return;
+      auto del = deliver_call_to_receiver(hw, ep_id, *call_idx, *tid, server_dom, msg_ptr);
+      if (del) {
+        wake_thread_with_completion(*tid, Completion{Status::Ok, del->token.raw(), del->data_len, del->cap_count});
+      } else {
+        endpoint_requeue_front(ep_id.idx, *call_idx);
+        wake_thread_with_completion(*tid, Completion{del.error().status(), 0, 0, 0});
+      }
+      return;
+    }
+  }
+
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> sys_ipc_reply_one(
+      H& hw, GenId<DomainTag> caller_dom, HandleId token_h, UserPtr msg_ptr) noexcept {
+    auto rres = resolve_reply(caller_dom.idx, token_h, ReplyRights(ReplyRight::Reply));
+    if (!rres) return qstd::Unexpected{rres.error()};
+    auto call_res = arenas_.calls.get(rres->id);
+    if (!call_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const CallRecord call = **call_res;
+    if (call.phase == CallPhaseKind::Abandoned) {
+      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    }
+
+    auto msg_res = read_msg_block(hw, caller_dom.idx, msg_ptr);
+    if (!msg_res) return qstd::Unexpected{msg_res.error()};
+    MsgBlock msg = *msg_res;
+
+    auto ct_res = arenas_.threads.get(call.caller_thread);
+    if (!ct_res || !(*ct_res)->out_va) {
+      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    }
+    const UserPtr caller_out_va = *(*ct_res)->out_va;
+
+    if (auto dm = check_distinct_moves(msg); !dm) return qstd::Unexpected{dm.error()};
+    for (u8 i = 0; i < msg.cap_count; ++i) {
+      auto ch = HandleId::from_raw(msg.caps[i]);
+      if (!ch) return qstd::Unexpected{SyscallError{CapError::BadHandle}};
+      auto cap = cap_lookup(caller_dom.idx, *ch);
+      if (!cap) return qstd::Unexpected{cap.error()};
+      const bool is_move = (msg.flags & static_cast<u8>(1u << i)) != 0;
+      if (is_move) {
+        if (!cap_can_transfer(*cap)) return qstd::Unexpected{SyscallError{CapError::NotTransferable}};
+      } else if (!cap_can_copy(*cap)) {
+        return qstd::Unexpected{SyscallError{CapError::NotTransferable}};
+      }
+      if (!cap_attenuate_bits(*cap, msg.rights[i])) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidFlags}};
+      }
+    }
+
+    qstd::Array<qstd::Optional<HandleId>, kMaxMsgCaps> installed{};
+    qstd::Array<qstd::Optional<HandleId>, kMaxMsgCaps> to_remove_moves{};
+    auto rollback_caller = [&]() noexcept {
+      for (usize j = 0; j < kMaxMsgCaps; ++j) {
+        if (installed[j]) (void)cap_take(call.caller_domain.idx, *installed[j]);
+      }
+    };
+
+    for (u8 i = 0; i < msg.cap_count; ++i) {
+      const HandleId ch = *HandleId::from_raw(msg.caps[i]);
+      const bool is_move = (msg.flags & static_cast<u8>(1u << i)) != 0;
+      auto cap = cap_lookup(caller_dom.idx, ch);
+      if (!cap) { rollback_caller(); return qstd::Unexpected{cap.error()}; }
+      auto att = cap_attenuate_bits(*cap, msg.rights[i]);
+      if (!att) { rollback_caller(); return qstd::Unexpected{SyscallError{ValidationError::InvalidFlags}}; }
+      auto nh = cap_insert(call.caller_domain.idx, *att);
+      if (!nh) { rollback_caller(); return qstd::Unexpected{nh.error()}; }
+      installed[i] = *nh;
+      msg.caps[i] = nh->raw();
+      msg.rights[i] = cap_rights_bits(*att);
+      if (is_move) to_remove_moves[i] = ch;
+    }
+    msg.flags = 0u;
+    msg.badge = 0u;
+
+    if (auto wr = write_msg_block(hw, call.caller_domain.idx, caller_out_va, msg); !wr) {
+      rollback_caller();
+      return qstd::Unexpected{wr.error()};
+    }
+
+    for (usize j = 0; j < kMaxMsgCaps; ++j) {
+      if (to_remove_moves[j]) (void)cap_take(caller_dom.idx, *to_remove_moves[j]);
+    }
+    // Remove reply token without triggering PeerDead wake
+    (void)cap_take(caller_dom.idx, token_h);
+    endpoint_unlink_serving(call.endpoint.idx, rres->id.idx);
+    arenas_.calls.release(rres->id.idx);
+    refund_objects(call.caller_domain.idx, 1u);
+
+    wake_thread_with_completion(
+        call.caller_thread,
+        Completion{Status::Ok, static_cast<u64>(msg.data_len), static_cast<u64>(msg.cap_count), 0});
+    return {};
+  }
+
+  // WaitSet helpers
+  qstd::Optional<SlotIdx<RegTag>> ws_find_reg_by_key(
+      SlotIdx<WaitSetTag> ws_idx, RegKey key) const noexcept {
+    auto cur = arenas_.waitsets.get_idx(ws_idx) ? arenas_.waitsets.get_idx(ws_idx)->regs_head
+                                                : qstd::nullopt;
+    while (cur) {
+      const auto* r = arenas_.regs.get_idx(*cur);
+      if (r == nullptr) return qstd::nullopt;
+      if (r->key == key) return *cur;
+      cur = r->next_reg;
+    }
+    return qstd::nullopt;
+  }
+
+  void ws_enqueue_ready(
+      SlotIdx<WaitSetTag> ws_idx,
+      SlotIdx<RegTag> reg_idx,
+      EventBits bits,
+      bool source_dead,
+      Instant when) noexcept {
+    auto* r = arenas_.regs.get_idx_mut(reg_idx);
+    if (r == nullptr) return;
+    if (r->ready) {
+      r->ready->bits = r->ready->bits.union_with(bits);
+      if (source_dead) r->ready->source_dead = true;
+      return;
+    }
+    r->ready = ReadyLink{bits, source_dead, when, qstd::nullopt};
+    auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
+    if (ws == nullptr) return;
+    if (ws->ready_tail) {
+      if (auto* tail = arenas_.regs.get_idx_mut(*ws->ready_tail)) {
+        if (tail->ready) tail->ready->next = reg_idx;
+      }
+    } else {
+      ws->ready_head = reg_idx;
+    }
+    ws->ready_tail = reg_idx;
+  }
+
+  qstd::Optional<ReadyLink> ws_dequeue_ready(
+      SlotIdx<WaitSetTag> ws_idx, SlotIdx<RegTag>& out_reg) noexcept {
+    auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
+    if (ws == nullptr || !ws->ready_head) return qstd::nullopt;
+    const SlotIdx<RegTag> head = *ws->ready_head;
+    auto* r = arenas_.regs.get_idx_mut(head);
+    if (r == nullptr || !r->ready) return qstd::nullopt;
+    const ReadyLink rl = *r->ready;
+    r->ready.reset();
+    ws->ready_head = rl.next;
+    if (!rl.next) ws->ready_tail.reset();
+    out_reg = head;
+    return rl;
+  }
+
+  void ws_remove_from_ready(SlotIdx<WaitSetTag> ws_idx, SlotIdx<RegTag> target) noexcept {
+    auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
+    if (ws == nullptr) return;
+    qstd::Optional<SlotIdx<RegTag>> prev{};
+    auto cur = ws->ready_head;
+    while (cur) {
+      auto* r = arenas_.regs.get_idx_mut(*cur);
+      if (r == nullptr || !r->ready) return;
+      const auto next = r->ready->next;
+      if (*cur == target) {
+        r->ready.reset();
+        if (prev) {
+          if (auto* pr = arenas_.regs.get_idx_mut(*prev); pr && pr->ready) {
+            pr->ready->next = next;
+          }
+        } else {
+          ws->ready_head = next;
+        }
+        if (!next) ws->ready_tail = prev;
+        return;
+      }
+      prev = *cur;
+      cur = next;
+    }
+  }
+
+  void remove_registration(SlotIdx<WaitSetTag> ws_idx, SlotIdx<RegTag> reg_idx) noexcept {
+    ws_remove_from_ready(ws_idx, reg_idx);
+    if (auto* ws = arenas_.waitsets.get_idx_mut(ws_idx)) {
+      qstd::Optional<SlotIdx<RegTag>> prev{};
+      auto cur = ws->regs_head;
+      while (cur) {
+        const auto* r = arenas_.regs.get_idx(*cur);
+        const auto next = r ? r->next_reg : qstd::nullopt;
+        if (*cur == reg_idx) {
+          if (prev) {
+            if (auto* pr = arenas_.regs.get_idx_mut(*prev)) pr->next_reg = next;
+          } else {
+            ws->regs_head = next;
+          }
+          break;
+        }
+        prev = *cur;
+        cur = next;
+      }
+      if (ws->registrations > 0) --ws->registrations;
+      const SlotIdx<DomainTag> owner = ws->owner.idx;
+      arenas_.regs.release(reg_idx);
+      refund_objects(owner, 1u);
+    }
+  }
+
+  template <HwDevice H>
+  qstd::Expected<u64, SyscallError> drain_waitset_events(
+      H& hw,
+      SlotIdx<WaitSetTag> ws_idx,
+      SlotIdx<DomainTag> dom_idx,
+      UserPtr buf,
+      NonZeroU8 max) noexcept {
+    u64 count = 0;
+    qstd::Array<qstd::Optional<SlotIdx<RegTag>>, kMaxWaitSetEvents> requeue_reg{};
+    usize requeue_len = 0;
+
+    while (count < max.raw()) {
+      SlotIdx<RegTag> reg_idx = *SlotIdx<RegTag>::from_raw(0);
+      auto rl = ws_dequeue_ready(ws_idx, reg_idx);
+      if (!rl) break;
+      const auto* reg = arenas_.regs.get_idx(reg_idx);
+      if (reg == nullptr) continue;
+
+      const EventRecord ev{
+          .source_kind = static_cast<u16>(wait_source_kind(reg->source)),
+          .flags = rl->source_dead ? kEventFlagSourceDead : u16{0},
+          .reserved = 0u,
+          .key = reg->key.raw,
+          .bits = rl->bits.raw,
+          .timestamp_ns = rl->since.ns,
+      };
+      auto dst_ptr = buf.checked_add(count * EventRecord::kSize);
+      if (!dst_ptr) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      const auto ev_bytes = ev.to_bytes();
+      if (!hw.write_user(dom_idx, *dst_ptr, ev_bytes)) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      ++count;
+
+      if (rl->source_dead) {
+        remove_registration(ws_idx, reg_idx);
+      } else if (const auto* ep_src = reg->source.get_if<WaitSourceEndpoint>()) {
+        if (auto ep = arenas_.endpoints.get(ep_src->id);
+            ep && (*ep)->queued > 0 && requeue_len < kMaxWaitSetEvents) {
+          requeue_reg[requeue_len++] = reg_idx;
+        }
+      }
+    }
+
+    for (usize i = 0; i < requeue_len; ++i) {
+      if (requeue_reg[i]) {
+        ws_enqueue_ready(ws_idx, *requeue_reg[i], EventBits::readable(), false, now_);
+      }
+    }
+    return count;
+  }
+
+  template <HwDevice H>
+  void try_wake_waitset_waiters(H& hw, GenId<WaitSetTag> ws_id) noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto tid = arenas_.threads.gen_id(tidx);
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (!tid || t == nullptr || !t->out_va) continue;
+      const auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr) continue;
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr) continue;
+      const auto* wsb = blk->reason.get_if<BlockWaitSet>();
+      if (wsb == nullptr || wsb->waitset != ws_id) continue;
+
+      const auto* ws = arenas_.waitsets.get_idx(ws_id.idx);
+      if (ws == nullptr || !ws->ready_head) return;
+
+      const SlotIdx<DomainTag> dom_idx = t->domain.idx;
+      const UserPtr buf = *t->out_va;
+      const NonZeroU8 max_ev = wsb->max_events;
+      auto cnt = drain_waitset_events(hw, ws_id.idx, dom_idx, buf, max_ev);
+      if (cnt) {
+        wake_thread_with_completion(*tid, Completion{Status::Ok, *cnt, 0, 0});
+      } else {
+        wake_thread_with_completion(*tid, Completion{cnt.error().status(), 0, 0, 0});
+      }
+    }
+  }
+
+  template <HwDevice H>
+  void notify_source_event(H& hw, const WaitSource& source, EventBits bits) noexcept {
+    for (usize i = 0; i < arenas_.regs.high_water(); ++i) {
+      auto ridx = *SlotIdx<RegTag>::from_raw(static_cast<u32>(i));
+      const auto* reg = arenas_.regs.get_idx(ridx);
+      if (reg == nullptr || !(reg->source == source)) continue;
+      const EventBits matched = bits.intersect(reg->mask);
+      if (matched.raw != 0) {
+        const SlotIdx<WaitSetTag> ws_idx = reg->waitset;
+        ws_enqueue_ready(ws_idx, ridx, matched, false, now_);
+        if (auto ws_id = arenas_.waitsets.gen_id(ws_idx)) {
+          try_wake_waitset_waiters(hw, *ws_id);
+        }
+      }
+    }
+  }
+
+  template <HwDevice H>
+  void notify_source_dead(H& hw, const WaitSource& source) noexcept {
+    for (usize i = 0; i < arenas_.regs.high_water(); ++i) {
+      auto ridx = *SlotIdx<RegTag>::from_raw(static_cast<u32>(i));
+      const auto* reg = arenas_.regs.get_idx(ridx);
+      if (reg == nullptr || !(reg->source == source)) continue;
+      const SlotIdx<WaitSetTag> ws_idx = reg->waitset;
+      ws_enqueue_ready(ws_idx, ridx, EventBits::none(), true, now_);
+      if (auto ws_id = arenas_.waitsets.gen_id(ws_idx)) {
+        try_wake_waitset_waiters(hw, *ws_id);
+      }
+    }
+  }
+
+  template <HwDevice H>
+  void destroy_endpoint(H& hw, SlotIdx<EndpointTag> ep_idx) noexcept {
+    const auto* ep_ptr = arenas_.endpoints.get_idx(ep_idx);
+    if (ep_ptr == nullptr) return;
+    const SlotIdx<DomainTag> owner = ep_ptr->owner.idx;
+    if (auto ep_id = arenas_.endpoints.gen_id(ep_idx)) {
+      notify_source_dead(hw, WaitSource{WaitSourceEndpoint{*ep_id}});
+      for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+        auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+        auto tid = arenas_.threads.gen_id(tidx);
+        const auto* t = arenas_.threads.get_idx(tidx);
+        if (!tid || t == nullptr) continue;
+        const auto* act = t->lifecycle.get_if<ThreadActive>();
+        if (act == nullptr) continue;
+        const auto* blk = act->exec.get_if<ExecBlocked>();
+        if (blk == nullptr) continue;
+        if (const auto* rcv = blk->reason.get_if<BlockIpcReceive>(); rcv && rcv->endpoint == *ep_id) {
+          wake_thread_with_completion(
+              *tid, Completion{Status::PeerDead, 0, rcv->replied_prior ? 1u : 0u, 0});
+        }
+      }
+    }
+    while (auto s_head = arenas_.endpoints.get_idx(ep_idx)
+                             ? arenas_.endpoints.get_idx(ep_idx)->serving_head
+                             : qstd::nullopt) {
+      endpoint_unlink_serving(ep_idx, *s_head);
+      if (const auto* c = arenas_.calls.get_idx(*s_head)) {
+        const auto cdom = c->caller_domain.idx;
+        const auto cthr = c->caller_thread;
+        arenas_.calls.release(*s_head);
+        refund_objects(cdom, 1u);
+        wake_thread_with_completion(cthr, Completion{Status::PeerDead, 0, 0, 0});
+      }
+    }
+    auto cur = arenas_.endpoints.get_idx(ep_idx)->queue_head;
+    arenas_.endpoints.release(ep_idx);
+    refund_objects(owner, 1u);
+    while (cur) {
+      const SlotIdx<CallTag> cidx = *cur;
+      const auto* c = arenas_.calls.get_idx(cidx);
+      if (c == nullptr) break;
+      cur = c->on_endpoint.next;
+      const auto cdom = c->caller_domain.idx;
+      const auto cthr = c->caller_thread;
+      const auto caps = c->caps;
+      for (usize k = 0; k < kMaxMsgCaps; ++k) {
+        if (caps[k]) {
+          if (const auto* mv = caps[k]->get_if<CallCapMoving>()) {
+            if (const auto* d = arenas_.domains.get_idx(cdom)) {
+              (void)cap_table_unreserve(d->cap_table, arenas_.cap_chunks, arenas_.cap_dirs,
+                                        mv->handle, cidx);
+            }
+          }
+        }
+      }
+      arenas_.calls.release(cidx);
+      refund_objects(cdom, 1u);
+      wake_thread_with_completion(cthr, Completion{Status::PeerDead, 0, 0, 0});
+    }
+  }
+
+  template <HwDevice H>
+  void destroy_signal(H& hw, SlotIdx<SignalTag> sig_idx) noexcept {
+    const auto* sg = arenas_.signals.get_idx(sig_idx);
+    if (sg == nullptr) return;
+    const SlotIdx<DomainTag> owner = sg->owner.idx;
+    if (auto sid = arenas_.signals.gen_id(sig_idx)) {
+      notify_source_dead(hw, WaitSource{WaitSourceSignal{*sid}});
+    }
+    arenas_.signals.release(sig_idx);
+    refund_objects(owner, 1u);
+  }
+
+  template <HwDevice H>
+  void destroy_waitset(H&, SlotIdx<WaitSetTag> ws_idx) noexcept {
+    const auto* ws = arenas_.waitsets.get_idx(ws_idx);
+    if (ws == nullptr) return;
+    const SlotIdx<DomainTag> owner = ws->owner.idx;
+    if (auto wid = arenas_.waitsets.gen_id(ws_idx)) {
+      for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+        auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+        auto tid = arenas_.threads.gen_id(tidx);
+        const auto* t = arenas_.threads.get_idx(tidx);
+        if (!tid || t == nullptr) continue;
+        const auto* act = t->lifecycle.get_if<ThreadActive>();
+        if (act == nullptr) continue;
+        const auto* blk = act->exec.get_if<ExecBlocked>();
+        if (blk == nullptr) continue;
+        if (const auto* wsb = blk->reason.get_if<BlockWaitSet>(); wsb && wsb->waitset == *wid) {
+          wake_thread_with_completion(*tid, Completion{Status::PeerDead, 0, 0, 0});
+        }
+      }
+    }
+    while (auto head = arenas_.waitsets.get_idx(ws_idx)
+                           ? arenas_.waitsets.get_idx(ws_idx)->regs_head
+                           : qstd::nullopt) {
+      remove_registration(ws_idx, *head);
+    }
+    arenas_.waitsets.release(ws_idx);
+    refund_objects(owner, 1u);
+  }
+
+  // AddrWait / AddrWake & Priority Inheritance helpers
+  qstd::Expected<AddrKey, SyscallError> resolve_addr_key(
+      SlotIdx<DomainTag> dom_idx, UserPtr ptr, AddrScope scope) const noexcept {
+    const Va va = ptr.va();
+    const u64 gran = granule_bytes(config_.granule);
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
+      const auto* m = arenas_.mappings.get_idx(midx);
+      if (m == nullptr) continue;
+      const auto* reg = arenas_.regions.get_idx(m->region);
+      if (reg == nullptr || reg->owner.idx != dom_idx || !m->va_range.contains_addr(va)) continue;
+      if (scope == AddrScope::Shared) {
+        u64 base_off = 0;
+        if (qstd::mul_overflow(static_cast<u64>(m->page_offset.raw), gran, base_off)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        }
+        return AddrKey{AddrKeyShared{m->memory, base_off + (va.raw - m->va_range.base.raw)}};
+      }
+      return AddrKey{AddrKeyPrivate{dom_idx, va}};
+    }
+    if (scope == AddrScope::Shared) {
+      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+    }
+    return AddrKey{AddrKeyPrivate{dom_idx, va}};
+  }
+
+  qstd::Optional<SlotIdx<AddrRecTag>> find_addr_rec(const AddrKey& key) const noexcept {
+    for (usize i = 0; i < arenas_.addr_recs.high_water(); ++i) {
+      auto idx = *SlotIdx<AddrRecTag>::from_raw(static_cast<u32>(i));
+      if (const auto* rec = arenas_.addr_recs.get_idx(idx); rec != nullptr && rec->key == key) {
+        return idx;
+      }
+    }
+    return qstd::nullopt;
+  }
+
+  void attach_owner_pi(GenId<ThreadTag> owner, SlotIdx<AddrRecTag> rec_idx) noexcept {
+    if (auto t = arenas_.threads.get_mut(owner)) {
+      bool exists = false;
+      for (usize i = 0; i < 4; ++i) {
+        if ((*t)->prio.owned_waits[i] == rec_idx) { exists = true; break; }
+      }
+      if (!exists) {
+        for (usize i = 0; i < 4; ++i) {
+          if (!(*t)->prio.owned_waits[i]) {
+            (*t)->prio.owned_waits[i] = rec_idx;
+            break;
+          }
+        }
+      }
+    }
+    propagate_pi_boost(owner, 0u);
+  }
+
+  void detach_owner_pi(GenId<ThreadTag> owner, SlotIdx<AddrRecTag> rec_idx) noexcept {
+    if (auto t = arenas_.threads.get_mut(owner)) {
+      for (usize i = 0; i < 4; ++i) {
+        if ((*t)->prio.owned_waits[i] == rec_idx) {
+          (*t)->prio.owned_waits[i].reset();
+        }
+      }
+    }
+    propagate_pi_boost(owner, 0u);
+  }
+
+  void propagate_pi_boost(GenId<ThreadTag> tid, u32 depth) noexcept {
+    if (depth >= kMaxPiDepth) return;
+    auto t0 = arenas_.threads.get(tid);
+    if (!t0) return;
+    const auto owned = (*t0)->prio.owned_waits;
+
+    Priority max_waiter{0};
+    for (usize k = 0; k < 4; ++k) {
+      if (!owned[k]) continue;
+      const SlotIdx<AddrRecTag> ridx = *owned[k];
+      for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+        auto widx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+        const auto* wt = arenas_.threads.get_idx(widx);
+        if (wt == nullptr) continue;
+        const auto* act = wt->lifecycle.get_if<ThreadActive>();
+        if (act == nullptr) continue;
+        const auto* blk = act->exec.get_if<ExecBlocked>();
+        if (blk == nullptr) continue;
+        if (const auto* aw = blk->reason.get_if<BlockAddrWait>(); aw && aw->rec == ridx) {
+          const Priority wp = wt->prio.effective();
+          if (wp > max_waiter) max_waiter = wp;
+        }
+      }
+    }
+
+    qstd::Optional<SlotIdx<AddrRecTag>> waiting_rec{};
+    if (auto tm = arenas_.threads.get_mut(tid)) {
+      (*tm)->prio.boost = max_waiter;
+      const Priority eff = (*tm)->prio.effective();
+      if (auto* act = (*tm)->lifecycle.get_if<ThreadActive>()) {
+        if (auto* rdy = act->exec.get_if<ExecReady>()) {
+          rdy->queued_level = eff;
+        } else if (const auto* blk = act->exec.get_if<ExecBlocked>()) {
+          if (const auto* aw = blk->reason.get_if<BlockAddrWait>()) {
+            waiting_rec = aw->rec;
+          }
+        }
+      }
+    }
+    KernelThreadStore ts{&arenas_};
+    rq_sync(rq_, ts, tid.idx);
+
+    if (waiting_rec) {
+      if (const auto* ar = arenas_.addr_recs.get_idx(*waiting_rec); ar && ar->owner_thread) {
+        propagate_pi_boost(*ar->owner_thread, depth + 1u);
+      }
+    }
+  }
+
+  void clear_thread_addr_ownership(GenId<ThreadTag> tid) noexcept {
+    const auto* t = arenas_.threads.get_idx(tid.idx);
+    if (t == nullptr) return;
+    for (usize i = 0; i < 4; ++i) {
+      if (t->prio.owned_waits[i]) {
+        if (auto* ar = arenas_.addr_recs.get_idx_mut(*t->prio.owned_waits[i])) {
+          if (ar->owner_thread == tid) ar->owner_thread.reset();
+        }
+      }
+    }
+  }
+
+  template <HwDevice H>
+  void process_expired_deadlines(H&) noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto tid = arenas_.threads.gen_id(tidx);
+      const auto* t = arenas_.threads.get_idx(tidx);
+      if (!tid || t == nullptr) continue;
+      const auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr) continue;
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr || !blk->deadline || *blk->deadline > now_) continue;
+
+      const BlockReason reason = blk->reason;
+      u64 r1_out = 0;
+      if (const auto* ir = reason.get_if<BlockIpcReply>()) {
+        if (auto call_res = arenas_.calls.get_mut(ir->call)) {
+          CallRecord* c = *call_res;
+          if (c->phase == CallPhaseKind::Queued) {
+            const SlotIdx<EndpointTag> ep_idx = c->endpoint.idx;
+            const SlotIdx<DomainTag> cdom = c->caller_domain.idx;
+            for (usize k = 0; k < kMaxMsgCaps; ++k) {
+              if (c->caps[k]) {
+                if (const auto* mv = c->caps[k]->get_if<CallCapMoving>()) {
+                  if (const auto* d = arenas_.domains.get_idx(cdom)) {
+                    (void)cap_table_unreserve(d->cap_table, arenas_.cap_chunks, arenas_.cap_dirs,
+                                              mv->handle, ir->call.idx);
+                  }
+                }
+              }
+            }
+            endpoint_unlink_queued_call(ep_idx, ir->call.idx);
+            arenas_.calls.release(ir->call.idx);
+            refund_objects(cdom, 1u);
+          } else if (c->phase == CallPhaseKind::InProgress) {
+            c->phase = CallPhaseKind::Abandoned;
+          }
+        }
+      } else if (const auto* ircv = reason.get_if<BlockIpcReceive>()) {
+        r1_out = ircv->replied_prior ? 1u : 0u;
+      } else if (const auto* aw = reason.get_if<BlockAddrWait>()) {
+        if (auto* ar = arenas_.addr_recs.get_idx_mut(aw->rec)) {
+          if (ar->waiter_count > 0) --ar->waiter_count;
+          const auto owner = ar->owner_thread;
+          const u32 rem = ar->waiter_count;
+          if (rem == 0) {
+            arenas_.addr_recs.release(aw->rec);
+            if (owner) detach_owner_pi(*owner, aw->rec);
+          } else if (owner) {
+            propagate_pi_boost(*owner, 0u);
+          }
+        }
+      }
+      wake_thread_with_completion(*tid, Completion{Status::TimedOut, 0, r1_out, 0});
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1218,7 +2397,7 @@ class Kernel {
               auto reg_h = cap_insert(
                   dom.idx, RegionCap{*reg_id, RegionRights::all().without(RegionRight::Destroy)});
               if (!reg_h) {
-                (void)sys_cap_close_one(hw, dom.idx, *dom_h);
+                (void)cap_take(dom.idx, *dom_h);
                 rollback_child();
                 err(reg_h.error()); return;
               }
@@ -1300,8 +2479,9 @@ class Kernel {
                   if (auto* t = arenas_.threads.get_idx_mut(tidx)) {
                     if (auto* act = t->lifecycle.get_if<ThreadActive>();
                         act != nullptr && act->sched == sres->id.idx) {
+                      t->prio.base = new_prio;
                       if (auto* rdy = act->exec.get_if<ExecReady>()) {
-                        rdy->queued_level = new_prio;
+                        rdy->queued_level = t->prio.effective();
                       }
                     }
                   }
@@ -1326,8 +2506,9 @@ class Kernel {
               if (!t || !s) { err(CapError::Revoked); return; }
               if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {
                 act->sched = sres->id.idx;
+                (*t)->prio.base = (*s)->base_priority();
                 if (auto* rdy = act->exec.get_if<ExecReady>()) {
-                  rdy->queued_level = (*s)->base_priority();
+                  rdy->queued_level = (*t)->prio.effective();
                   KernelThreadStore ts{&arenas_};
                   rq_sync(rq_, ts, tres->id.idx);
                 }
@@ -1384,7 +2565,8 @@ class Kernel {
                 (*t)->placement = PlacementFloating{cpu};
               }
               hw.thread_init(tres->id.idx, pc, sp, arg0);
-              (*t)->lifecycle = ThreadActive{sres->id.idx, ExecReady{(*s)->base_priority()}, now_};
+              (*t)->prio.base = (*s)->base_priority();
+              (*t)->lifecycle = ThreadActive{sres->id.idx, ExecReady{(*t)->prio.effective()}, now_};
               KernelThreadStore ts{&arenas_};
               rq_sync(rq_, ts, tres->id.idx);
               ok();
@@ -1549,6 +2731,589 @@ class Kernel {
               ok(done);
             },
 
+            [&](const req::EndpointCreate& r) noexcept {
+              if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
+              const NonZeroU16 ql = r.qlimit.value_or(*NonZeroU16::from_raw(kDefaultEndpointQlimit));
+              auto eid = arenas_.endpoints.alloc(EndpointRecord{
+                  .owner = dom,
+                  .qlimit = ql,
+                  .queued = 0,
+                  .queue_head = qstd::nullopt,
+                  .queue_tail = qstd::nullopt,
+                  .serving_head = qstd::nullopt,
+                  .handle_refs = 0,
+              });
+              if (!eid) { refund_objects(dom.idx, 1u); err(eid.error()); return; }
+              auto h = cap_insert(dom.idx, EndpointCap{*eid, EndpointRights::all(), Badge::none()});
+              if (!h) {
+                arenas_.endpoints.release(eid->idx);
+                refund_objects(dom.idx, 1u);
+                err(h.error());
+                return;
+              }
+              ok(h->raw());
+            },
+
+            [&](const req::EndpointMint& r) noexcept {
+              auto eres = resolve_endpoint(dom.idx, r.endpoint, EndpointRights(EndpointRight::Recv));
+              if (!eres) { err(eres.error()); return; }
+              if (eres->badge != Badge::none()) { err(ValidationError::InvalidFlags); return; }
+              auto mask_r = EndpointRights::from_bits(r.mask);
+              if (!mask_r) { err(ValidationError::InvalidFlags); return; }
+              const EndpointRights new_r = eres->rights.intersect(*mask_r);
+              auto h = cap_insert(dom.idx, EndpointCap{eres->id, new_r, r.badge});
+              if (!h) { err(h.error()); return; }
+              ok(h->raw());
+            },
+
+            [&](const req::IpcCall& r) noexcept {
+              auto eres = resolve_endpoint(dom.idx, r.endpoint, EndpointRights(EndpointRight::Call));
+              if (!eres) { err(eres.error()); return; }
+              auto ep_res = arenas_.endpoints.get(eres->id);
+              if (!ep_res) { err(CapError::Revoked); return; }
+              if ((*ep_res)->queued >= (*ep_res)->qlimit.raw()) {
+                err(ResourceError::QueueFull); return;
+              }
+              auto msg_res = read_msg_block(hw, dom.idx, r.msg);
+              if (!msg_res) { err(msg_res.error()); return; }
+              const MsgBlock msg = *msg_res;
+              if (auto dm = check_distinct_moves(msg); !dm) { err(dm.error()); return; }
+              for (u8 i = 0; i < msg.cap_count; ++i) {
+                auto ch = HandleId::from_raw(msg.caps[i]);
+                if (!ch) { err(CapError::BadHandle); return; }
+                auto cap = cap_lookup(dom.idx, *ch);
+                if (!cap) { err(cap.error()); return; }
+                const bool is_move = (msg.flags & static_cast<u8>(1u << i)) != 0;
+                if (is_move) {
+                  if (!cap_can_transfer(*cap)) { err(CapError::NotTransferable); return; }
+                } else if (!cap_can_copy(*cap)) {
+                  err(CapError::NotTransferable); return;
+                }
+                if (!cap_attenuate_bits(*cap, msg.rights[i])) {
+                  err(ValidationError::InvalidFlags); return;
+                }
+              }
+              if (r.deadline.holds<DeadlinePoll>()) { err(StateError::WouldBlock); return; }
+              qstd::Optional<Instant> dl{};
+              if (const auto* da = r.deadline.get_if<DeadlineAt>()) {
+                if (da->instant <= now_) { err(StateError::TimedOut); return; }
+                dl = da->instant;
+              }
+
+              if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
+              auto call_id = arenas_.calls.alloc(CallRecord{
+                  .endpoint = eres->id,
+                  .caller_thread = tid,
+                  .caller_domain = dom,
+                  .badge = eres->badge,
+                  .caps = {},
+                  .on_endpoint = Links<CallTag>::empty(),
+                  .phase = CallPhaseKind::Queued,
+                  .server_domain = qstd::nullopt,
+                  .server_thread = qstd::nullopt,
+              });
+              if (!call_id) { refund_objects(dom.idx, 1u); err(call_id.error()); return; }
+
+              qstd::Array<qstd::Optional<CallCap>, kMaxMsgCaps> call_caps{};
+              auto rollback_call = [&](u8 up_to) noexcept {
+                const auto* d = arenas_.domains.get_idx(dom.idx);
+                for (u8 j = 0; j < up_to; ++j) {
+                  if (call_caps[j]) {
+                    if (const auto* mv = call_caps[j]->get_if<CallCapMoving>(); mv && d) {
+                      (void)cap_table_unreserve(d->cap_table, arenas_.cap_chunks,
+                                                arenas_.cap_dirs, mv->handle, call_id->idx);
+                    }
+                  }
+                }
+                arenas_.calls.release(call_id->idx);
+                refund_objects(dom.idx, 1u);
+              };
+              for (u8 i = 0; i < msg.cap_count; ++i) {
+                const HandleId ch = *HandleId::from_raw(msg.caps[i]);
+                const bool is_move = (msg.flags & static_cast<u8>(1u << i)) != 0;
+                if (is_move) {
+                  const auto* d = arenas_.domains.get_idx(dom.idx);
+                  auto rsv = d ? cap_table_reserve(d->cap_table, arenas_.cap_chunks, arenas_.cap_dirs,
+                                                   ch, call_id->idx)
+                               : qstd::Expected<Capability, SyscallError>{
+                                     qstd::Unexpected{SyscallError{StateError::PeerDead}}};
+                  if (!rsv) {
+                    rollback_call(i);
+                    err(rsv.error());
+                    return;
+                  }
+                  call_caps[i] = CallCap{CallCapMoving{ch, msg.rights[i]}};
+                } else {
+                  auto cap = cap_lookup(dom.idx, ch);
+                  if (!cap) {
+                    rollback_call(i);
+                    err(cap.error());
+                    return;
+                  }
+                  auto att = cap_attenuate_bits(*cap, msg.rights[i]);
+                  if (!att) {
+                    rollback_call(i);
+                    err(ValidationError::InvalidFlags);
+                    return;
+                  }
+                  call_caps[i] = CallCap{CallCapCopied{*att}};
+                }
+              }
+              if (auto* cm = arenas_.calls.get_idx_mut(call_id->idx)) cm->caps = call_caps;
+              if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+                tm->msg_slot = msg;
+                tm->out_va = r.msg;
+                if (auto* act = tm->lifecycle.get_if<ThreadActive>()) {
+                  act->exec = ExecBlocked{BlockIpcReply{*call_id}, dl};
+                }
+              }
+              endpoint_enqueue_call(eres->id.idx, call_id->idx);
+              current_[cpu.index()].reset();
+              try_wake_endpoint_receiver(hw, eres->id);
+              notify_source_event(hw, WaitSourceEndpoint{eres->id}, EventBits::readable());
+            },
+
+            [&](const req::IpcRecv& r) noexcept {
+              auto eres = resolve_endpoint(dom.idx, r.endpoint, EndpointRights(EndpointRight::Recv));
+              if (!eres) { err(eres.error()); return; }
+              if (auto call_idx = endpoint_dequeue_call(eres->id.idx)) {
+                auto del = deliver_call_to_receiver(hw, eres->id, *call_idx, tid, dom, r.msg);
+                if (!del) {
+                  endpoint_requeue_front(eres->id.idx, *call_idx);
+                  err(del.error());
+                  return;
+                }
+                ok(del->token.raw(), del->data_len, del->cap_count);
+                return;
+              }
+              if (r.deadline.holds<DeadlinePoll>()) { err(StateError::WouldBlock); return; }
+              qstd::Optional<Instant> dl{};
+              if (const auto* da = r.deadline.get_if<DeadlineAt>()) {
+                if (da->instant <= now_) { err(StateError::TimedOut); return; }
+                dl = da->instant;
+              }
+              if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+                tm->out_va = r.msg;
+                if (auto* act = tm->lifecycle.get_if<ThreadActive>()) {
+                  act->exec = ExecBlocked{BlockIpcReceive{eres->id, false}, dl};
+                }
+              }
+              current_[cpu.index()].reset();
+            },
+
+            [&](const req::IpcReply& r) noexcept {
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * ReplyItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, ReplyItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchIpcReply{}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& ri = item->get<ItemReply>();
+                  auto rr = sys_ipc_reply_one(hw, dom, ri.token, ri.msg);
+                  st = rr ? Status::Ok : rr.error().status();
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const req::IpcReplyRecv& r) noexcept {
+              auto eres = resolve_endpoint(dom.idx, r.endpoint, EndpointRights(EndpointRight::Recv));
+              if (!eres) { err(eres.error()); return; }
+              if (auto rep = sys_ipc_reply_one(hw, dom, r.token, r.msg); !rep) {
+                err(rep.error()); return;
+              }
+              if (auto call_idx = endpoint_dequeue_call(eres->id.idx)) {
+                auto del = deliver_call_to_receiver(hw, eres->id, *call_idx, tid, dom, r.msg);
+                if (!del) {
+                  endpoint_requeue_front(eres->id.idx, *call_idx);
+                  set_comp(Completion{del.error().status(), 0, 1u, 0});
+                  return;
+                }
+                ok(del->token.raw(), del->data_len, del->cap_count);
+                return;
+              }
+              if (r.deadline.holds<DeadlinePoll>()) {
+                set_comp(Completion{Status::WouldBlock, 0, 1u, 0});
+                return;
+              }
+              qstd::Optional<Instant> dl{};
+              if (const auto* da = r.deadline.get_if<DeadlineAt>()) {
+                if (da->instant <= now_) {
+                  set_comp(Completion{Status::TimedOut, 0, 1u, 0});
+                  return;
+                }
+                dl = da->instant;
+              }
+              if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+                tm->out_va = r.msg;
+                if (auto* act = tm->lifecycle.get_if<ThreadActive>()) {
+                  act->exec = ExecBlocked{BlockIpcReceive{eres->id, true}, dl};
+                }
+              }
+              current_[cpu.index()].reset();
+            },
+
+            [&](const req::SignalCreate&) noexcept {
+              if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
+              auto sid = arenas_.signals.alloc(SignalRecord{
+                  .owner = dom,
+                  .bits = EventBits::none(),
+                  .handle_refs = 0,
+              });
+              if (!sid) { refund_objects(dom.idx, 1u); err(sid.error()); return; }
+              auto h = cap_insert(dom.idx, SignalCap{*sid, SignalRights::all()});
+              if (!h) {
+                arenas_.signals.release(sid->idx);
+                refund_objects(dom.idx, 1u);
+                err(h.error());
+                return;
+              }
+              ok(h->raw());
+            },
+
+            [&](const req::SignalRaise& r) noexcept {
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RaiseItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, RaiseItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchSignalRaise{}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& ri = item->get<ItemRaise>();
+                  auto sres = resolve_signal(dom.idx, ri.signal, SignalRights(SignalRight::Raise));
+                  if (!sres) {
+                    st = sres.error().status();
+                  } else if (ri.bits.raw != 0) {
+                    if (auto* sm = arenas_.signals.get_idx_mut(sres->id.idx)) {
+                      sm->bits = sm->bits.union_with(ri.bits);
+                    }
+                    notify_source_event(hw, WaitSourceSignal{sres->id}, ri.bits);
+                  }
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const req::WaitSetCreate&) noexcept {
+              if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
+              auto wid = arenas_.waitsets.alloc(WaitSetRecord{
+                  .owner = dom,
+                  .regs_head = qstd::nullopt,
+                  .ready_head = qstd::nullopt,
+                  .ready_tail = qstd::nullopt,
+                  .registrations = 0,
+                  .handle_refs = 0,
+              });
+              if (!wid) { refund_objects(dom.idx, 1u); err(wid.error()); return; }
+              auto h = cap_insert(dom.idx, WaitSetCap{*wid, WaitSetRights::all()});
+              if (!h) {
+                arenas_.waitsets.release(wid->idx);
+                refund_objects(dom.idx, 1u);
+                err(h.error());
+                return;
+              }
+              ok(h->raw());
+            },
+
+            [&](const req::WaitSetWatch& r) noexcept {
+              auto wres = resolve_waitset(dom.idx, r.waitset, WaitSetRights(WaitSetRight::WatchCtl));
+              if (!wres) { err(wres.error()); return; }
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * WatchItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, WatchItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchWaitSetWatch{r.waitset}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& wi = item->get<ItemWatch>();
+                  if (wi.mask.raw == 0) {
+                    st = Status::Invalid;
+                  } else if (ws_find_reg_by_key(wres->id.idx, wi.key).has_value()) {
+                    st = Status::Conflict;
+                  } else {
+                    auto cap = cap_lookup(dom.idx, wi.source);
+                    if (!cap) {
+                      st = cap.error().status();
+                    } else {
+                      qstd::Optional<WaitSource> src{};
+                      EventBits init_bits = EventBits::none();
+                      if (const auto* sc = cap->get_if<SignalCap>()) {
+                        if (!sc->rights.contains(SignalRight::Watch)) st = Status::NoRights;
+                        else if (auto s = arenas_.signals.get(sc->id); !s) st = Status::Revoked;
+                        else { src = WaitSource{WaitSourceSignal{sc->id}}; init_bits = (*s)->bits.intersect(wi.mask); }
+                      } else if (const auto* ec = cap->get_if<EndpointCap>()) {
+                        if (!ec->rights.contains(EndpointRight::Watch)) st = Status::NoRights;
+                        else if (auto e = arenas_.endpoints.get(ec->id); !e) st = Status::Revoked;
+                        else {
+                          src = WaitSource{WaitSourceEndpoint{ec->id}};
+                          if ((*e)->queued > 0) init_bits = EventBits::readable().intersect(wi.mask);
+                        }
+                      } else if (const auto* dc = cap->get_if<DomainCap>()) {
+                        if (!dc->rights.contains(DomainRight::Watch)) st = Status::NoRights;
+                        else if (!arenas_.domains.get(dc->id)) st = Status::Revoked;
+                        else { src = WaitSource{WaitSourceDomain{dc->id}}; }
+                      } else {
+                        st = Status::KindMismatch;
+                      }
+                      if (src) {
+                        const auto* ws = arenas_.waitsets.get_idx(wres->id.idx);
+                        const SlotIdx<DomainTag> ws_owner = ws ? ws->owner.idx : dom.idx;
+                        if (auto chg = charge_objects(ws_owner, 1u); !chg) {
+                          st = chg.error().status();
+                        } else {
+                          const auto old_head = ws ? ws->regs_head : qstd::nullopt;
+                          auto rg = arenas_.regs.alloc(RegRecord{
+                              .waitset = wres->id.idx,
+                              .source = *src,
+                              .key = wi.key,
+                              .mask = wi.mask,
+                              .next_reg = old_head,
+                              .ready = qstd::nullopt,
+                          });
+                          if (!rg) {
+                            refund_objects(ws_owner, 1u);
+                            st = SyscallError{rg.error()}.status();
+                          } else {
+                            if (auto* wsm = arenas_.waitsets.get_idx_mut(wres->id.idx)) {
+                              wsm->regs_head = rg->idx;
+                              ++wsm->registrations;
+                            }
+                            if (init_bits.raw != 0) {
+                              ws_enqueue_ready(wres->id.idx, rg->idx, init_bits, false, now_);
+                              try_wake_waitset_waiters(hw, wres->id);
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const req::WaitSetUnwatch& r) noexcept {
+              auto wres = resolve_waitset(dom.idx, r.waitset, WaitSetRights(WaitSetRight::WatchCtl));
+              if (!wres) { err(wres.error()); return; }
+              u64 done = 0;
+              for (u8 i = 0; i < r.batch.count.raw(); ++i) {
+                auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * UnwatchItem::kSize);
+                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                qstd::Array<u8, UnwatchItem::kSize> buf{};
+                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                auto item = decode_item(BatchWaitSetUnwatch{r.waitset}, buf);
+                Status st = Status::Ok;
+                if (!item) {
+                  st = item.error().status();
+                } else {
+                  const auto& ui = item->get<ItemUnwatch>();
+                  if (auto ridx = ws_find_reg_by_key(wres->id.idx, ui.key)) {
+                    remove_registration(wres->id.idx, *ridx);
+                  } else {
+                    st = Status::Invalid;
+                  }
+                }
+                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (st == Status::Ok) ++done;
+              }
+              ok(done);
+            },
+
+            [&](const req::WaitSetWait& r) noexcept {
+              auto wres = resolve_waitset(dom.idx, r.waitset, WaitSetRights(WaitSetRight::Wait));
+              if (!wres) { err(wres.error()); return; }
+              auto ws_res = arenas_.waitsets.get(wres->id);
+              if (!ws_res) { err(CapError::Revoked); return; }
+              if ((*ws_res)->ready_head) {
+                auto cnt = drain_waitset_events(hw, wres->id.idx, dom.idx, r.buf, r.max);
+                if (!cnt) { err(cnt.error()); return; }
+                ok(*cnt);
+                return;
+              }
+              if (r.deadline.holds<DeadlinePoll>()) { err(StateError::WouldBlock); return; }
+              qstd::Optional<Instant> dl{};
+              if (const auto* da = r.deadline.get_if<DeadlineAt>()) {
+                if (da->instant <= now_) { err(StateError::TimedOut); return; }
+                dl = da->instant;
+              }
+              if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+                tm->out_va = r.buf;
+                if (auto* act = tm->lifecycle.get_if<ThreadActive>()) {
+                  act->exec = ExecBlocked{BlockWaitSet{wres->id, r.max}, dl};
+                }
+              }
+              current_[cpu.index()].reset();
+            },
+
+            [&](const req::AddrWait& r) noexcept {
+              UserPtr va = *UserPtr::from_raw(4u);
+              WordWidth width = WordWidth::U32;
+              u64 expected = 0;
+              AddrScope scope = AddrScope::Private;
+              qstd::Optional<HandleId> owner_opt{};
+              if (const auto* p = r.op.get_if<AddrWaitPrivate>()) {
+                va = p->va; width = p->width; expected = p->expected;
+                scope = AddrScope::Private; owner_opt = p->owner;
+              } else if (const auto* s = r.op.get_if<AddrWaitShared>()) {
+                va = s->va; width = s->width; expected = s->expected;
+                scope = AddrScope::Shared;
+              }
+              const u64 align = (width == WordWidth::U32) ? 4u : 8u;
+              if ((va.raw() & (align - 1u)) != 0) { err(ValidationError::UnalignedAddress); return; }
+              auto key = resolve_addr_key(dom.idx, va, scope);
+              if (!key) { err(key.error()); return; }
+
+              u64 actual = 0;
+              if (width == WordWidth::U32) {
+                qstd::Array<u8, 4> b{};
+                if (!hw.read_user(dom.idx, va, b)) { err(ValidationError::InvalidRange); return; }
+                actual = read_u32_le(b, 0);
+              } else {
+                qstd::Array<u8, 8> b{};
+                if (!hw.read_user(dom.idx, va, b)) { err(ValidationError::InvalidRange); return; }
+                actual = read_u64_le(b, 0);
+              }
+              if (actual != expected) { err(StateError::WouldBlock); return; }
+
+              qstd::Optional<GenId<ThreadTag>> owner_tid{};
+              if (owner_opt) {
+                auto ot = resolve_thread(dom.idx, *owner_opt, ThreadRights::empty());
+                if (!ot) { err(ot.error()); return; }
+                auto trec = arenas_.threads.get(ot->id);
+                if (!trec || (*trec)->domain != dom) { err(ValidationError::InvalidRange); return; }
+                owner_tid = ot->id;
+              }
+
+              if (r.deadline.holds<DeadlinePoll>()) { err(StateError::WouldBlock); return; }
+              qstd::Optional<Instant> dl{};
+              if (const auto* da = r.deadline.get_if<DeadlineAt>()) {
+                if (da->instant <= now_) { err(StateError::TimedOut); return; }
+                dl = da->instant;
+              }
+
+              SlotIdx<AddrRecTag> rec_idx = *SlotIdx<AddrRecTag>::from_raw(0);
+              qstd::Optional<GenId<ThreadTag>> displaced_owner{};
+              if (auto existing = find_addr_rec(*key)) {
+                rec_idx = *existing;
+                if (auto* ar = arenas_.addr_recs.get_idx_mut(rec_idx)) {
+                  ++ar->waiter_count;
+                  if (owner_tid) {
+                    if (ar->owner_thread && *ar->owner_thread != *owner_tid) {
+                      displaced_owner = ar->owner_thread;
+                    }
+                    ar->owner_thread = owner_tid;
+                  }
+                }
+              } else {
+                auto aid = arenas_.addr_recs.alloc(AddrRec{*key, owner_tid, 1u});
+                if (!aid) { err(aid.error()); return; }
+                rec_idx = aid->idx;
+              }
+
+              if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+                if (auto* act = tm->lifecycle.get_if<ThreadActive>()) {
+                  act->exec = ExecBlocked{BlockAddrWait{rec_idx}, dl};
+                }
+              }
+              current_[cpu.index()].reset();
+              if (displaced_owner) {
+                detach_owner_pi(*displaced_owner, rec_idx);
+              }
+              if (owner_tid) {
+                attach_owner_pi(*owner_tid, rec_idx);
+              }
+            },
+
+            [&](const req::AddrWake& r) noexcept {
+              UserPtr va = *UserPtr::from_raw(4u);
+              AddrScope scope = AddrScope::Private;
+              bool wake_all = false;
+              qstd::Optional<HandleId> handoff_opt{};
+              if (const auto* o = r.op.get_if<AddrWakeOne>()) {
+                va = o->va; scope = o->scope; wake_all = false; handoff_opt = o->handoff_owner;
+              } else if (const auto* a = r.op.get_if<AddrWakeAll>()) {
+                va = a->va; scope = a->scope; wake_all = true;
+              }
+              auto key = resolve_addr_key(dom.idx, va, scope);
+              if (!key) { err(key.error()); return; }
+              auto rec_opt = find_addr_rec(*key);
+              if (!rec_opt) { ok(0u); return; }
+              const SlotIdx<AddrRecTag> rec_idx = *rec_opt;
+
+              qstd::Optional<GenId<ThreadTag>> handoff_tid{};
+              if (handoff_opt) {
+                auto ht = resolve_thread(dom.idx, *handoff_opt, ThreadRights::empty());
+                if (!ht) { err(ht.error()); return; }
+                auto trec = arenas_.threads.get(ht->id);
+                if (!trec || (*trec)->domain != dom) { err(ValidationError::InvalidRange); return; }
+                handoff_tid = ht->id;
+              }
+
+              qstd::Optional<GenId<ThreadTag>> old_owner{};
+              if (const auto* ar = arenas_.addr_recs.get_idx(rec_idx)) old_owner = ar->owner_thread;
+
+              u64 woken = 0;
+              for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+                auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+                auto wtid = arenas_.threads.gen_id(tidx);
+                const auto* wt = arenas_.threads.get_idx(tidx);
+                if (!wtid || wt == nullptr) continue;
+                const auto* act = wt->lifecycle.get_if<ThreadActive>();
+                if (act == nullptr) continue;
+                const auto* blk = act->exec.get_if<ExecBlocked>();
+                if (blk == nullptr) continue;
+                const auto* aw = blk->reason.get_if<BlockAddrWait>();
+                if (aw == nullptr || aw->rec != rec_idx) continue;
+
+                wake_thread_with_completion(*wtid, Completion{Status::Ok, 0, 0, 0});
+                ++woken;
+                if (auto* ar = arenas_.addr_recs.get_idx_mut(rec_idx)) {
+                  if (ar->waiter_count > 0) --ar->waiter_count;
+                }
+                if (!wake_all) break;
+              }
+
+              const u32 rem = arenas_.addr_recs.get_idx(rec_idx)
+                                  ? arenas_.addr_recs.get_idx(rec_idx)->waiter_count
+                                  : 0u;
+              if (rem == 0) {
+                arenas_.addr_recs.release(rec_idx);
+                if (old_owner) detach_owner_pi(*old_owner, rec_idx);
+              } else if (handoff_tid) {
+                if (old_owner) detach_owner_pi(*old_owner, rec_idx);
+                if (auto* ar = arenas_.addr_recs.get_idx_mut(rec_idx)) {
+                  ar->owner_thread = handoff_tid;
+                }
+                attach_owner_pi(*handoff_tid, rec_idx);
+              } else if (old_owner) {
+                propagate_pi_boost(*old_owner, 0u);
+              }
+              ok(woken);
+            },
+
             [&](const auto&) noexcept { err(ValidationError::Unsupported); },
         },
         *decoded);
@@ -1560,9 +3325,7 @@ class Kernel {
   void demote_running_to_ready(CpuId cpu, GenId<ThreadTag> tid) noexcept {
     if (auto* t = arenas_.threads.get_idx_mut(tid.idx)) {
       if (auto* act = t->lifecycle.get_if<ThreadActive>()) {
-        const auto* s = arenas_.scheds.get_idx(act->sched);
-        const Priority prio = s ? s->base_priority() : FixedPriority::default_priority().as_priority();
-        act->exec = ExecReady{prio};
+        act->exec = ExecReady{t->prio.effective()};
         act->arrival = Instant{now_.ns + 1u};
         KernelThreadStore ts{&arenas_};
         rq_sync(rq_, ts, tid.idx);
@@ -1573,6 +3336,7 @@ class Kernel {
 
   template <HwDevice H>
   void terminate_running_thread(H& hw, CpuId cpu, GenId<ThreadTag> tid, u8) noexcept {
+    clear_thread_addr_ownership(tid);
     KernelThreadStore ts{&arenas_};
     rq_unlink(rq_, ts, tid.idx);
     qstd::Optional<SlotIdx<DomainTag>> owner_idx{};
@@ -1597,11 +3361,7 @@ class Kernel {
     if (auto cur = current_[cpu.index()]) {
       Priority cur_prio{0};
       if (const auto* t = arenas_.threads.get_idx(cur->idx)) {
-        if (const auto* act = t->lifecycle.get_if<ThreadActive>()) {
-          if (const auto* s = arenas_.scheds.get_idx(act->sched)) {
-            cur_prio = s->base_priority();
-          }
-        }
+        cur_prio = t->prio.effective();
       }
       if (auto best = rq_best_for(rq_, ts, cpu)) {
         if (auto bk = ts.rq_key(*best); bk && bk->level > cur_prio) {

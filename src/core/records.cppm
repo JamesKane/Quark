@@ -152,6 +152,17 @@ struct SchedRecord {
 // ---------------------------------------------------------------------------
 // Thread Execution & Lifecycle Records
 // ---------------------------------------------------------------------------
+struct PriorityState {
+  Priority base{FixedPriority::default_priority().as_priority()};
+  Priority boost{0};
+  qstd::Array<qstd::Optional<SlotIdx<AddrRecTag>>, 4> owned_waits{};
+
+  constexpr Priority effective() const noexcept {
+    return (base > boost) ? base : boost;
+  }
+  constexpr bool operator==(const PriorityState&) const noexcept = default;
+};
+
 struct PlacementFloating {
   CpuId home{CpuId::boot()};
   constexpr bool operator==(const PlacementFloating&) const noexcept = default;
@@ -161,6 +172,26 @@ struct PlacementPinned {
   constexpr bool operator==(const PlacementPinned&) const noexcept = default;
 };
 using CpuPlacement = qstd::Variant<PlacementFloating, PlacementPinned>;
+
+struct BlockIpcReply {
+  GenId<CallTag> call;
+  constexpr bool operator==(const BlockIpcReply&) const noexcept = default;
+};
+struct BlockIpcReceive {
+  GenId<EndpointTag> endpoint;
+  bool replied_prior{false};
+  constexpr bool operator==(const BlockIpcReceive&) const noexcept = default;
+};
+struct BlockWaitSet {
+  GenId<WaitSetTag> waitset;
+  NonZeroU8 max_events{NonZeroU8::const_unchecked(1u)};
+  constexpr bool operator==(const BlockWaitSet&) const noexcept = default;
+};
+struct BlockAddrWait {
+  SlotIdx<AddrRecTag> rec;
+  constexpr bool operator==(const BlockAddrWait&) const noexcept = default;
+};
+using BlockReason = qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait>;
 
 struct ExecReady {
   Priority queued_level{0};
@@ -172,6 +203,8 @@ struct ExecRunning {
   constexpr bool operator==(const ExecRunning&) const noexcept = default;
 };
 struct ExecBlocked {
+  BlockReason reason;
+  qstd::Optional<Instant> deadline{};
   constexpr bool operator==(const ExecBlocked&) const noexcept = default;
 };
 using ExecState = qstd::Variant<ExecReady, ExecRunning, ExecBlocked>;
@@ -206,10 +239,141 @@ struct ThreadRecord {
   GenId<DomainTag> domain;
   CpuPlacement placement{PlacementFloating{CpuId::boot()}};
   ThreadLifecycle lifecycle;
+  PriorityState prio{};
   RqLink rq{RqLink::none()};
+  MsgBlock msg_slot{};
+  qstd::Optional<UserPtr> out_va{};
   Completion last_completion{};
 
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
+};
+
+// ---------------------------------------------------------------------------
+// IPC, Signal, WaitSet & AddrWait Records
+// ---------------------------------------------------------------------------
+inline constexpr u16 kDefaultEndpointQlimit = 64;
+
+template <typename Tag>
+struct Links {
+  qstd::Optional<SlotIdx<Tag>> prev{};
+  qstd::Optional<SlotIdx<Tag>> next{};
+  static constexpr Links empty() noexcept { return Links{}; }
+  constexpr bool operator==(const Links&) const noexcept = default;
+};
+
+struct EndpointRecord {
+  GenId<DomainTag> owner;
+  NonZeroU16 qlimit{*NonZeroU16::from_raw(kDefaultEndpointQlimit)};
+  u16 queued{0};
+  qstd::Optional<SlotIdx<CallTag>> queue_head{};
+  qstd::Optional<SlotIdx<CallTag>> queue_tail{};
+  qstd::Optional<SlotIdx<CallTag>> serving_head{};
+  u32 handle_refs{0};
+  constexpr bool operator==(const EndpointRecord&) const noexcept = default;
+};
+
+struct CallCapCopied {
+  Capability cap;
+  constexpr bool operator==(const CallCapCopied&) const noexcept = default;
+};
+struct CallCapMoving {
+  HandleId handle{HandleId::self_handle()};
+  u16 mask{0};
+  constexpr bool operator==(const CallCapMoving&) const noexcept = default;
+};
+using CallCap = qstd::Variant<CallCapCopied, CallCapMoving>;
+
+enum class CallPhaseKind : u8 {
+  Queued = 0,
+  InProgress = 1,
+  Abandoned = 2,
+};
+
+struct CallRecord {
+  GenId<EndpointTag> endpoint;
+  GenId<ThreadTag> caller_thread;
+  GenId<DomainTag> caller_domain;
+  Badge badge{Badge::none()};
+  qstd::Array<qstd::Optional<CallCap>, kMaxMsgCaps> caps{};
+  Links<CallTag> on_endpoint{Links<CallTag>::empty()};
+  CallPhaseKind phase{CallPhaseKind::Queued};
+  qstd::Optional<GenId<DomainTag>> server_domain{};
+  qstd::Optional<GenId<ThreadTag>> server_thread{};
+  constexpr bool operator==(const CallRecord&) const noexcept = default;
+};
+
+struct SignalRecord {
+  GenId<DomainTag> owner;
+  EventBits bits{EventBits::none()};
+  u32 handle_refs{0};
+  constexpr bool operator==(const SignalRecord&) const noexcept = default;
+};
+
+struct WaitSetRecord {
+  GenId<DomainTag> owner;
+  qstd::Optional<SlotIdx<RegTag>> regs_head{};
+  qstd::Optional<SlotIdx<RegTag>> ready_head{};
+  qstd::Optional<SlotIdx<RegTag>> ready_tail{};
+  u32 registrations{0};
+  u32 handle_refs{0};
+  constexpr bool operator==(const WaitSetRecord&) const noexcept = default;
+};
+
+struct WaitSourceSignal {
+  GenId<SignalTag> id;
+  constexpr bool operator==(const WaitSourceSignal&) const noexcept = default;
+};
+struct WaitSourceEndpoint {
+  GenId<EndpointTag> id;
+  constexpr bool operator==(const WaitSourceEndpoint&) const noexcept = default;
+};
+struct WaitSourceDomain {
+  GenId<DomainTag> id;
+  constexpr bool operator==(const WaitSourceDomain&) const noexcept = default;
+};
+using WaitSource = qstd::Variant<WaitSourceSignal, WaitSourceEndpoint, WaitSourceDomain>;
+
+constexpr Kind wait_source_kind(const WaitSource& s) noexcept {
+  if (s.holds<WaitSourceSignal>()) return Kind::Signal;
+  if (s.holds<WaitSourceEndpoint>()) return Kind::Endpoint;
+  return Kind::Domain;
+}
+
+struct ReadyLink {
+  EventBits bits{EventBits::none()};
+  bool source_dead{false};
+  Instant since{Instant::zero()};
+  qstd::Optional<SlotIdx<RegTag>> next{};
+  constexpr bool operator==(const ReadyLink&) const noexcept = default;
+};
+
+struct RegRecord {
+  SlotIdx<WaitSetTag> waitset;
+  WaitSource source;
+  RegKey key{0};
+  EventBits mask{EventBits::none()};
+  qstd::Optional<SlotIdx<RegTag>> next_reg{};
+  qstd::Optional<ReadyLink> ready{};
+  constexpr bool operator==(const RegRecord&) const noexcept = default;
+};
+
+struct AddrKeyPrivate {
+  SlotIdx<DomainTag> domain;
+  Va va;
+  constexpr bool operator==(const AddrKeyPrivate&) const noexcept = default;
+};
+struct AddrKeyShared {
+  SlotIdx<MemoryTag> memory;
+  u64 byte_offset{0};
+  constexpr bool operator==(const AddrKeyShared&) const noexcept = default;
+};
+using AddrKey = qstd::Variant<AddrKeyPrivate, AddrKeyShared>;
+
+struct AddrRec {
+  AddrKey key;
+  qstd::Optional<GenId<ThreadTag>> owner_thread{};
+  u32 waiter_count{0};
+  constexpr bool operator==(const AddrRec&) const noexcept = default;
 };
 
 // ---------------------------------------------------------------------------
@@ -294,6 +458,10 @@ enum class InvariantError : u8 {
   CpuStateMismatch = 6,
   MemoryMapRefsMismatch = 7,
   LiveThreadsMismatch = 8,
+  EndpointQueueMalformed = 9,
+  WaitSetMalformed = 10,
+  HandleRefsMismatch = 11,
+  OwnedWaitMismatch = 12,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -306,6 +474,10 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::CpuStateMismatch: return "CpuStateMismatch";
     case InvariantError::MemoryMapRefsMismatch: return "MemoryMapRefsMismatch";
     case InvariantError::LiveThreadsMismatch: return "LiveThreadsMismatch";
+    case InvariantError::EndpointQueueMalformed: return "EndpointQueueMalformed";
+    case InvariantError::WaitSetMalformed: return "WaitSetMalformed";
+    case InvariantError::HandleRefsMismatch: return "HandleRefsMismatch";
+    case InvariantError::OwnedWaitMismatch: return "OwnedWaitMismatch";
   }
   return "Unknown";
 }
@@ -323,6 +495,12 @@ struct KernelArenas {
   Arena<MappingRecord, MapRecTag> mappings{};
   Arena<CapChunkRecord, CapChunkTag> cap_chunks{};
   Arena<CapDirRecord, CapDirTag> cap_dirs{};
+  Arena<EndpointRecord, EndpointTag> endpoints{};
+  Arena<CallRecord, CallTag> calls{};
+  Arena<SignalRecord, SignalTag> signals{};
+  Arena<WaitSetRecord, WaitSetTag> waitsets{};
+  Arena<RegRecord, RegTag> regs{};
+  Arena<AddrRec, AddrRecTag> addr_recs{};
   FrameTable frames{};
 
   KernelArenas() noexcept = default;
@@ -338,5 +516,11 @@ static_assert(qstd::is_trivially_copyable_v<ThreadRecord>);
 static_assert(qstd::is_trivially_copyable_v<MemoryRecord>);
 static_assert(qstd::is_trivially_copyable_v<RegionRecord>);
 static_assert(qstd::is_trivially_copyable_v<MappingRecord>);
+static_assert(qstd::is_trivially_copyable_v<EndpointRecord>);
+static_assert(qstd::is_trivially_copyable_v<CallRecord>);
+static_assert(qstd::is_trivially_copyable_v<SignalRecord>);
+static_assert(qstd::is_trivially_copyable_v<WaitSetRecord>);
+static_assert(qstd::is_trivially_copyable_v<RegRecord>);
+static_assert(qstd::is_trivially_copyable_v<AddrRec>);
 
 }  // namespace quark::core

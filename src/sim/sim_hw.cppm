@@ -73,6 +73,12 @@ struct HostKernelCapacities {
   usize mappings{128};
   usize cap_chunks{64};
   usize cap_dirs{32};
+  usize endpoints{32};
+  usize calls{64};
+  usize signals{32};
+  usize waitsets{16};
+  usize regs{64};
+  usize addr_recs{32};
   usize frames{256};
 };
 
@@ -88,6 +94,12 @@ class HostKernelBacking {
         mappings_(caps.mappings),
         cap_chunks_(caps.cap_chunks),
         cap_dirs_(caps.cap_dirs),
+        endpoints_(caps.endpoints),
+        calls_(caps.calls),
+        signals_(caps.signals),
+        waitsets_(caps.waitsets),
+        regs_(caps.regs),
+        addr_recs_(caps.addr_recs),
         frames_(caps.frames) {}
 
   HostKernelBacking(const HostKernelBacking&) = delete;
@@ -115,6 +127,18 @@ class HostKernelBacking {
         qstd::Span<Slot<CapChunkRecord, CapChunkTag>>(cap_chunks_.data(), cap_chunks_.size()));
     a.cap_dirs = Arena<CapDirRecord, CapDirTag>::init(
         qstd::Span<Slot<CapDirRecord, CapDirTag>>(cap_dirs_.data(), cap_dirs_.size()));
+    a.endpoints = Arena<EndpointRecord, EndpointTag>::init(
+        qstd::Span<Slot<EndpointRecord, EndpointTag>>(endpoints_.data(), endpoints_.size()));
+    a.calls = Arena<CallRecord, CallTag>::init(
+        qstd::Span<Slot<CallRecord, CallTag>>(calls_.data(), calls_.size()));
+    a.signals = Arena<SignalRecord, SignalTag>::init(
+        qstd::Span<Slot<SignalRecord, SignalTag>>(signals_.data(), signals_.size()));
+    a.waitsets = Arena<WaitSetRecord, WaitSetTag>::init(
+        qstd::Span<Slot<WaitSetRecord, WaitSetTag>>(waitsets_.data(), waitsets_.size()));
+    a.regs = Arena<RegRecord, RegTag>::init(
+        qstd::Span<Slot<RegRecord, RegTag>>(regs_.data(), regs_.size()));
+    a.addr_recs = Arena<AddrRec, AddrRecTag>::init(
+        qstd::Span<Slot<AddrRec, AddrRecTag>>(addr_recs_.data(), addr_recs_.size()));
     a.frames = FrameTable::init(
         qstd::Span<FrameView>(frames_.data(), frames_.size()), granule);
     return a;
@@ -130,6 +154,12 @@ class HostKernelBacking {
   std::vector<Slot<MappingRecord, MapRecTag>> mappings_;
   std::vector<Slot<CapChunkRecord, CapChunkTag>> cap_chunks_;
   std::vector<Slot<CapDirRecord, CapDirTag>> cap_dirs_;
+  std::vector<Slot<EndpointRecord, EndpointTag>> endpoints_;
+  std::vector<Slot<CallRecord, CallTag>> calls_;
+  std::vector<Slot<SignalRecord, SignalTag>> signals_;
+  std::vector<Slot<WaitSetRecord, WaitSetTag>> waitsets_;
+  std::vector<Slot<RegRecord, RegTag>> regs_;
+  std::vector<Slot<AddrRec, AddrRecTag>> addr_recs_;
   std::vector<FrameView> frames_;
 };
 

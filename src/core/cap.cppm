@@ -584,6 +584,24 @@ constexpr qstd::Expected<Capability, SyscallError> cap_table_reserve(
   return cap;
 }
 
+/// Peeks a reserved handle's Capability without mutating the slot.
+constexpr qstd::Optional<Capability> cap_table_peek_reserved(
+    const CapChunkList& table,
+    const Arena<CapChunkRecord, CapChunkTag>& chunks,
+    const Arena<CapDirRecord, CapDirTag>& dirs,
+    HandleId h,
+    SlotIdx<CallTag> call) noexcept {
+  auto loc = cap_slot_loc(table, dirs, h.index);
+  if (!loc) return qstd::nullopt;
+  const auto* chunk = chunks.get_idx(loc->chunk);
+  if (chunk == nullptr) return qstd::nullopt;
+  const auto* res = chunk->slots[loc->offset].get_if<CapSlotReserved>();
+  if (res == nullptr || res->gen.raw_value != h.gen || res->call != call) {
+    return qstd::nullopt;
+  }
+  return res->cap;
+}
+
 /// Restores a reserved handle on IPC call failure/peer death (`Reserved -> Live`).
 constexpr bool cap_table_unreserve(
     const CapChunkList& table,

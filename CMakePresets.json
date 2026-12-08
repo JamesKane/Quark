@@ -21,6 +21,14 @@
       }
     },
     {
+      "name": "host-fast",
+      "inherits": "host-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "QUARK_ENABLE_SANITIZERS": "OFF"
+      }
+    },
+    {
       "name": "host-release",
       "inherits": "host-base",
       "cacheVariables": {
@@ -72,6 +80,7 @@
   ],
   "buildPresets": [
     { "name": "host", "configurePreset": "host" },
+    { "name": "host-fast", "configurePreset": "host-fast" },
     { "name": "host-release", "configurePreset": "host-release" },
     { "name": "amd64", "configurePreset": "amd64" },
     { "name": "amd64-release", "configurePreset": "amd64-release" },
@@ -82,6 +91,7 @@
   ],
   "testPresets": [
     { "name": "host", "configurePreset": "host", "output": { "outputOnFailure": true }, "execution": { "jobs": 8 } },
+    { "name": "host-fast", "configurePreset": "host-fast", "output": { "outputOnFailure": true }, "execution": { "jobs": 8 } },
     { "name": "host-release", "configurePreset": "host-release", "output": { "outputOnFailure": true }, "execution": { "jobs": 8 } },
     { "name": "amd64", "configurePreset": "amd64", "output": { "outputOnFailure": true } },
     { "name": "amd64-release", "configurePreset": "amd64-release", "output": { "outputOnFailure": true } },

@@ -86,6 +86,7 @@ if(QUARK_HOST_BUILD)
   quark_add_host_test(quark_cap_dir_tests tests/cap_dir_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_sim_hw_tests tests/sim_hw_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_vertical_slice_tests tests/vertical_slice_tests.cpp quark_sim quark_core quark_abi quark_std)
+  quark_add_host_test(quark_ipc_tests tests/ipc_tests.cpp quark_sim quark_core quark_abi quark_std)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)

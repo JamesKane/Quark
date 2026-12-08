@@ -113,7 +113,7 @@ QTEST(frame_table_drain_transitions_and_corruption_detection) {
 
     // Transition to draining -> now invariants pass, and finish_drain frees it
     const auto f0 = *SlotIdx<FrameTag>::from_raw(0);
-    QREQUIRE(ft.begin_drain(f0, *SlotIdx<DrainTag>::from_raw(0)));
+    QREQUIRE(ft.begin_drain(f0, FlushEpoch{1u}));
     QEXPECT(ft.check_invariants());
     QREQUIRE(ft.finish_drain(f0));
     QEXPECT(ft.free_count() == 2);

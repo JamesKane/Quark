@@ -27,6 +27,12 @@ constinit Array<Slot<RegionRecord, RegionTag>, 8> g_regions{};
 constinit Array<Slot<MappingRecord, MapRecTag>, 16> g_mappings{};
 constinit Array<Slot<CapChunkRecord, CapChunkTag>, 8> g_cap_chunks{};
 constinit Array<Slot<CapDirRecord, CapDirTag>, 4> g_cap_dirs{};
+constinit Array<Slot<EndpointRecord, EndpointTag>, 8> g_endpoints{};
+constinit Array<Slot<CallRecord, CallTag>, 8> g_calls{};
+constinit Array<Slot<SignalRecord, SignalTag>, 8> g_signals{};
+constinit Array<Slot<WaitSetRecord, WaitSetTag>, 4> g_waitsets{};
+constinit Array<Slot<RegRecord, RegTag>, 8> g_regs{};
+constinit Array<Slot<AddrRec, AddrRecTag>, 8> g_addr_recs{};
 constinit Array<FrameView, 32> g_frames{};
 
 struct BareMetalConsole {
@@ -115,6 +121,12 @@ KernelArenas init_bare_metal_arenas() noexcept {
   a.mappings = Arena<MappingRecord, MapRecTag>::init(g_mappings);
   a.cap_chunks = Arena<CapChunkRecord, CapChunkTag>::init(g_cap_chunks);
   a.cap_dirs = Arena<CapDirRecord, CapDirTag>::init(g_cap_dirs);
+  a.endpoints = Arena<EndpointRecord, EndpointTag>::init(g_endpoints);
+  a.calls = Arena<CallRecord, CallTag>::init(g_calls);
+  a.signals = Arena<SignalRecord, SignalTag>::init(g_signals);
+  a.waitsets = Arena<WaitSetRecord, WaitSetTag>::init(g_waitsets);
+  a.regs = Arena<RegRecord, RegTag>::init(g_regs);
+  a.addr_recs = Arena<AddrRec, AddrRecTag>::init(g_addr_recs);
   a.frames = FrameTable::init(g_frames, Granule::K4);
   return a;
 }
