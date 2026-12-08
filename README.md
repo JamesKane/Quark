@@ -1,6 +1,8 @@
 # Quark Micro-Kernel (Modern C++26)
 
-**Quark** is a capability micro-kernel rewritten in **modern C++26** (Clang 23+, C++ Modules, Concepts, Deducing `this`, Freestanding Algebraic Types), targeting **AArch64 (`arm64`)**, **x86-64 (`amd64`)**, and **RISC-V 64 (`rv64`)**, with a host-side simulator, bounded BFS model checker (`quark_sim`), and Tier 1 benchmark harness (`quark_bench`).
+**Quark** is a capability micro-kernel being rewritten in **modern C++26** (Clang 23+, C++ Modules, Concepts, Deducing `this`, Freestanding Algebraic Types), targeting **AArch64 (`arm64`)**, **x86-64 (`amd64`)**, and **RISC-V 64 (`rv64`)**, with a planned host-side simulator, bounded BFS model checker (`quark_sim`), and Tier 1 benchmark harness (`quark_bench`).
+
+> **Implementation status:** Currently implemented: freestanding `quark.std`, complete Wire ABI v1 (`tools/gen-abi.py` + `quark.abi` + C23/C++26 conformance + Swift 6.4 golden vectors), Clang 23 multi-arch toolchain & bloat gates, and minimal QEMU boot smoke stubs on `arm64`/`amd64`/`rv64`. Planned: full `quark.core` (arenas, domains, scheduler, memory/CoW, IPC, DMA leases, `check_invariants()`), `quark_sim` (simulator + BFS checker), `quark_bench`, and full EL0/Ring-3/U-mode HALs.
 
 Quark combines strict systems discipline — **zero kernel heap, zero exceptions, zero RTTI, zero vtables, zero global constructors, boot-sized generational arenas, `K`-bounded continuations, and host-side bounded state-space checking** — with **Algebraic Data Types (ADTs)** and **C++26 Concepts** so illegal kernel states are unrepresentable by construction and remaining invariants are continuously verified by `Kernel::check_invariants()`.
 
@@ -37,12 +39,15 @@ Quark combines strict systems discipline — **zero kernel heap, zero exceptions
 src/
   qstd/              # Freestanding C++26 vocabulary module (quark.std: Variant, Expected, Optional, Span, Array, BitFlags)
   abi/               # Wire types, rights, 65-call Request decoder, AbiManifest SHA-256 (quark.abi)
-  core/              # Pure freestanding C++26 micro-kernel core (quark.core: Kernel, Arenas, HwDevice concept)
-  sim/               # Host simulator (SimHw, SimMachine, BFS Checker, Rng)
-  bench/             # Tier 1 host benchmark harness (CountingHw, JSONL output)
+  core/              # Pure freestanding C++26 micro-kernel core (quark.core — HwDevice concept; full core planned)
+  sim/               # [Planned] Host simulator (SimHw, SimMachine, BFS Checker, Rng)
+  bench/             # [Planned] Tier 1 host benchmark harness (CountingHw, JSONL output)
 tests/
-  abi/               # Wire ABI & decoder unit tests
-  sim/               # Simulator, fuzz, SMP, and BFS model-check suites
+  qtest.hpp          # Fast zero-dependency C++26 test harness
+  qstd_tests.cpp     # Freestanding qstd constexpr, triviality, and move-only tests
+  abi_tests.cpp      # Wire ABI, 65-call MBZ, boundary sweep, and Swift 6.4 golden vector tests
+  abi_conformance_tests.cpp # Single-source C23 header vs C++26 module static_assert checks
+  sim/               # [Planned] Simulator, fuzz, SMP, and BFS model-check suites
 arch/
   common/            # Shared bare-metal glue: rt_bss.c, Console, ThreadFrames, ElfLoader, VirtHw, Main
   arm64/             # AArch64 EL1/EL0 HAL: boot.S, vectors.S, hal.c, link.ld

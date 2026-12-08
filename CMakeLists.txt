@@ -52,18 +52,30 @@ if(QUARK_HOST_BUILD)
     target_compile_options(${_t} PRIVATE ${_host_kernel_flags})
   endforeach()
 
-  # Host smoke / unit test executable
-  add_executable(quark_host_tests tests/host_smoke.cpp)
-  target_link_libraries(quark_host_tests PRIVATE quark_core quark_abi quark_std)
-  target_compile_options(quark_host_tests PRIVATE
-    -Wall -Wextra -Wpedantic -Werror
-    $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
-  )
-  if(QUARK_ENABLE_SANITIZERS)
-    target_link_options(quark_host_tests PRIVATE -fsanitize=address,undefined)
-  endif()
+  function(quark_add_host_test name source)
+    add_executable(${name} ${source})
+    target_include_directories(${name} PRIVATE "${CMAKE_SOURCE_DIR}/include")
+    target_link_libraries(${name} PRIVATE quark_core quark_abi quark_std)
+    target_compile_options(${name} PRIVATE
+      -Wall -Wextra -Wpedantic -Werror
+      $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>
+    )
+    if(QUARK_ENABLE_SANITIZERS)
+      target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+  endfunction()
 
-  add_test(NAME quark_host_smoke COMMAND quark_host_tests)
+  quark_add_host_test(quark_std_tests tests/qstd_tests.cpp)
+  quark_add_host_test(quark_abi_tests tests/abi_tests.cpp)
+  quark_add_host_test(quark_abi_conformance_tests tests/abi_conformance_tests.cpp)
+
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME abi_manifest_check
+      COMMAND ${Python3_EXECUTABLE} "${CMAKE_SOURCE_DIR}/tools/gen-abi.py" --check
+    )
+  endif()
   return()
 endif()
 
@@ -71,7 +83,7 @@ endif()
 # Bare-metal kernel build (amd64, arm64, rv64)
 # ---------------------------------------------------------------------------
 
-# Freestanding C23 runtime (memcpy/memset/memmove/memcmp, stack protector, int128)
+# Freestanding C23 runtime (memcpy/memset/memmove/memcmp, stack protector)
 add_library(quark_rt STATIC
   rt/string.c
   rt/stack_protector.c
@@ -116,12 +128,13 @@ add_custom_command(TARGET kernel.elf POST_BUILD
     -DNM=${CMAKE_NM}
     -DREADELF=${CMAKE_READELF}
     -DIMAGE=$<TARGET_FILE:kernel.elf>
+    "-DARCHIVES=$<TARGET_FILE:quark_std>;$<TARGET_FILE:quark_abi>;$<TARGET_FILE:quark_core>"
     -P "${CMAKE_SOURCE_DIR}/cmake/CheckNoRuntimeBloat.cmake"
   COMMAND ${CMAKE_COMMAND}
     "-DSOURCES=${QUARK_KERNEL_CPP_SOURCES}"
     -DSTAMP=${CMAKE_BINARY_DIR}/kernel_discipline.stamp
     -P "${CMAKE_SOURCE_DIR}/cmake/CheckKernelDiscipline.cmake"
-  COMMENT "Verifying zero C++ runtime bloat and kernel discipline in kernel.elf"
+  COMMENT "Verifying zero C++ runtime bloat (ELF + static libs) and kernel discipline"
   VERBATIM
 )
 
@@ -141,6 +154,6 @@ if(QEMU_BIN)
   add_test(NAME qemu_boot_smoke_${QUARK_ARCH} COMMAND ${QEMU_BIN} ${QEMU_ARGS})
   set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
     TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "QUARK-CPP26.*BOOT OK"
+    PASS_REGULAR_EXPRESSION "QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
   )
 endif()

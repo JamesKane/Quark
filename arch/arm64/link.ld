@@ -10,10 +10,10 @@ SECTIONS {
 
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.*)
-        *(.got .got.*)
     }
 
     .data : ALIGN(4096) {
+        *(.got .got.*)
         *(.data .data.*)
     }
 

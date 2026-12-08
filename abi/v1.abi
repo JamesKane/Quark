@@ -1,0 +1,305 @@
+abi_version 1
+status 0x00 OK
+status 0x01 BAD_HANDLE
+status 0x02 REVOKED
+status 0x03 NO_RIGHTS
+status 0x04 KIND_MISMATCH
+status 0x05 NOT_TRANSFERABLE
+status 0x06 PEER_DEAD
+status 0x07 WOULD_BLOCK
+status 0x08 TIMED_OUT
+status 0x09 NOT_STOPPED
+status 0x0A ALREADY_STARTED
+status 0x0B QUARANTINED
+status 0x0C LEASE_ENDING
+status 0x0D BUSY
+status 0x0E NO_MEMORY
+status 0x0F BUDGET_EXCEEDED
+status 0x10 QUEUE_FULL
+status 0x11 INVALID
+status 0x12 POLICY_DENIED
+status 0x13 UNSUPPORTED
+status 0x14 CONFLICT
+status 0x15 INTERRUPTED
+status 0x16 OUT_OF_RANGE
+kind 0x00 DOMAIN
+kind 0x01 THREAD
+kind 0x02 SCHED_CONTEXT
+kind 0x03 SUSPEND_TOKEN
+kind 0x04 FAULT_TOKEN
+kind 0x05 MEMORY
+kind 0x06 REGION
+kind 0x07 LOAN_TOKEN
+kind 0x08 ENDPOINT
+kind 0x09 REPLY_TOKEN
+kind 0x0A SIGNAL
+kind 0x0B WAIT_SET
+kind 0x0C LEASE
+kind 0x0D WINDOW
+kind 0x0E LINE
+kind 0x0F STREAM
+kind 0x10 TRAP
+kind 0x11 PART
+right DOMAIN 0 COPY 0x0001
+right DOMAIN 1 KILL 0x0002
+right DOMAIN 2 MAP 0x0004
+right DOMAIN 3 THREAD 0x0008
+right DOMAIN 4 FAULT_BIND 0x0010
+right DOMAIN 5 WATCH 0x0020
+right DOMAIN 6 POLICY 0x0040
+right DOMAIN 7 INSTALL 0x0080
+right THREAD 0 COPY 0x0001
+right THREAD 1 START 0x0002
+right THREAD 2 SUSPEND 0x0004
+right THREAD 3 STATE_READ 0x0008
+right THREAD 4 STATE_WRITE 0x0010
+right THREAD 5 SCHED_BIND 0x0020
+right THREAD 6 FAULT_BIND 0x0040
+right SCHED_CONTEXT 0 COPY 0x0001
+right SCHED_CONTEXT 1 BIND 0x0002
+right SCHED_CONTEXT 2 CONFIGURE 0x0004
+right SCHED_CONTEXT 3 DERIVE 0x0008
+right SCHED_CONTEXT 4 INFO 0x0010
+right SCHED_CONTEXT 5 DESTROY 0x0020
+right SUSPEND_TOKEN 0 TRANSFER 0x0001
+right FAULT_TOKEN 0 TRANSFER 0x0001
+right FAULT_TOKEN 1 RESOLVE 0x0002
+right MEMORY 0 COPY 0x0001
+right MEMORY 1 READ 0x0002
+right MEMORY 2 WRITE 0x0004
+right MEMORY 3 EXEC 0x0008
+right MEMORY 4 CLONE 0x0010
+right MEMORY 5 DMA 0x0020
+right MEMORY 6 DESTROY 0x0040
+right REGION 0 COPY 0x0001
+right REGION 1 MAP_RO 0x0002
+right REGION 2 MAP_RW 0x0004
+right REGION 3 MAP_RX 0x0008
+right REGION 4 SUBREGION 0x0010
+right REGION 5 DESTROY 0x0020
+right LOAN_TOKEN 0 TRANSFER 0x0001
+right LOAN_TOKEN 1 DETACH 0x0002
+right ENDPOINT 0 COPY 0x0001
+right ENDPOINT 1 CALL 0x0002
+right ENDPOINT 2 RECV 0x0004
+right ENDPOINT 3 WATCH 0x0008
+right ENDPOINT 4 DESTROY 0x0010
+right REPLY_TOKEN 0 TRANSFER 0x0001
+right REPLY_TOKEN 1 REPLY 0x0002
+right SIGNAL 0 COPY 0x0001
+right SIGNAL 1 RAISE 0x0002
+right SIGNAL 2 WATCH 0x0004
+right SIGNAL 3 DESTROY 0x0008
+right WAIT_SET 0 COPY 0x0001
+right WAIT_SET 1 WATCH_CTL 0x0002
+right WAIT_SET 2 WAIT 0x0004
+right WAIT_SET 3 DESTROY 0x0008
+right LEASE 0 COPY 0x0001
+right LEASE 1 HOLD 0x0002
+right LEASE 2 MANAGE 0x0004
+right LEASE 3 WATCH 0x0008
+right LEASE 4 MINT_CHILD 0x0010
+right LEASE 5 MINT_PART 0x0020
+right LEASE 6 MMIO 0x0040
+right LEASE 7 IRQ 0x0080
+right LEASE 8 DMA 0x0100
+right LEASE 9 TRAP 0x0200
+right WINDOW 0 COPY 0x0001
+right WINDOW 1 MAP_RO 0x0002
+right WINDOW 2 MAP_RW 0x0004
+right LINE 0 COPY 0x0001
+right LINE 1 ACK 0x0002
+right LINE 2 WATCH 0x0004
+right STREAM 0 COPY 0x0001
+right STREAM 1 DMA_ATTACH 0x0002
+right STREAM 2 WATCH 0x0004
+right STREAM 3 RELEASE_Q 0x0008
+right TRAP 0 COPY 0x0001
+right TRAP 1 READ 0x0002
+right TRAP 2 WRITE 0x0004
+right PART 0 TRANSFER 0x0001
+right PART 1 CLAIM 0x0002
+syscall 0x00 CAP_CLOSE
+syscall 0x01 CAP_DESTROY
+syscall 0x02 CAP_ATTENUATE
+syscall 0x03 CAP_COPY
+syscall 0x04 CAP_TRANSFER
+syscall 0x05 CAP_INFO
+syscall 0x06 DOMAIN_CREATE
+syscall 0x07 DOMAIN_KILL
+syscall 0x08 DOMAIN_SET_POLICY
+syscall 0x09 DOMAIN_INFO
+syscall 0x0A THREAD_CREATE
+syscall 0x0B THREAD_START
+syscall 0x0C THREAD_EXIT
+syscall 0x0D THREAD_YIELD
+syscall 0x0E THREAD_SUSPEND
+syscall 0x0F THREAD_READ_STATE
+syscall 0x10 THREAD_WRITE_STATE
+syscall 0x11 THREAD_SET_TLS
+syscall 0x12 FAULT_BIND
+syscall 0x13 FAULT_RESOLVE
+syscall 0x14 SCHED_CREATE
+syscall 0x15 SCHED_CONFIGURE
+syscall 0x16 SCHED_BIND
+syscall 0x17 SCHED_INFO
+syscall 0x18 MEM_CREATE
+syscall 0x19 MEM_CLONE_COW
+syscall 0x1A REGION_CREATE
+syscall 0x1B REGION_DESTROY
+syscall 0x1C REGION_MAP
+syscall 0x1D REGION_UNMAP
+syscall 0x1E REGION_PROTECT
+syscall 0x1F ENDPOINT_CREATE
+syscall 0x20 IPC_CALL
+syscall 0x21 IPC_RECV
+syscall 0x22 IPC_REPLY
+syscall 0x23 IPC_REPLY_RECV
+syscall 0x24 SIGNAL_CREATE
+syscall 0x25 SIGNAL_RAISE
+syscall 0x26 WAITSET_CREATE
+syscall 0x27 WAITSET_WATCH
+syscall 0x28 WAITSET_UNWATCH
+syscall 0x29 WAITSET_WAIT
+syscall 0x2A ADDR_WAIT
+syscall 0x2B ADDR_WAKE
+syscall 0x2C LEASE_MINT
+syscall 0x2D LEASE_GRANT
+syscall 0x2E LEASE_END
+syscall 0x2F LEASE_RELEASE
+syscall 0x30 LEASE_DONE
+syscall 0x31 LEASE_QUERY
+syscall 0x32 PART_MINT
+syscall 0x33 PART_CLAIM
+syscall 0x34 HW_MINT
+syscall 0x35 HW_OP
+syscall 0x36 DMA_ATTACH
+syscall 0x37 DMA_DETACH
+syscall 0x38 TIME_NOW
+syscall 0x39 DEBUG_OP
+syscall 0x3A THREAD_INTERRUPT
+syscall 0x3B DOMAIN_ROOT_REGION
+syscall 0x3C ENDPOINT_MINT
+syscall 0x3D STREAM_QUERY
+syscall 0x3E TRAP_QUERY
+syscall 0x3F PART_REVOKE
+syscall 0x40 LINE_ACK
+struct quark_msg_block_t size=304 align=8
+field quark_msg_block_t.tag offset=0x0
+field quark_msg_block_t.data_len offset=0x8
+field quark_msg_block_t.cap_count offset=0xA
+field quark_msg_block_t.flags offset=0xB
+field quark_msg_block_t.badge offset=0xC
+field quark_msg_block_t.caps offset=0x10
+field quark_msg_block_t.rights offset=0x28
+field quark_msg_block_t.pad offset=0x2E
+field quark_msg_block_t.data offset=0x30
+struct quark_event_record_t size=32 align=8
+field quark_event_record_t.source_kind offset=0x0
+field quark_event_record_t.flags offset=0x2
+field quark_event_record_t.reserved offset=0x4
+field quark_event_record_t.key offset=0x8
+field quark_event_record_t.bits offset=0x10
+field quark_event_record_t.timestamp_ns offset=0x18
+struct quark_lease_spec_t size=96 align=8
+field quark_lease_spec_t.mmio offset=0x0
+field quark_lease_spec_t.rid_lo offset=0x40
+field quark_lease_spec_t.rid_hi offset=0x42
+field quark_lease_spec_t.bus_lo offset=0x44
+field quark_lease_spec_t.bus_hi offset=0x45
+field quark_lease_spec_t.msi_budget offset=0x46
+field quark_lease_spec_t.flags offset=0x48
+field quark_lease_spec_t.object_quota offset=0x4C
+field quark_lease_spec_t.ports offset=0x50
+field quark_lease_spec_t.wire_lo offset=0x58
+field quark_lease_spec_t.wire_hi offset=0x5A
+field quark_lease_spec_t.reserved offset=0x5C
+struct quark_domain_policy_t size=8 align=4
+field quark_domain_policy_t.exec_mint offset=0x0
+field quark_domain_policy_t.spawn_domain offset=0x1
+field quark_domain_policy_t.hardware_lease offset=0x2
+field quark_domain_policy_t.bad_handle offset=0x3
+field quark_domain_policy_t.reserved offset=0x4
+struct quark_fault_info_t size=32 align=8
+field quark_fault_info_t.fault_class offset=0x0
+field quark_fault_info_t.access offset=0x4
+field quark_fault_info_t.address offset=0x8
+field quark_fault_info_t.pc offset=0x10
+field quark_fault_info_t.code offset=0x18
+struct quark_close_item_t size=16 align=8
+field quark_close_item_t.status offset=0x0
+field quark_close_item_t.reserved offset=0x4
+field quark_close_item_t.h offset=0x8
+struct quark_copy_item_t size=24 align=8
+field quark_copy_item_t.status offset=0x0
+field quark_copy_item_t.rights_mask offset=0x4
+field quark_copy_item_t.reserved offset=0x6
+field quark_copy_item_t.h offset=0x8
+field quark_copy_item_t.new_h offset=0x10
+struct quark_map_item_t size=40 align=8
+field quark_map_item_t.status offset=0x0
+field quark_map_item_t.prot offset=0x4
+field quark_map_item_t.backing_h offset=0x8
+field quark_map_item_t.backing_page offset=0x10
+field quark_map_item_t.pages offset=0x14
+field quark_map_item_t.va_page offset=0x18
+field quark_map_item_t.mapped_va offset=0x20
+struct quark_range_item_t size=24 align=8
+field quark_range_item_t.status offset=0x0
+field quark_range_item_t.prot offset=0x4
+field quark_range_item_t.va offset=0x8
+field quark_range_item_t.pages offset=0x10
+field quark_range_item_t.reserved2 offset=0x14
+struct quark_reply_item_t size=24 align=8
+field quark_reply_item_t.status offset=0x0
+field quark_reply_item_t.reserved offset=0x4
+field quark_reply_item_t.reply_token offset=0x8
+field quark_reply_item_t.msg_ptr offset=0x10
+struct quark_raise_item_t size=24 align=8
+field quark_raise_item_t.status offset=0x0
+field quark_raise_item_t.reserved offset=0x4
+field quark_raise_item_t.sig offset=0x8
+field quark_raise_item_t.bits offset=0x10
+struct quark_watch_item_t size=32 align=8
+field quark_watch_item_t.status offset=0x0
+field quark_watch_item_t.reserved offset=0x4
+field quark_watch_item_t.source offset=0x8
+field quark_watch_item_t.key offset=0x10
+field quark_watch_item_t.mask offset=0x18
+struct quark_unwatch_item_t size=16 align=8
+field quark_unwatch_item_t.status offset=0x0
+field quark_unwatch_item_t.reserved offset=0x4
+field quark_unwatch_item_t.key offset=0x8
+struct quark_ack_item_t size=16 align=8
+field quark_ack_item_t.status offset=0x0
+field quark_ack_item_t.again offset=0x4
+field quark_ack_item_t.line offset=0x8
+struct quark_boot_lease_t size=80 align=8
+field quark_boot_lease_t.manage offset=0x0
+field quark_boot_lease_t.hold offset=0x8
+field quark_boot_lease_t.mmio offset=0x10
+struct quark_boot_info_t size=336 align=8
+field quark_boot_info_t.magic offset=0x0
+field quark_boot_info_t.abi_version offset=0x8
+field quark_boot_info_t.size offset=0xC
+field quark_boot_info_t.granule offset=0x10
+field quark_boot_info_t.cpus offset=0x14
+field quark_boot_info_t.user_lo offset=0x18
+field quark_boot_info_t.user_hi offset=0x20
+field quark_boot_info_t.self_domain offset=0x28
+field quark_boot_info_t.root_region offset=0x30
+field quark_boot_info_t.root_sched offset=0x38
+field quark_boot_info_t.pci offset=0x40
+field quark_boot_info_t.board offset=0x90
+field quark_boot_info_t.pci_flags offset=0xE0
+field quark_boot_info_t.pci_rid_lo offset=0xE4
+field quark_boot_info_t.pci_rid_hi offset=0xE6
+field quark_boot_info_t.pci_bus_lo offset=0xE8
+field quark_boot_info_t.pci_bus_hi offset=0xE9
+field quark_boot_info_t.config_trap offset=0xF0
+field quark_boot_info_t.port_traps offset=0xF8
+field quark_boot_info_t.root_image offset=0x118
+field quark_boot_info_t.root_image_len offset=0x120
+field quark_boot_info_t.entropy offset=0x128
+field quark_boot_info_t.entropy_len offset=0x148
+field quark_boot_info_t.reserved offset=0x14C

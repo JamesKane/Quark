@@ -13,8 +13,8 @@ void arch_console_write(const char* s) {
 }
 
 [[noreturn]] void arch_poweroff(uint8_t code) {
-  (void)code;
-  *SIFIVE_TEST = 0x5555u;  // SiFive Test Finisher PASS
+  // SiFive Test Finisher: 0x5555 = PASS (exit 0), (code << 16) | 0x3333 = FAIL (exit code)
+  *SIFIVE_TEST = (code == 0u) ? 0x5555u : (((uint32_t)code << 16u) | 0x3333u);
   for (;;) {
     __asm__ volatile("wfi");
   }
