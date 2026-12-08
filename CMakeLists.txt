@@ -54,7 +54,7 @@ if(QUARK_HOST_BUILD)
 
   # Host simulator module (quark.sim)
   file(GLOB_RECURSE QUARK_SIM_MODULES CONFIGURE_DEPENDS "src/sim/*.cppm")
-  add_library(quark_sim STATIC)
+  add_library(quark_sim STATIC src/sim/sim_kernel.cpp)
   target_sources(quark_sim PUBLIC FILE_SET CXX_MODULES FILES ${QUARK_SIM_MODULES})
   target_link_libraries(quark_sim PUBLIC quark_core quark_abi quark_std)
   target_compile_options(quark_sim PRIVATE
@@ -85,6 +85,7 @@ if(QUARK_HOST_BUILD)
   quark_add_host_test(quark_arena_tests tests/arena_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_cap_dir_tests tests/cap_dir_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_sim_hw_tests tests/sim_hw_tests.cpp quark_sim quark_core quark_abi quark_std)
+  quark_add_host_test(quark_vertical_slice_tests tests/vertical_slice_tests.cpp quark_sim quark_core quark_abi quark_std)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)

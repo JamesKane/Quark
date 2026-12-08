@@ -61,6 +61,79 @@ class HostArenaStorage {
 };
 
 // ---------------------------------------------------------------------------
+// HostKernelBacking — Owns host-allocated backing buffers for KernelArenas
+// ---------------------------------------------------------------------------
+struct HostKernelCapacities {
+  usize domains{16};
+  usize threads{32};
+  usize scheds{32};
+  usize memories{64};
+  usize page_chunks{128};
+  usize regions{64};
+  usize mappings{128};
+  usize cap_chunks{64};
+  usize cap_dirs{32};
+  usize frames{256};
+};
+
+class HostKernelBacking {
+ public:
+  explicit HostKernelBacking(HostKernelCapacities caps = {})
+      : domains_(caps.domains),
+        threads_(caps.threads),
+        scheds_(caps.scheds),
+        memories_(caps.memories),
+        page_chunks_(caps.page_chunks),
+        regions_(caps.regions),
+        mappings_(caps.mappings),
+        cap_chunks_(caps.cap_chunks),
+        cap_dirs_(caps.cap_dirs),
+        frames_(caps.frames) {}
+
+  HostKernelBacking(const HostKernelBacking&) = delete;
+  HostKernelBacking& operator=(const HostKernelBacking&) = delete;
+  HostKernelBacking(HostKernelBacking&&) = delete;
+  HostKernelBacking& operator=(HostKernelBacking&&) = delete;
+
+  KernelArenas make_arenas(Granule granule = Granule::K4) noexcept {
+    KernelArenas a{};
+    a.domains = Arena<DomainRecord, DomainTag>::init(
+        qstd::Span<Slot<DomainRecord, DomainTag>>(domains_.data(), domains_.size()));
+    a.threads = Arena<ThreadRecord, ThreadTag>::init(
+        qstd::Span<Slot<ThreadRecord, ThreadTag>>(threads_.data(), threads_.size()));
+    a.scheds = Arena<SchedRecord, SchedTag>::init(
+        qstd::Span<Slot<SchedRecord, SchedTag>>(scheds_.data(), scheds_.size()));
+    a.memories = Arena<MemoryRecord, MemoryTag>::init(
+        qstd::Span<Slot<MemoryRecord, MemoryTag>>(memories_.data(), memories_.size()));
+    a.page_chunks = Arena<PageChunkRecord, PageChunkTag>::init(
+        qstd::Span<Slot<PageChunkRecord, PageChunkTag>>(page_chunks_.data(), page_chunks_.size()));
+    a.regions = Arena<RegionRecord, RegionTag>::init(
+        qstd::Span<Slot<RegionRecord, RegionTag>>(regions_.data(), regions_.size()));
+    a.mappings = Arena<MappingRecord, MapRecTag>::init(
+        qstd::Span<Slot<MappingRecord, MapRecTag>>(mappings_.data(), mappings_.size()));
+    a.cap_chunks = Arena<CapChunkRecord, CapChunkTag>::init(
+        qstd::Span<Slot<CapChunkRecord, CapChunkTag>>(cap_chunks_.data(), cap_chunks_.size()));
+    a.cap_dirs = Arena<CapDirRecord, CapDirTag>::init(
+        qstd::Span<Slot<CapDirRecord, CapDirTag>>(cap_dirs_.data(), cap_dirs_.size()));
+    a.frames = FrameTable::init(
+        qstd::Span<FrameView>(frames_.data(), frames_.size()), granule);
+    return a;
+  }
+
+ private:
+  std::vector<Slot<DomainRecord, DomainTag>> domains_;
+  std::vector<Slot<ThreadRecord, ThreadTag>> threads_;
+  std::vector<Slot<SchedRecord, SchedTag>> scheds_;
+  std::vector<Slot<MemoryRecord, MemoryTag>> memories_;
+  std::vector<Slot<PageChunkRecord, PageChunkTag>> page_chunks_;
+  std::vector<Slot<RegionRecord, RegionTag>> regions_;
+  std::vector<Slot<MappingRecord, MapRecTag>> mappings_;
+  std::vector<Slot<CapChunkRecord, CapChunkTag>> cap_chunks_;
+  std::vector<Slot<CapDirRecord, CapDirTag>> cap_dirs_;
+  std::vector<FrameView> frames_;
+};
+
+// ---------------------------------------------------------------------------
 // SimHw — Deterministic host implementation of quark::core::HwDevice
 // ---------------------------------------------------------------------------
 struct MappedPage {
@@ -516,5 +589,12 @@ class SimHw {
 };
 
 static_assert(HwDevice<SimHw>, "SimHw must satisfy quark::core::HwDevice");
+
+// Non-template wrappers instantiated once in quark_sim (src/sim/sim_kernel.cpp)
+// so host test files don't re-instantiate Kernel::boot<SimHw> / Kernel::entry<SimHw>.
+qstd::Expected<Kernel::BootResult, SyscallError> sim_boot(
+    SimHw& hw, BootConfig config, KernelArenas&& arenas) noexcept;
+
+Exit sim_entry(Kernel& k, SimHw& hw, CpuId cpu, Entry event) noexcept;
 
 }  // namespace quark::sim

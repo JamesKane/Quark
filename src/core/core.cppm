@@ -9,6 +9,8 @@ export import :cap;
 export import :frames;
 export import :range_tree;
 export import :run_queue;
+export import :records;
+export import :kernel;
 
 export namespace quark::core {
 

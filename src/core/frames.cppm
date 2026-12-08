@@ -151,6 +151,21 @@ class FrameTable {
     return true;
   }
 
+  /// Decrements sharers; if this was the last reference (sharers==1, dma_loans==0, map_refs==0),
+  /// transitions the frame into `FrameDraining{drain}` instead of returning it to the free list.
+  constexpr void dec_sharer_or_drain(SlotIdx<FrameTag> idx, SlotIdx<DrainTag> drain) noexcept {
+    const usize i = idx.index();
+    if (i >= frames_.size()) return;
+    auto* a = frames_[i].get_if<FrameAllocated>();
+    if (a == nullptr) return;
+    const u16 next_sharers = (a->sharers > 0) ? static_cast<u16>(a->sharers - 1u) : u16{0};
+    if (next_sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
+      frames_[i] = FrameDraining{drain};
+    } else {
+      a->sharers = next_sharers;
+    }
+  }
+
   constexpr bool inc_sharer(SlotIdx<FrameTag> idx) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return false;
