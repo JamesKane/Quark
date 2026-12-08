@@ -61,6 +61,28 @@ class KernelHwBase : protected KernelIpcBase {
   // -------------------------------------------------------------------------
   // Hardware object cleanup & lease teardown helpers
   // -------------------------------------------------------------------------
+  bool lease_is_descendant_of(SlotIdx<LeaseTag> candidate, SlotIdx<LeaseTag> ancestor) const noexcept {
+    SlotIdx<LeaseTag> cur = candidate;
+    for (usize hops = 0; hops <= arenas_.leases.capacity(); ++hops) {
+      if (cur == ancestor) return true;
+      const auto* lr = arenas_.leases.get_idx(cur);
+      if (lr == nullptr || !lr->parent) return false;
+      cur = *lr->parent;
+    }
+    return false;
+  }
+
+  void release_stream_if_drained(SlotIdx<StreamTag> sidx) noexcept {
+    const auto* sr = arenas_.streams.get_idx(sidx);
+    if (sr == nullptr || sr->dma_loans > 0 || sr->handle_refs > 0 || !sr->revoked) return;
+    const SlotIdx<DomainTag> owner = sr->owner.idx;
+    const SlotIdx<LeaseTag> lease = sr->lease;
+    arenas_.streams.release(sidx);
+    if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
+    refund_objects(owner, 1u);
+    try_reap_dead_domain(owner);
+  }
+
   template <HwDevice H>
   void finish_detach_loan(H& hw, SlotIdx<LoanTag> lidx) noexcept {
     const auto* lr = arenas_.loans.get_idx(lidx);
@@ -68,7 +90,7 @@ class KernelHwBase : protected KernelIpcBase {
     const LoanRecord rec = *lr;
     arenas_.loans.release(lidx);
 
-    if (auto* st = arenas_.streams.get_idx_mut(rec.stream); st && st->dma_loans > 0) {
+    if (auto* st = arenas_.streams.named_mut(rec.stream); st && st->dma_loans > 0) {
       --st->dma_loans;
     }
     for (u32 i = 0; i < rec.pages.raw(); ++i) {
@@ -81,26 +103,42 @@ class KernelHwBase : protected KernelIpcBase {
     }
     refund_objects(rec.owner.idx, 1u);
     release_memory_if_unreferenced(hw, rec.memory);
+    if (arenas_.streams.names(rec.stream)) {
+      release_stream_if_drained(rec.stream.idx);
+    }
+    try_reap_dead_domain(rec.owner.idx);
   }
 
   template <HwDevice H>
   void detach_dma_loan(H& hw, SlotIdx<LoanTag> lidx) noexcept {
     auto* lr = arenas_.loans.get_idx_mut(lidx);
-    if (lr == nullptr || lr->pending_sync.has_value()) return;
+    if (lr == nullptr || lr->pending_sync.has_value() || lr->sync_failed) return;
     const LoanRecord rec = *lr;
 
     qstd::Optional<IoSyncToken> sync_tok{};
-    if (const auto* st = arenas_.streams.get_idx(rec.stream)) {
+    if (const auto* st = arenas_.streams.named_mut(rec.stream)) {
       for (u32 i = 0; i < rec.pages.raw(); ++i) {
         hw.io_unmap(st->device_ctx, IoPage{rec.iova_page.raw + i});
       }
       sync_tok = hw.io_invalidate(st->device_ctx);
     }
-    if (sync_tok && hw.sync_status(*sync_tok) == SyncStatus::Pending) {
-      lr->pending_sync = *sync_tok;
-      arenas_.loans.revoke_handles(lidx);
-      ++draining_loans_;
-      return;
+    if (sync_tok) {
+      const SyncStatus ss = hw.sync_status(*sync_tok);
+      if (ss == SyncStatus::Pending) {
+        lr->pending_sync = *sync_tok;
+        arenas_.loans.revoke_handles(lidx);
+        ++draining_loans_;
+        return;
+      }
+      if (ss == SyncStatus::Failed) {
+        lr->sync_failed = true;
+        arenas_.loans.revoke_handles(lidx);
+        if (auto* st = arenas_.streams.named_mut(rec.stream)) {
+          st->quarantined = true;
+          (void)hw.io_block(st->device_ctx);
+        }
+        return;
+      }
     }
     finish_detach_loan(hw, lidx);
   }
@@ -110,11 +148,22 @@ class KernelHwBase : protected KernelIpcBase {
     if (draining_loans_ == 0) return;
     for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
       auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
-      const auto* lr = arenas_.loans.get_idx(lidx);
+      auto* lr = arenas_.loans.get_idx_mut(lidx);
       if (lr == nullptr || !lr->pending_sync) continue;
-      if (hw.sync_status(*lr->pending_sync) != SyncStatus::Pending) {
+      const SyncStatus ss = hw.sync_status(*lr->pending_sync);
+      if (ss == SyncStatus::Done) {
         if (draining_loans_ > 0) --draining_loans_;
         finish_detach_loan(hw, lidx);
+        if (draining_loans_ == 0) return;
+      } else if (ss == SyncStatus::Failed) {
+        if (draining_loans_ > 0) --draining_loans_;
+        const GenId<StreamTag> stream_id = lr->stream;
+        lr->pending_sync.reset();
+        lr->sync_failed = true;
+        if (auto* st = arenas_.streams.named_mut(stream_id)) {
+          st->quarantined = true;
+          (void)hw.io_block(st->device_ctx);
+        }
         if (draining_loans_ == 0) return;
       }
     }
@@ -185,17 +234,27 @@ class KernelHwBase : protected KernelIpcBase {
     if (auto sid = arenas_.streams.gen_id(sidx)) {
       notify_source_dead(hw, WaitSource{WaitSourceStream{*sid}});
     }
-    // Detach all DMA loans attached to this stream
+    // Detach all DMA loans attached to this stream (generation-checked!)
     for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
       auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
-      if (const auto* lr = arenas_.loans.get_idx(lidx); lr != nullptr && lr->stream == sidx) {
+      if (const auto* lr = arenas_.loans.get_idx(lidx);
+          lr != nullptr && lr->stream.idx == sidx && arenas_.streams.names(lr->stream)) {
         detach_dma_loan(hw, lidx);
       }
     }
+    if (auto* sm = arenas_.streams.get_idx_mut(sidx)) {
+      sm->revoked = true;
+      sm->quarantined = true;
+    }
     (void)hw.io_block(dctx);
+    arenas_.streams.revoke_handles(sidx);
+    if (const auto* s_after = arenas_.streams.get_idx(sidx); s_after && s_after->dma_loans > 0) {
+      return;
+    }
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
     refund_objects(owner, 1u);
+    try_reap_dead_domain(owner);
   }
 
   void destroy_trap(SlotIdx<TrapTag> tidx) noexcept {
@@ -215,88 +274,113 @@ class KernelHwBase : protected KernelIpcBase {
     const SlotIdx<DomainTag> owner = pr->owner.idx;
     const SlotIdx<LeaseTag> lease = pr->lease;
     const Rid rid = pr->rid;
-    const u16 msi = pr->msi_lines;
     const bool claimed = pr->claimed;
     if (claimed) hw.function_control(rid, FunctionMode::Off);
     arenas_.parts.release(pidx);
-    if (auto* l = arenas_.leases.get_idx_mut(lease)) {
-      if (l->objects_used > 0) --l->objects_used;
-      l->msi_used = (l->msi_used >= msi) ? static_cast<u16>(l->msi_used - msi) : u16{0};
+    if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) {
+      --l->objects_used;
     }
     refund_objects(owner, 1u);
   }
 
   template <HwDevice H>
-  void force_end_lease(H& hw, SlotIdx<LeaseTag> lidx) noexcept {
-    auto* lr = arenas_.leases.get_idx_mut(lidx);
-    if (lr == nullptr || lr->state == LeaseState::Ended) return;
-    lr->state = LeaseState::Ended;
-    lr->grace_deadline.reset();
-    // Recursively end child leases first
-    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
-      auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ch = arenas_.leases.get_idx(cidx); ch != nullptr && ch->parent == lidx) {
-        force_end_lease(hw, cidx);
+  void force_end_lease(H& hw, SlotIdx<LeaseTag> root_lidx) noexcept {
+    auto* root_lr = arenas_.leases.get_idx_mut(root_lidx);
+    if (root_lr == nullptr || root_lr->state == LeaseState::Ended) return;
+
+    // Iteratively mark root_lidx and all descendants Ended (bounded stack!),
+    // notifying only the leases that newly transitioned to Ended.
+    root_lr->state = LeaseState::Ended;
+    root_lr->grace_deadline.reset();
+    if (auto lid = arenas_.leases.gen_id(root_lidx)) {
+      notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_clear());
+    }
+    bool marked_any = true;
+    while (marked_any) {
+      marked_any = false;
+      for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+        auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+        auto* ch = arenas_.leases.get_idx_mut(cidx);
+        if (ch == nullptr || ch->state == LeaseState::Ended || !ch->parent) continue;
+        if (const auto* p = arenas_.leases.get_idx(*ch->parent); p && p->state == LeaseState::Ended) {
+          ch->state = LeaseState::Ended;
+          ch->grace_deadline.reset();
+          if (auto cid = arenas_.leases.gen_id(cidx)) {
+            notify_source_event(hw, WaitSource{WaitSourceLease{*cid}}, EventBits::lease_clear());
+          }
+          marked_any = true;
+        }
       }
     }
-    // Tear down all minted hardware objects owned by this lease
     for (usize i = 0; i < arenas_.windows.high_water(); ++i) {
       auto widx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
-      if (const auto* w = arenas_.windows.get_idx(widx); w != nullptr && w->lease == lidx) {
-        destroy_window(hw, widx);
+      if (const auto* w = arenas_.windows.get_idx(widx)) {
+        if (const auto* l = arenas_.leases.get_idx(w->lease); l && l->state == LeaseState::Ended) {
+          destroy_window(hw, widx);
+        }
       }
     }
     for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
       auto idx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ln = arenas_.lines.get_idx(idx); ln != nullptr && ln->lease == lidx) {
-        destroy_line(hw, idx);
+      if (const auto* ln = arenas_.lines.get_idx(idx)) {
+        if (const auto* l = arenas_.leases.get_idx(ln->lease); l && l->state == LeaseState::Ended) {
+          destroy_line(hw, idx);
+        }
       }
     }
     for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
       auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-      if (const auto* st = arenas_.streams.get_idx(idx); st != nullptr && st->lease == lidx) {
-        destroy_stream(hw, idx);
+      if (const auto* st = arenas_.streams.get_idx(idx)) {
+        if (const auto* l = arenas_.leases.get_idx(st->lease); l && l->state == LeaseState::Ended) {
+          destroy_stream(hw, idx);
+        }
       }
     }
     for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
       auto idx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
-      if (const auto* tr = arenas_.traps.get_idx(idx); tr != nullptr && tr->lease == lidx) {
-        destroy_trap(idx);
+      if (const auto* tr = arenas_.traps.get_idx(idx)) {
+        if (const auto* l = arenas_.leases.get_idx(tr->lease); l && l->state == LeaseState::Ended) {
+          destroy_trap(idx);
+        }
       }
     }
     for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
       auto idx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
-      if (const auto* pr = arenas_.parts.get_idx(idx); pr != nullptr && pr->lease == lidx) {
-        destroy_part(hw, idx);
+      if (const auto* pr = arenas_.parts.get_idx(idx)) {
+        if (const auto* l = arenas_.leases.get_idx(pr->lease); l && l->state == LeaseState::Ended) {
+          destroy_part(hw, idx);
+        }
       }
-    }
-    if (auto lid = arenas_.leases.gen_id(lidx)) {
-      notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_clear());
     }
   }
 
   template <HwDevice H>
-  void destroy_lease_if_unreferenced(H& hw, SlotIdx<LeaseTag> lidx) noexcept {
-    const auto* lr = arenas_.leases.get_idx(lidx);
-    if (lr == nullptr || lr->total_handles > 0 || lr->children > 0 || !lr->parent) return;
-    force_end_lease(hw, lidx);
-    const auto parent = lr->parent;
-    const SlotIdx<DomainTag> owner = lr->owner.idx;
-    const u16 msi = lr->msi_budget;
-    const u32 obj_q = lr->object_quota;
-    if (auto lid = arenas_.leases.gen_id(lidx)) {
-      notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
-    }
-    arenas_.leases.release(lidx);
-    if (parent) {
-      if (auto* p = arenas_.leases.get_idx_mut(*parent)) {
-        if (p->children > 0) --p->children;
-        p->msi_used = (p->msi_used >= msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
-        p->objects_used = (p->objects_used >= obj_q) ? (p->objects_used - obj_q) : 0u;
+  void destroy_lease_if_unreferenced(H& hw, SlotIdx<LeaseTag> start_lidx) noexcept {
+    qstd::Optional<SlotIdx<LeaseTag>> cur = start_lidx;
+    while (cur) {
+      const SlotIdx<LeaseTag> lidx = *cur;
+      const auto* lr = arenas_.leases.get_idx(lidx);
+      if (lr == nullptr || lr->total_handles > 0 || lr->children > 0 || !lr->parent) return;
+      force_end_lease(hw, lidx);
+      const auto parent = lr->parent;
+      const SlotIdx<DomainTag> owner = lr->owner.idx;
+      const u16 msi = lr->msi_budget;
+      const u32 obj_q = lr->object_quota;
+      if (auto lid = arenas_.leases.gen_id(lidx)) {
+        notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
       }
-      destroy_lease_if_unreferenced(hw, *parent);
+      arenas_.leases.release(lidx);
+      if (parent) {
+        if (auto* p = arenas_.leases.get_idx_mut(*parent)) {
+          if (p->children > 0) --p->children;
+          p->msi_used = (p->msi_used >= msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
+          p->objects_used = (p->objects_used >= obj_q) ? (p->objects_used - obj_q) : 0u;
+        }
+      }
+      refund_objects(owner, 1u);
+      try_reap_dead_domain(owner);
+      cur = parent;
     }
-    refund_objects(owner, 1u);
   }
 
   // -------------------------------------------------------------------------
@@ -625,10 +709,15 @@ class KernelHwBase : protected KernelIpcBase {
               if (lr.objects_used >= lr.object_quota) {
                 err(ResourceError::BudgetExceeded); return;
               }
-              const u16 msi_avail = (lr.msi_budget >= lr.msi_used)
-                                        ? static_cast<u16>(lr.msi_budget - lr.msi_used)
-                                        : u16{0};
-              if (r.msi_lines > msi_avail) { err(ResourceError::BudgetExceeded); return; }
+              if (r.msi_lines > lr.msi_budget) { err(ResourceError::BudgetExceeded); return; }
+              // Reject duplicate live Part for the same RID across all leases
+              for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
+                auto eidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
+                if (const auto* ex = arenas_.parts.get_idx(eidx);
+                    ex != nullptr && ex->rid == r.rid && !ex->revoked) {
+                  err(ValidationError::Conflict); return;
+                }
+              }
               if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
               auto pid = arenas_.parts.alloc(PartRecord{
                   .lease = lres->id.idx,
@@ -649,7 +738,6 @@ class KernelHwBase : protected KernelIpcBase {
               }
               if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) {
                 ++lm->objects_used;
-                lm->msi_used = static_cast<u16>(lm->msi_used + r.msi_lines);
               }
               ok(h->raw());
             },
@@ -676,8 +764,12 @@ class KernelHwBase : protected KernelIpcBase {
               for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
                 auto pidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
                 auto* pr = arenas_.parts.get_idx_mut(pidx);
-                if (pr == nullptr || pr->lease != lres->id.idx || pr->rid != r.rid) continue;
+                if (pr == nullptr || pr->rid != r.rid ||
+                    !lease_is_descendant_of(pr->lease, lres->id.idx)) {
+                  continue;
+                }
                 pr->revoked = true;
+                pr->claimed = false;
                 hw.function_control(r.rid, FunctionMode::Off);
                 arenas_.parts.revoke_handles(pidx);
                 ++revoked_cnt;
@@ -685,7 +777,9 @@ class KernelHwBase : protected KernelIpcBase {
               for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
                 auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
                 if (auto* sr = arenas_.streams.get_idx_mut(sidx);
-                    sr != nullptr && sr->lease == lres->id.idx && sr->rid == r.rid) {
+                    sr != nullptr && sr->rid == r.rid &&
+                    lease_is_descendant_of(sr->lease, lres->id.idx)) {
+                  sr->revoked = true;
                   sr->quarantined = true;
                   (void)hw.io_block(sr->device_ctx);
                 }
@@ -745,10 +839,20 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!l_ptr) { err(CapError::Revoked); return; }
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
+                        if (!lr.rid_range) { err(ValidationError::OutOfRange); return; }
+                        if (m.index >= lr.msi_budget) { err(ValidationError::OutOfRange); return; }
                         if (lr.msi_used >= lr.msi_budget || lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
                         }
-                        const Rid rid = lr.rid_range ? Rid{lr.rid_range->lo} : Rid{0};
+                        for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
+                          auto eidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+                          if (const auto* ex = arenas_.lines.get_idx(eidx);
+                              ex != nullptr && ex->kind == LineKind::Msi &&
+                              ex->lease == lres->id.idx && ex->index == m.index) {
+                            err(ValidationError::Conflict); return;
+                          }
+                        }
+                        const Rid rid{lr.rid_range->lo};
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto lid = arenas_.lines.alloc(LineRecord{
                             .lease = lres->id.idx, .owner = dom, .kind = LineKind::Msi,
@@ -791,6 +895,13 @@ class KernelHwBase : protected KernelIpcBase {
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
                         }
+                        for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
+                          auto eidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+                          if (const auto* ex = arenas_.lines.get_idx(eidx);
+                              ex != nullptr && ex->kind == LineKind::Wire && ex->index == w.wire) {
+                            err(ValidationError::Conflict); return;
+                          }
+                        }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto lid = arenas_.lines.alloc(LineRecord{
                             .lease = lres->id.idx, .owner = dom, .kind = LineKind::Wire,
@@ -828,6 +939,13 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!hw.io_caps().confines) { err(PolicyError::Denied); return; }
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
+                        }
+                        for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
+                          auto eidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+                          if (const auto* ex = arenas_.streams.get_idx(eidx);
+                              ex != nullptr && ex->rid == s.rid && !ex->revoked) {
+                            err(ValidationError::Conflict); return;
+                          }
                         }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto sid = arenas_.streams.alloc(StreamRecord{
@@ -925,7 +1043,31 @@ class KernelHwBase : protected KernelIpcBase {
                         auto sres = resolve_stream(dom.idx, r.h, StreamRights(StreamRight::ReleaseQ));
                         if (!sres) { err(sres.error()); return; }
                         auto* sr = arenas_.streams.get_idx_mut(sres->id.idx);
-                        if (sr == nullptr) { err(CapError::Revoked); return; }
+                        if (sr == nullptr || sr->revoked) { err(CapError::Revoked); return; }
+                        // Retry any failed-sync loans on this stream before releasing quarantine
+                        bool still_failed = false;
+                        for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+                          auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
+                          auto* ln = arenas_.loans.get_idx_mut(lidx);
+                          if (ln == nullptr || ln->stream != sres->id || !ln->sync_failed) continue;
+                          const IoSyncToken tok = hw.io_invalidate(sr->device_ctx);
+                          const SyncStatus ss = hw.sync_status(tok);
+                          if (ss == SyncStatus::Done) {
+                            ln->sync_failed = false;
+                            finish_detach_loan(hw, lidx);
+                          } else if (ss == SyncStatus::Pending) {
+                            ln->sync_failed = false;
+                            ln->pending_sync = tok;
+                            ++draining_loans_;
+                            still_failed = true;
+                          } else {
+                            still_failed = true;
+                          }
+                        }
+                        if (still_failed) { err(StateError::Busy); return; }
+                        if (auto rb = hw.io_bind(sr->device_ctx, sr->rid); !rb) {
+                          err(rb.error()); return;
+                        }
                         sr->quarantined = false;
                         (void)hw.io_invalidate(sr->device_ctx);
                         ok();
@@ -936,13 +1078,19 @@ class KernelHwBase : protected KernelIpcBase {
                         auto t_ptr = arenas_.traps.get(tres->id);
                         if (!t_ptr) { err(CapError::Revoked); return; }
                         const TrapRecord& rec = **t_ptr;
+                        const u32 width_bytes = static_cast<u32>(tr.width);
                         if (rec.kind == TrapKind::Config) {
-                          if (tr.rid.raw < rec.range_lo || tr.rid.raw > rec.range_hi) {
+                          if (tr.rid.raw < rec.range_lo || tr.rid.raw > rec.range_hi ||
+                              static_cast<u32>(tr.offset) + width_bytes > 4096u) {
                             err(ValidationError::OutOfRange); return;
+                          }
+                          if ((static_cast<u32>(tr.offset) & (width_bytes - 1u)) != 0u) {
+                            err(ValidationError::UnalignedAddress); return;
                           }
                           ok(hw.config_read(tr.rid, tr.offset, tr.width));
                         } else {
-                          if (tr.offset < rec.range_lo || tr.offset > rec.range_hi) {
+                          const u32 end_port = static_cast<u32>(tr.offset) + width_bytes - 1u;
+                          if (tr.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
                             err(ValidationError::OutOfRange); return;
                           }
                           ok(hw.port_read(tr.offset, tr.width));
@@ -958,7 +1106,9 @@ class KernelHwBase : protected KernelIpcBase {
                           // PCI config space writes are denied through user traps (matches Swift)
                           err(PolicyError::Denied); return;
                         } else {
-                          if (tw.offset < rec.range_lo || tw.offset > rec.range_hi) {
+                          const u32 width_bytes = static_cast<u32>(tw.width);
+                          const u32 end_port = static_cast<u32>(tw.offset) + width_bytes - 1u;
+                          if (tw.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
                             err(ValidationError::OutOfRange); return;
                           }
                           hw.port_write(tw.offset, tw.width, tw.value);
@@ -1001,7 +1151,8 @@ class KernelHwBase : protected KernelIpcBase {
               for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
                 auto eidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
                 const auto* ex = arenas_.loans.get_idx(eidx);
-                if (ex == nullptr || ex->stream != sres->id.idx || ex->pending_sync.has_value()) {
+                if (ex == nullptr || ex->stream != sres->id || ex->pending_sync.has_value() ||
+                    ex->sync_failed) {
                   continue;
                 }
                 const u64 ex_end = ex->iova_page.raw + static_cast<u64>(ex->pages.raw());
@@ -1011,35 +1162,39 @@ class KernelHwBase : protected KernelIpcBase {
               }
               if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
 
+              auto rollback_dma_pages = [&](u32 count) noexcept {
+                for (u32 j = 0; j < count; ++j) {
+                  hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + j});
+                  if (auto pf = mem_get_frame(mres->id.idx, r.page.raw + j)) {
+                    arenas_.frames.dec_dma_loan(*pf);
+                  }
+                }
+                if (count > 0) (void)hw.io_invalidate(scopy.device_ctx);
+              };
               for (u32 i = 0; i < r.pages.raw(); ++i) {
                 auto f = mem_get_frame(mres->id.idx, r.page.raw + i);
                 if (!f) {
-                  for (u32 j = 0; j < i; ++j) {
-                    hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + j});
-                    if (auto pf = mem_get_frame(mres->id.idx, r.page.raw + j)) {
-                      arenas_.frames.dec_dma_loan(*pf);
-                    }
-                  }
+                  rollback_dma_pages(i);
                   refund_objects(dom.idx, 1u);
                   err(ValidationError::InvalidRange); return;
+                }
+                if (!arenas_.frames.inc_dma_loan(*f)) {
+                  rollback_dma_pages(i);
+                  refund_objects(dom.idx, 1u);
+                  err(ResourceError::BudgetExceeded); return;
                 }
                 if (auto im = hw.io_map(scopy.device_ctx, IoPage{r.iova_page.raw + i},
                                         arenas_.frames.phys_of(*f), r.access);
                     !im) {
-                  for (u32 j = 0; j < i; ++j) {
-                    hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + j});
-                    if (auto pf = mem_get_frame(mres->id.idx, r.page.raw + j)) {
-                      arenas_.frames.dec_dma_loan(*pf);
-                    }
-                  }
+                  arenas_.frames.dec_dma_loan(*f);
+                  rollback_dma_pages(i);
                   refund_objects(dom.idx, 1u);
                   err(im.error()); return;
                 }
-                (void)arenas_.frames.inc_dma_loan(*f);
               }
 
               auto lid = arenas_.loans.alloc(LoanRecord{
-                  .stream = sres->id.idx,
+                  .stream = sres->id,
                   .memory = mres->id.idx,
                   .owner = dom,
                   .mem_page = r.page,
@@ -1048,24 +1203,14 @@ class KernelHwBase : protected KernelIpcBase {
                   .access = r.access,
               });
               if (!lid) {
-                for (u32 j = 0; j < r.pages.raw(); ++j) {
-                  hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + j});
-                  if (auto pf = mem_get_frame(mres->id.idx, r.page.raw + j)) {
-                    arenas_.frames.dec_dma_loan(*pf);
-                  }
-                }
+                rollback_dma_pages(r.pages.raw());
                 refund_objects(dom.idx, 1u);
                 err(lid.error()); return;
               }
               auto h = cap_insert(dom.idx, LoanCap{*lid, LoanRights::all()});
               if (!h) {
                 arenas_.loans.release(lid->idx);
-                for (u32 j = 0; j < r.pages.raw(); ++j) {
-                  hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + j});
-                  if (auto pf = mem_get_frame(mres->id.idx, r.page.raw + j)) {
-                    arenas_.frames.dec_dma_loan(*pf);
-                  }
-                }
+                rollback_dma_pages(r.pages.raw());
                 refund_objects(dom.idx, 1u);
                 err(h.error()); return;
               }
@@ -1075,7 +1220,7 @@ class KernelHwBase : protected KernelIpcBase {
             },
 
             [&](const req::DmaDetach& r) noexcept {
-              auto lres = resolve_loan(dom.idx, r.loan, LoanRights::empty());
+              auto lres = resolve_loan(dom.idx, r.loan, LoanRights(LoanRight::Detach));
               if (!lres) { err(lres.error()); return; }
               (void)cap_take(dom.idx, r.loan);
               detach_dma_loan(hw, lres->id.idx);

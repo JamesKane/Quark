@@ -127,14 +127,22 @@ set(QUARK_ARCH_EXTRA_SOURCES "")
 if(EXISTS "${QUARK_ARCH_DIR}/vectors.S")
   list(APPEND QUARK_ARCH_EXTRA_SOURCES "${QUARK_ARCH_DIR}/vectors.S")
 endif()
+if(EXISTS "${QUARK_ARCH_DIR}/user_smoke.S")
+  list(APPEND QUARK_ARCH_EXTRA_SOURCES "${QUARK_ARCH_DIR}/user_smoke.S")
+endif()
 if(EXISTS "${QUARK_ARCH_DIR}/hal.c")
   list(APPEND QUARK_ARCH_EXTRA_SOURCES "${QUARK_ARCH_DIR}/hal.c")
+endif()
+
+set(QUARK_ARCH_MAIN "${CMAKE_SOURCE_DIR}/arch/common/main.cpp")
+if(EXISTS "${QUARK_ARCH_DIR}/main.cpp")
+  set(QUARK_ARCH_MAIN "${QUARK_ARCH_DIR}/main.cpp")
 endif()
 
 add_executable(kernel.elf
   ${QUARK_ARCH_DIR}/boot.S
   ${QUARK_ARCH_EXTRA_SOURCES}
-  arch/common/main.cpp
+  ${QUARK_ARCH_MAIN}
 )
 set_target_properties(kernel.elf PROPERTIES
   LINKER_LANGUAGE CXX
@@ -154,7 +162,7 @@ set(QUARK_KERNEL_CPP_SOURCES
   ${QUARK_STD_MODULES}
   ${QUARK_ABI_MODULES}
   ${QUARK_CORE_MODULES}
-  "${CMAKE_SOURCE_DIR}/arch/common/main.cpp"
+  "${QUARK_ARCH_MAIN}"
 )
 add_custom_command(TARGET kernel.elf POST_BUILD
   COMMAND ${CMAKE_COMMAND}
@@ -185,8 +193,16 @@ endif()
 
 if(QEMU_BIN)
   add_test(NAME qemu_boot_smoke_${QUARK_ARCH} COMMAND ${QEMU_BIN} ${QEMU_ARGS})
-  set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
-    TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
-  )
+  if(QUARK_ARCH STREQUAL "arm64")
+    set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
+      TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "QUARK-ARM64 EL0 MARK 0x1337/0xCAFE.*QUARK-ARM64 EL0 OK.*QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
+      FAIL_REGULAR_EXPRESSION "QUARK-ARM64 EL0 FAIL|UNEXPECTED EXCEPTION"
+    )
+  else()
+    set_tests_properties(qemu_boot_smoke_${QUARK_ARCH} PROPERTIES
+      TIMEOUT 30
+      PASS_REGULAR_EXPRESSION "QUARK-ABI v1 sha256=.*QUARK-CPP26.*BOOT OK"
+    )
+  endif()
 endif()

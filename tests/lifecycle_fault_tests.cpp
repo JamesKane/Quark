@@ -1017,8 +1017,8 @@ QTEST(multi_domain_two_cpu_fuzz) {
           continue;
         }
 
-        if (wop == 0u || wop == 1u) {
-          // Trigger fault on child worker (never root!)
+        if ((wop == 0u || wop == 1u) && dslot != 0u) {
+          // Trigger fault on child domain worker (never root domain!)
           (void)sim_entry(k, hw, cpu,
                           EntryFault{FaultInfo{FaultClass::MemoryAccess, 2u, 0x4000u + step, pc, 0u}});
           QREQUIRE(k.check_invariants().has_value());

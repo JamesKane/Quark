@@ -1169,6 +1169,10 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             [&](const req::ThreadCreate& r) noexcept {
+              if (r.pc.raw() >= config_.user_va_limit || r.sp.raw() >= config_.user_va_limit) {
+                err(ValidationError::InvalidRange);
+                return;
+              }
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Thread));
               if (!dres) { err(dres.error()); return; }
               if (auto c = charge_objects(dres->id.idx, 1u); !c) { err(c.error()); return; }

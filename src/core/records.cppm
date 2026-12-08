@@ -647,6 +647,7 @@ struct StreamRecord {
   Rid rid{0};
   SlotIdx<DeviceCtxTag> device_ctx;
   bool quarantined{false};
+  bool revoked{false};
   u32 fault_count{0};
   u32 last_fault_reason{0};
   u64 last_fault_iova{0};
@@ -656,7 +657,7 @@ struct StreamRecord {
 };
 
 struct LoanRecord {
-  SlotIdx<StreamTag> stream;
+  GenId<StreamTag> stream;
   SlotIdx<MemoryTag> memory;
   GenId<DomainTag> owner;
   MemPage mem_page{0};
@@ -664,6 +665,7 @@ struct LoanRecord {
   NonZeroU32 pages{*NonZeroU32::from_raw(1)};
   DeviceAccess access{DeviceAccess::ReadOnly};
   qstd::Optional<IoSyncToken> pending_sync{};
+  bool sync_failed{false};
   constexpr bool operator==(const LoanRecord&) const noexcept = default;
 };
 
@@ -699,6 +701,7 @@ struct PartRecord {
 struct BootConfig {
   Granule granule{Granule::K4};
   u16 cpus{1};
+  u64 user_va_limit{kUserVaLimit};
   VaRange user{*VaRange::create(Va{0x0001'0000'0000ull}, 0x0000'8000'0000ull)};
   UserPtr init_pc{*UserPtr::from_raw(0x0001'0001'0000ull)};
   UserPtr init_sp{*UserPtr::from_raw(0x0001'0002'1000ull)};

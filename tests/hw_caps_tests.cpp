@@ -650,6 +650,65 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   QEXPECT(k.arenas().loans.live_count() == 0u);
   QEXPECT(k.arenas().memories.live_count() == mems_with_dma - 1u);
   QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma + 1u);
+
+  // Slice 6 #1: Failed IOMMU invalidation keeps frames pinned & quarantines stream!
+  auto mem2 = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem2.has_value() && mem2->comp.status == Status::Ok);
+  auto loan2 = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem2->comp.r0, 0u, 0x50u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(loan2.has_value() && loan2->comp.status == Status::Ok);
+  // Slice 6 #5: DmaDetach without LoanRight::Detach fails with NoRights!
+  auto loan2_nodetach = invoke_syscall(k, hw, syscall::kCapAttenuate,
+                                       {loan2->comp.r0, LoanRights(LoanRight::Transfer).bits, 0, 0, 0, 0});
+  QREQUIRE(loan2_nodetach.has_value() && loan2_nodetach->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaDetach, {loan2->comp.r0, 0, 0, 0, 0, 0})
+              ->comp.status == Status::NoRights);
+  // Closing loan2 with fail_io_sync=true keeps loan & frame pinned and blocks/quarantines stream!
+  const u32 free_before_fail = k.arenas().frames.free_count();
+  hw.fail_io_sync = true;
+  QREQUIRE(close_one(loan2->comp.r0));
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().frames.free_count() == free_before_fail);
+  QEXPECT(hw.iommu_blocked[0u] == true);
+  hw.fail_io_sync = false;
+
+  // Slice 6 #3: Port-trap width bounds (port 0x03FD..0x0400 with B4 exceeds 0x03FF -> OutOfRange!)
+  auto pt = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 5u, 0u, 0, 0, 0});
+  QREQUIRE(pt.has_value() && pt->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 2u, 0u, 0x03FCu, 4u, 0})
+              ->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 2u, 0u, 0x03FDu, 4u, 0})
+              ->comp.status == Status::OutOfRange);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 3u, 0u, 0x03FFu, 2u, 0u})
+              ->comp.status == Status::OutOfRange);
+
+  // Slice 6 #4: HwMintMsi without RID range fails with OutOfRange; index >= msi_budget fails!
+  LeaseSpecWire norid_sw{};
+  norid_sw.msi_budget = 4u;
+  norid_sw.object_quota = 4u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, norid_sw.to_bytes()).has_value());
+  auto norid_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(norid_lm.has_value() && norid_lm->comp.status == Status::Ok);
+  auto norid_hold = grant_full_holder(k, hw, norid_lm->comp.r0);
+  QREQUIRE(norid_hold.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*norid_hold, 1u, 0u, 0, 0, 0})
+              ->comp.status == Status::OutOfRange);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold, 1u, 8u, 0, 0, 0})
+              ->comp.status == Status::OutOfRange);
+
+  // Slice 6 #6: Duplicate PartMint for same RID fails with Conflict;
+  // PartRevoke on parent reaches child lease stream & ReleaseQuarantine cannot undo it!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0106u, 0x1u, 1u, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0106u, 0x1u, 1u, 0, 0})
+              ->comp.status == Status::Conflict);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kPartRevoke, {h.root_lease.raw(), 0x0106u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})
+              ->comp.status == Status::Revoked);
 }
 
 // ---------------------------------------------------------------------------
@@ -719,8 +778,9 @@ QTEST(hw_caps_seeded_fuzz) {
 
     u32 slice_idx = 0;
     for (u32 step = 0; step < kStepsPerSeed; ++step) {
-      // Toggle pending_io_sync occasionally to stress async IOMMU invalidation draining!
+      // Toggle pending_io_sync & fail_io_sync occasionally to stress async IOMMU invalidation!
       hw.pending_io_sync = ((step & 7u) == 3u);
+      hw.fail_io_sync = ((step & 31u) == 29u);
 
       const u32 op = static_cast<u32>(next() % 14u);
       switch (op) {

@@ -5,8 +5,40 @@
 extern "C" {
 #endif
 
+typedef struct Arm64FpState {
+  uint64_t q[64];  // 32 × 128-bit V0..V31 (512 bytes)
+  uint64_t fpcr;   // offset 512
+  uint64_t fpsr;   // offset 520
+} Arm64FpState;
+
+typedef struct Arm64TrapFrame {
+  uint64_t x[31];        // offset 0..240
+  uint64_t sp_el0;       // offset 248
+  uint64_t elr_el1;      // offset 256
+  uint64_t spsr_el1;     // offset 264
+  uint64_t tpidr_el0;    // offset 272
+  uint64_t tpidrro_el0;  // offset 280
+  Arm64FpState fp;       // offset 288..815 (size 528)
+} Arm64TrapFrame;
+
+typedef struct Arm64TrapResult {
+  uint64_t kind;  // 0 = EL0 Sync, 1 = EL0 IRQ
+  uint64_t esr;
+  uint64_t far;
+} Arm64TrapResult;
+
 void arch_console_write(const char* s);
 [[noreturn]] void arch_poweroff(uint8_t code);
+
+void arm64_install_vectors(void);
+void arm64_enter_el0(Arm64TrapFrame* tf, uint64_t ttbr0, Arm64TrapResult* out);
+void arm64_tlbi_vmalle1is(void);
+void arm64_icache_sync(uint64_t addr, uint64_t len);
+uint64_t arm64_cntvct_ns(void);
+
+extern const uint8_t arm64_user_smoke_start[];
+extern const uint8_t arm64_user_smoke_end[];
+extern const uint64_t boot_l1_table[];
 
 #ifdef __cplusplus
 }
