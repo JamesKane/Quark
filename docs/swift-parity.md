@@ -117,6 +117,39 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |
 | VerticalSliceTests (5) | `vertical_slice_*` | partial (D) |
 
+## Swift reference updates (d9189ad, b017234, 48aa339, b123e03)
+
+The Swift kernel at `../quark` became a git repository with fixes made after the parity audit. The pre-existing Swift tests are unchanged; these are the new ones (`AuditFixTests.swift`, `RollbackTests.swift`) plus one behaviour change with no test. Several deviations below are expected to become parity once these are ported.
+
+| # | Area | Swift test / change | Status |
+|---|---|---|---|
+| SU1 | AuditFix | `unmapRemovesEveryMappingInTheRangeNotJustSixteen` (RG1 now Swift behaviour) | todo |
+| SU2 | AuditFix | `aNoneMappingBecomesAccessibleAfterProtect` (RG3: Swift still installs no PTE for None, but protect re-installs) | todo |
+| SU3 | AuditFix | `protectingACowPageToReadWriteKeepsItReadOnlyInHardware` | todo |
+| SU4 | AuditFix | `aBatchThatStopsOnALaterFaultStillFlushes` (BA6) | todo |
+| SU5 | AuditFix | `framesWaitForAnIncompleteShootdownBeforeReuse` (48aa339 `flushHeld` frames vs C++ draining frames) | todo |
+| SU6 | AuditFix | `aRetiredSchedIsRefundedAndFreedWithItsLastChild` (A retire) | todo |
+| SU7 | AuditFix | `aLongRetiredChainIsFreedEntirely` (A retire, no depth bound) | todo |
+| SU8 | AuditFix | `replyRecvThatTimesOutAfterReplyingReportsRepliedPrior` (IP1) | todo |
+| SU9 | AuditFix | `destroyingAnEndpointDoesNotWakeAnAbandonedCaller` (IP5) | todo |
+| SU10 | AuditFix | `aDisplacedAddrWaitOwnerLosesTheRecord` (PI detach) | todo |
+| SU11 | AuditFix | `aThreadOwningMoreThanFourWaitsKeepsEveryBoost` (b017234: no four-wait limit) | todo |
+| SU12 | AuditFix | `protectingPartOfAMappingSplitsIt` (b017234: REGION_PROTECT splits; one object per new record) | todo |
+| SU13 | AuditFix | `emulateReturnWritesTheReturnRegisters` (`Hw.threadEmulateReturn`) | todo |
+| SU14 | Rollback | `createsIntoAFullCapTableLeaveNothingBehind` | todo |
+| SU15 | Rollback | `domainCreateUndoesTheChildWhenTheCallersHandlesDoNotFit` | todo |
+| SU16 | Rollback | `ipcCallNamingOneMoveHandleTwiceReservesNothingAndRefunds` | todo |
+| SU17 | Rollback | `leaseMintIntoAFullCapTableUndoesTheChild` | todo |
+| SU18 | Rollback | `leaseGrantIntoAFullCapTableLeavesTheLeaseGrantable` | todo |
+| SU19 | Rollback | `partClaimWhoseInsertFailsUndoesTheChildLease` | todo |
+| SU20 | Rollback | `hwMintRoutingAndBindFailuresLeaveNothingBehind` (SimHw failure knobs) | todo |
+| SU21 | Rollback | `dmaAttachIntoAFullCapTableUnpinsAndFrees` | todo |
+| SU22 | Rollback | `dmaAttachIoMapFailureOnFirstPageFreesOutright` | todo |
+| SU23 | Rollback | `dmaAttachIoMapFailureAfterADrainedInvalidateFreesOutright` | todo |
+| SU24 | Rollback | `dmaAttachIoMapFailureWithAPendingInvalidateQuarantines` | todo |
+| SU25 | Rollback | `regionMapHardwareFailurePartWayRollsBack` | todo |
+| SU26 | IPC | REPLY_RECV ended by THREAD_SUSPEND / interrupt after replying reports `r1 = 1` (d9189ad; C++ hard-codes 0 in `lifecycle.cppm`) | todo |
+
 ## Deviations (kept deliberately)
 
 | C++ behaviour | Swift behaviour | Reason |
