@@ -997,9 +997,9 @@ QTEST(severity_bugs_regression) {
   arenas.domains.release(dead_d->idx);
   QREQUIRE(k.check_invariants().has_value());
 
-  // 2) LiveThreadInDeadDomain
+  // 2) LiveThreadInDeadDomain (a Dying domain may keep threads across entries; a Dead one not)
   auto* root_d = arenas.domains.get_idx_mut(root_dom);
-  root_d->phase = DomainPhase::Dying;
+  root_d->phase = DomainPhase::Dead;
   auto inv_lt = k.check_invariants();
   QREQUIRE(!inv_lt.has_value() && inv_lt.error() == InvariantError::LiveThreadInDeadDomain);
   root_d->phase = DomainPhase::Alive;

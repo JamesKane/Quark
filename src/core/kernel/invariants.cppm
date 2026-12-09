@@ -487,7 +487,9 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       const auto* t = arenas_.threads.get_idx(tidx);
       if (!tid || t == nullptr) continue;
       const auto* owner_d = arenas_.domains.get_idx(t->domain.idx);
-      if (owner_d == nullptr || owner_d->phase != DomainPhase::Alive) {
+      // A Dying domain keeps threads across entries (teardown stops eight units' worth per
+      // entry, as Swift); only a Dead or missing one must have none.
+      if (owner_d == nullptr || owner_d->phase == DomainPhase::Dead) {
         return qstd::Unexpected{InvariantError::LiveThreadInDeadDomain};
       }
       if (const auto* act = t->lifecycle.get_if<ThreadActive>()) {

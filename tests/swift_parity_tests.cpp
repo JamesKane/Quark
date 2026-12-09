@@ -6121,7 +6121,7 @@ QTEST(a_suspended_ready_threads_stale_run_queue_entry_survives_every_release) {
     (void)r.m->enter(EntryTimer{});
     r.check();
   }
-  {  // close the token of a thread whose sched is intact
+  {  // with its sched intact: try the thread (NO_RIGHTS), then close the token
     StaleRq r;
     QREQUIRE(r.linked_while_stopped());
     QEXPECT(mc_sys(*r.m, syscall::kCapDestroy, {r.worker, 0, 0, 0, 0, 0})->status == Status::NoRights);
@@ -6216,6 +6216,69 @@ QTEST(an_orphaned_memory_with_a_live_handle_is_freed_when_the_handle_closes) {
   QREQUIRE(ccl.has_value() && ccl->comp.r0 == 1u);
   QEXPECT(b.k->check_invariants().has_value());
   QEXPECT(orphan() == nullptr);
+}
+
+// CA7 / DO1 with a dying domain's thread still running: A's first thread runs on cpu1, and nine
+// newer threads take the kill entry's eight units, so the runner survives to make one call while
+// A is Dying. That entry's own teardown then kills the runner and ends A, in Swift a1f3ae4 too, so
+// the call's status never reaches user space (Swift, probed: CAP_INFO ok, DOMAIN_INFO(SELF)
+// REVOKED, ENDPOINT_CREATE and MEM_CREATE PEER_DEAD, THREAD_CREATE(SELF) REVOKED, CAP_COPY into
+// root ok). What is visible is checked: A is gone after that entry, the creates leave nothing, and
+// the copy leaves root one handle more.
+QTEST(a_dying_domains_running_thread_gets_swifts_answers) {
+  for (u32 call = 0; call < 6u; ++call) {
+    Booted b = smp2();
+    QREQUIRE(b.k.has_value());
+    const CpuId c1{1};
+    map_scratch(b);
+    const u64 base = b.cfg.user.base.raw;
+    const auto& ar = b.k->arenas();
+    const u32 eps0 = ar.endpoints.live_count(), mems0 = ar.memories.live_count();
+    const u64 a_h = b.sys(syscall::kDomainCreate, {16u, 32u, 0, 0, 0, 0})->comp.r0;
+    const u64 th = b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+    QREQUIRE(status_of(b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 2u, 0, 0, 0})) == Status::Ok);
+    QREQUIRE(sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>());
+    const SlotIdx<DomainTag> a_dom = ar.threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
+    QREQUIRE(b.hw.map_direct(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite,
+                             CoherenceClass::Cached));
+    const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+    const u64 ep_in_a = km_copy(b, kRootDom, a_h, ep, EndpointRights::all().bits);
+    const u64 root_in_a = km_copy(b, kRootDom, a_h, HandleId::self_handle().raw(), DomainRights::all().bits);
+    for (int i = 0; i < 9; ++i) (void)b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0});
+    auto kr = b.sys(syscall::kDomainKill, {a_h, 0, 0, 0, 0, 0});
+    QREQUIRE(status_of(kr) == Status::Ok);
+    QREQUIRE(ar.domains.get_idx(a_dom) != nullptr && ar.domains.get_idx(a_dom)->phase == DomainPhase::Dying);
+    QREQUIRE(b.k->current_thread(c1).has_value());
+    const u32 root_caps0 = ar.domains.get_idx(kRootDom)->live_caps;
+    auto on_c1 = [&](u32 num, Array<u64, 6> args) { (void)sim_entry(*b.k, b.hw, c1, EntrySyscall{num, args}); };
+    switch (call) {
+      case 0: on_c1(syscall::kCapInfo, {ep_in_a, 0, 0, 0, 0, 0}); break;
+      case 1: on_c1(syscall::kDomainInfo, {HandleId::self_handle().raw(), 0, 0, 0, 0, 0}); break;
+      case 2: on_c1(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0}); break;
+      case 3: on_c1(syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0, 0, 0, 0}); break;
+      case 4: on_c1(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0}); break;
+      default: {
+        CopyItem it{};
+        it.mask = EndpointRights::all().bits;
+        it.h = ep_in_a;
+        put_in(b, a_dom, kScratchVa, Span<const u8>(it.to_bytes()));
+        on_c1(syscall::kCapCopy, {root_in_a, kScratchVa, 1u, 0, 0, 0});
+      }
+    }
+    QEXPECT(b.k->check_invariants().has_value());
+    QEXPECT(ar.domains.get_idx(a_dom) == nullptr);  // Swift: gone after the call's entry
+    QEXPECT(ar.threads.live_count() == 1u);
+    QEXPECT(ar.endpoints.live_count() == eps0 + 1u && ar.memories.live_count() == mems0);
+    QEXPECT(ar.domains.get_idx(kRootDom)->live_caps == root_caps0 + (call == 5u ? 1u : 0u));
+    for (int i = 0; i < 20; ++i) {
+      (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+      (void)sim_entry(*b.k, b.hw, c1, EntryTimer{});
+      QEXPECT(b.k->check_invariants().has_value());
+    }
+    QEXPECT(ar.domains.get_idx(a_dom) == nullptr);
+    QEXPECT(ar.threads.live_count() == 1u);
+    QEXPECT(ar.endpoints.live_count() == eps0 + 1u && ar.memories.live_count() == mems0);
+  }
 }
 
 QTEST_MAIN("swift_parity")
