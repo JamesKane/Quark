@@ -112,6 +112,18 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 ## 6. Hardware Leases & Fail-Closed DMA
 
 - **Lease Tree Lifecycle (`LeaseState`):** `Active -> Ending -> Ended`. `LEASE_END` moves a lease to `Ending` with a `grace_deadline`. When the deadline expires (`expire_lease_grace_deadlines` on timer entries), or the lease is otherwise forced, `force_end_lease` marks it and every descendant `Ended` with a bounded iterative walk and notifies watchers. A lease slot stays pinned while any child object (e.g. a draining stream) still references it.
+- **Minting from a lease (`HW_MINT`, Swift results):** a resource outside the lease's spec fails with `INVALID`, checked before the lease's object budget. Results by kind:
+  - **Window:** `(handle)`.
+  - **MSI:** the MSI budget is checked first; the line uses the lease's first RID. It returns `(handle, 0, 0)`; the MSI message is not reported. The index is not bounded by the budget.
+  - **Wire:** `(handle)`.
+  - **Stream:** `UNSUPPORTED` when the IOMMU does not confine; otherwise `(handle, iova_bits, granule bytes)`. The RID's function gets bus mastering (`function_control(rid, DecodeAndMaster)`).
+  - **Config trap:** scoped by the lease's **bus** range (`INVALID` without one); `TRAP_QUERY` returns `(0, bus_lo, bus_hi)`.
+  - **Port trap:** `(handle, 1)`.
+
+  No kind rejects a duplicate (same MSI (RID, index), wire or stream RID), as in Swift.
+- **Trap access (`HW_OP` read/write):** a config read needs the RID's bus (`rid >> 8`) inside the trap's bus range; a port access needs RID 0. Both fail with `INVALID`. Config writes are `POLICY_DENIED`. Two C++ deviations, both keeping an access inside the lease: a config access must stay inside the function's 4 KiB space, and a port access must fit in the range for its whole width (Swift checks only the start port).
+- **Lines:** an interrupt on an armed line makes it pending (masking a level line) and raises the line event. An interrupt on a line that is already pending only records `again`, with no new event. `LINE_ACK` on a line with `again` clears the flag, keeps the line pending, and writes `again = 1` at item offset +4. Otherwise the ack re-arms the line (unmasking it) and writes 0.
+- **`LEASE_QUERY` ranges (selectors 1-7, Swift layouts):** an absent range answers `(0, 0, 0)`; a present RID, bus, port or wire range answers `(lo, hi, 1)`; MMIO answers `(base, len)`; MSI answers `(remaining)`. An MMIO index ≥ 4 or a port index ≥ 2 is `INVALID`.
 - **Teardown of Leased Objects:** Destroying a `Line` masks it (`hw.line_mask`). Destroying a `Stream` detaches its DMA loans and blocks the IOMMU context (`hw.io_block`). Releasing a claimed `Part` turns the PCI function off (`hw.function_control(rid, FunctionMode::Off)`). Destroying a `Window` unmaps its pages and calls `hw.flush`, but discards the returned epoch (no draining is needed: window frames are device MMIO, not pool frames).
 - **Fail-Closed Quarantine:** Detaching a DMA loan (`DMA_DETACH` or closing a `LoanToken`) unmaps its IOVA pages, advances the stream's `unmap_epoch`, and issues `io_invalidate`; the frames stay pinned until the sync token reports `Done`. A stream gets `quarantined = true` in three cases:
   - an invalidation reports `SyncStatus::Failed`, which also marks the loan `sync_failed`;

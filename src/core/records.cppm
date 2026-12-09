@@ -779,6 +779,7 @@ struct LineRecord {
   CpuId target_cpu{CpuId::boot()};
   MsiMessage msi_msg{PhysAddr{0}, 0};
   bool pending{false};
+  bool again{false};  // re-asserted while pending (Swift `.pending(again: true)`)
   bool masked{false};
   u32 handle_refs{0};
   constexpr bool operator==(const LineRecord&) const noexcept = default;

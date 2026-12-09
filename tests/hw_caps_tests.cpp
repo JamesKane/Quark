@@ -121,7 +121,7 @@ QTEST(lease_lifecycle_and_queries) {
 
   auto q_msi = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 4u, 0, 0, 0, 0});
   QREQUIRE(q_msi.has_value() && q_msi->comp.status == Status::Ok);
-  QEXPECT(q_msi->comp.r0 == 8u && q_msi->comp.r1 == 8u);
+  QEXPECT(q_msi->comp.r0 == 8u && q_msi->comp.r1 == 0u);  // Swift: remaining only
 
   auto q_hc = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 5u, 0, 0, 0, 0});
   QREQUIRE(q_hc.has_value() && q_hc->comp.status == Status::Ok);
@@ -328,15 +328,18 @@ QTEST(hw_window_mmio_and_traps) {
 
   auto tq = invoke_syscall(k, hw, syscall::kTrapQuery, {ctrap_h, 0, 0, 0, 0, 0});
   QREQUIRE(tq.has_value() && tq->comp.status == Status::Ok);
-  QEXPECT(tq->comp.r0 == 0u && tq->comp.r1 == 0x0100u && tq->comp.r2 == 0x010Fu);
+  QEXPECT(tq->comp.r0 == 0u && tq->comp.r1 == 1u && tq->comp.r2 == 2u);  // the lease's bus range
 
   // HwOpTrapRead (op=2, rid=0x0102, off=0, width=4)
   auto cr = invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0102u, 0u, 4u, 0});
   QREQUIRE(cr.has_value() && cr->comp.status == Status::Ok);
   QEXPECT(cr->comp.r0 == 0x8086'1234u);
-  // Out-of-range RID fails with OutOfRange
-  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0200u, 0u, 4u, 0})
-              ->comp.status == Status::OutOfRange);
+  // A RID on a bus outside the trap's bus range fails with Invalid (Swift)
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0300u, 0u, 4u, 0})
+              ->comp.status == Status::Invalid);
+  // C++ deviation: an access past the function's 4 KiB config space is refused too
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {ctrap_h, 2u, 0x0102u, 0x0FFEu, 4u, 0})
+              ->comp.status == Status::Invalid);
 
   // HwMintPortTrap (kind=5, range_index=0) & HwOpTrapRead/Write (op=2 read, op=3 write)
   auto pt = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 5u, 0u, 0, 0, 0});
@@ -456,7 +459,7 @@ QTEST(interrupt_lines_entry_line_and_ack) {
   // Mint MSI line (kind=1, index=0) and Level-triggered Wire line (kind=2, wire=20, trigger=1)
   auto msi = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 1u, 0u, 0, 0, 0});
   QREQUIRE(msi.has_value() && msi->comp.status == Status::Ok);
-  QEXPECT(msi->comp.r1 == 0xFEE0'0000ull);
+  QEXPECT(msi->comp.r1 == 0u && msi->comp.r2 == 0u);  // Swift returns no MSI message
 
   auto wire = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 2u, 20u, 1u, 0, 0});
   QREQUIRE(wire.has_value() && wire->comp.status == Status::Ok);
@@ -489,6 +492,38 @@ QTEST(interrupt_lines_entry_line_and_ack) {
   QREQUIRE(ack.has_value() && ack->comp.status == Status::Ok && ack->comp.r0 == 1u);
   QEXPECT(k.arenas().lines.get_idx(*SlotIdx<LineTag>::from_raw(1u))->masked == false);
   QEXPECT(k.arenas().lines.get_idx(*SlotIdx<LineTag>::from_raw(1u))->pending == false);
+
+  // Swift (`leaseTreeContainmentAndOrderedSever`): a line that fires twice before its ack stays
+  // pending and the ack reports again = 1 at +4; the next ack re-arms it and reports 0.
+  const auto line1 = *SlotIdx<LineTag>::from_raw(1u);
+  (void)sim_entry(k, hw, CpuId::boot(), EntryLine{line1});
+  (void)sim_entry(k, hw, CpuId::boot(), EntryLine{line1});
+  auto ack_again = [&]() -> u32 {
+    Array<u8, AckItem::kSize> b{};
+    write_u64_le(Span<u8>(b), 0x08, wire_h);
+    if (!hw.write_user(root_dom, scratch_ptr, b).has_value()) return 0xFFu;
+    auto a = invoke_syscall(k, hw, syscall::kLineAck, {kScratchVa, 1u, 0, 0, 0, 0});
+    if (!a || a->comp.r0 != 1u) return 0xFEu;
+    Array<u8, AckItem::kSize> o{};
+    if (!hw.read_user(root_dom, scratch_ptr, o).has_value()) return 0xFDu;
+    return read_u32_le(Span<const u8>(o), 0x04);
+  };
+  QEXPECT(ack_again() == 1u);
+  QEXPECT(k.arenas().lines.get_idx(line1)->pending == true);
+  QEXPECT(ack_again() == 0u);
+  QEXPECT(k.arenas().lines.get_idx(line1)->pending == false);
+  QEXPECT(k.arenas().lines.get_idx(line1)->masked == false);
+
+  // Stream mint returns (handle, iovaBits, granule) and turns on bus mastering (Swift).
+  auto st = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 3u, 0x0100u, 0, 0, 0});
+  QREQUIRE(st.has_value() && st->comp.status == Status::Ok);
+  QEXPECT(st->comp.r1 == 48u && st->comp.r2 == 4096u);
+  QEXPECT(hw.bus_master_enabled[0x0100u] == true);
+  // A port trap mint returns r1 = 1 (Swift).
+  auto pt = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 5u, 0u, 0, 0, 0});
+  QREQUIRE(pt.has_value() && pt->comp.status == Status::Ok);
+  QEXPECT(pt->comp.r1 == 1u);
+  QREQUIRE(k.check_invariants().has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -725,10 +760,14 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   QREQUIRE(pt.has_value() && pt->comp.status == Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 2u, 0u, 0x03FCu, 4u, 0})
               ->comp.status == Status::Ok);
+  // C++ deviation (Swift checks only the start port): the whole access must be in range
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 2u, 0u, 0x03FDu, 4u, 0})
-              ->comp.status == Status::OutOfRange);
+              ->comp.status == Status::Invalid);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 3u, 0u, 0x03FFu, 2u, 0u})
-              ->comp.status == Status::OutOfRange);
+              ->comp.status == Status::Invalid);
+  // Port traps take RID 0 (Swift)
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {pt->comp.r0, 2u, 0x0100u, 0x03FCu, 1u, 0})
+              ->comp.status == Status::Invalid);
 
   // Slice 6 #4: HwMintMsi without RID range fails with OutOfRange; index >= msi_budget fails!
   LeaseSpecWire norid_sw{};
@@ -740,9 +779,10 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   auto norid_hold = grant_full_holder(k, hw, norid_lm->comp.r0);
   QREQUIRE(norid_hold.has_value());
   QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*norid_hold, 1u, 0u, 0, 0, 0})
-              ->comp.status == Status::OutOfRange);
+              ->comp.status == Status::Invalid);
+  // Swift does not bound the MSI index by the budget
   QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold, 1u, 8u, 0, 0, 0})
-              ->comp.status == Status::OutOfRange);
+              ->comp.status == Status::Ok);
 
   // Slice 6 #6: Duplicate PartMint for same RID fails with Conflict;
   // PartRevoke on parent reaches child lease stream & ReleaseQuarantine cannot undo it!
@@ -1300,9 +1340,10 @@ QTEST(dma_attach_partial_rollback_waits_for_io_sync) {
 }
 
 // ---------------------------------------------------------------------------
-// 16. Regression: cross-lease (RID, index) MSI conflict rejected
+// 16. Two leases may mint the same (RID, index) MSI (Swift has no conflict rule; every backend's
+//     routing is a stub, so no escape can be shown for one)
 // ---------------------------------------------------------------------------
-QTEST(cross_lease_msi_conflict_rejected) {
+QTEST(cross_lease_same_msi_is_allowed) {
   HostKernelBacking backing{};
   SimHw hw(Granule::K4);
   BootConfig cfg{};
@@ -1333,9 +1374,8 @@ QTEST(cross_lease_msi_conflict_rejected) {
   auto hold2 = grant_full_holder(k, hw, lm2->comp.r0);
   QREQUIRE(hold2.has_value());
 
-  // Parent mints MSI (rid=0x0100, index=0) -> Ok; child minting same (rid=0x0100, index=0) -> Conflict!
   QREQUIRE(invoke_syscall(k, hw, syscall::kHwMint, {*hold1, 1u, 0u, 0, 0, 0})->comp.status == Status::Ok);
-  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold2, 1u, 0u, 0, 0, 0})->comp.status == Status::Conflict);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold2, 1u, 0u, 0, 0, 0})->comp.status == Status::Ok);
   QREQUIRE(k.check_invariants().has_value());
 }
 

@@ -455,7 +455,14 @@ class KernelHwBase : protected KernelIpcBase {
   void handle_line_entry(H& hw, SlotIdx<LineTag> lidx) noexcept {
     auto* lr = arenas_.lines.get_idx_mut(lidx);
     if (lr == nullptr) return;
+    // Swift `handleLineIrq`: armed -> pending (level lines masked, event raised); a line already
+    // pending only records that it fired again.
+    if (lr->pending) {
+      lr->again = true;
+      return;
+    }
     lr->pending = true;
+    lr->again = false;
     if (lr->trigger == TriggerMode::Level && !lr->masked) {
       lr->masked = true;
       hw.line_mask(lidx);
@@ -719,38 +726,37 @@ class KernelHwBase : protected KernelIpcBase {
                       [&](const LeaseQueryLifecycle&) noexcept {
                         ok(static_cast<u64>(lr.state), lr.released ? 1u : 0u, lr.done ? 1u : 0u);
                       },
+                      // Swift layouts: an absent field answers (0, 0, 0); a present range sets r2 = 1.
                       [&](const LeaseQueryMmioRange& q) noexcept {
-                        if (q.index >= 4 || !lr.mmio_ranges[q.index]) {
-                          err(ValidationError::OutOfRange); return;
-                        }
+                        if (q.index >= 4) { err(ValidationError::InvalidRange); return; }
+                        if (!lr.mmio_ranges[q.index]) { ok(); return; }
                         ok(lr.mmio_ranges[q.index]->base.raw, lr.mmio_ranges[q.index]->len());
                       },
                       [&](const LeaseQueryRidRange&) noexcept {
-                        if (!lr.rid_range) { err(ValidationError::OutOfRange); return; }
-                        ok(lr.rid_range->lo, lr.rid_range->hi);
+                        if (!lr.rid_range) { ok(); return; }
+                        ok(lr.rid_range->lo, lr.rid_range->hi, 1u);
                       },
                       [&](const LeaseQueryBusRange&) noexcept {
-                        if (!lr.bus_range) { err(ValidationError::OutOfRange); return; }
-                        ok(lr.bus_range->lo, lr.bus_range->hi);
+                        if (!lr.bus_range) { ok(); return; }
+                        ok(lr.bus_range->lo, lr.bus_range->hi, 1u);
                       },
                       [&](const LeaseQueryMsiRemaining&) noexcept {
                         const u16 rem = (lr.msi_budget >= lr.msi_used)
                                             ? static_cast<u16>(lr.msi_budget - lr.msi_used)
                                             : u16{0};
-                        ok(rem, lr.msi_budget);
+                        ok(rem);
                       },
                       [&](const LeaseQueryHandleCounts&) noexcept {
                         ok(lr.holder_handles, lr.total_handles, lr.children);
                       },
                       [&](const LeaseQueryPortRange& q) noexcept {
-                        if (q.index >= 2 || !lr.port_ranges[q.index]) {
-                          err(ValidationError::OutOfRange); return;
-                        }
-                        ok(lr.port_ranges[q.index]->lo, lr.port_ranges[q.index]->hi);
+                        if (q.index >= 2) { err(ValidationError::InvalidRange); return; }
+                        if (!lr.port_ranges[q.index]) { ok(); return; }
+                        ok(lr.port_ranges[q.index]->lo, lr.port_ranges[q.index]->hi, 1u);
                       },
                       [&](const LeaseQueryWireRange&) noexcept {
-                        if (!lr.wire_range) { err(ValidationError::OutOfRange); return; }
-                        ok(lr.wire_range->lo, lr.wire_range->hi);
+                        if (!lr.wire_range) { ok(); return; }
+                        ok(lr.wire_range->lo, lr.wire_range->hi, 1u);
                       },
                   },
                   r.query);
@@ -871,16 +877,16 @@ class KernelHwBase : protected KernelIpcBase {
                         if ((w.range.base.raw & (gran - 1u)) != 0u || (w.range.len() & (gran - 1u)) != 0u) {
                           err(ValidationError::UnalignedAddress); return;
                         }
-                        if (lr.objects_used >= lr.object_quota) {
-                          err(ResourceError::BudgetExceeded); return;
-                        }
                         bool covered = false;
                         for (usize i = 0; i < 4; ++i) {
                           if (lr.mmio_ranges[i] && lr.mmio_ranges[i]->contains(w.range)) {
                             covered = true; break;
                           }
                         }
-                        if (!covered) { err(ValidationError::OutOfRange); return; }
+                        if (!covered) { err(ValidationError::InvalidRange); return; }
+                        if (lr.objects_used >= lr.object_quota) {
+                          err(ResourceError::BudgetExceeded); return;
+                        }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto wid = arenas_.windows.alloc(WindowRecord{
                             .lease = lres->id.idx, .owner = dom, .range = w.range,
@@ -904,20 +910,13 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!l_ptr) { err(CapError::Revoked); return; }
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
-                        if (!lr.rid_range) { err(ValidationError::OutOfRange); return; }
-                        if (m.index >= lr.msi_budget) { err(ValidationError::OutOfRange); return; }
-                        if (lr.msi_used >= lr.msi_budget || lr.objects_used >= lr.object_quota) {
+                        // Swift order: MSI budget, then the RID, then the object charge.
+                        if (lr.msi_used >= lr.msi_budget) { err(ResourceError::BudgetExceeded); return; }
+                        if (!lr.rid_range) { err(ValidationError::InvalidRange); return; }
+                        if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
                         }
                         const Rid rid{lr.rid_range->lo};
-                        for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
-                          auto eidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
-                          if (const auto* ex = arenas_.lines.get_idx(eidx);
-                              ex != nullptr && ex->kind == LineKind::Msi &&
-                              ex->rid == rid && ex->index == m.index) {
-                            err(ValidationError::Conflict); return;
-                          }
-                        }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto lid = arenas_.lines.alloc(LineRecord{
                             .lease = lres->id.idx, .owner = dom, .kind = LineKind::Msi,
@@ -944,7 +943,7 @@ class KernelHwBase : protected KernelIpcBase {
                           ++lm->objects_used;
                           ++lm->msi_used;
                         }
-                        ok(h->raw(), routed->address.raw, routed->data);
+                        ok(h->raw());  // Swift returns no MSI message
                       },
                       [&](const HwMintWire& w) noexcept {
                         auto lres = resolve_lease(
@@ -955,17 +954,10 @@ class KernelHwBase : protected KernelIpcBase {
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
                         if (!lr.wire_range || !lr.wire_range->contains(w.wire)) {
-                          err(ValidationError::OutOfRange); return;
+                          err(ValidationError::InvalidRange); return;
                         }
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
-                        }
-                        for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
-                          auto eidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
-                          if (const auto* ex = arenas_.lines.get_idx(eidx);
-                              ex != nullptr && ex->kind == LineKind::Wire && ex->index == w.wire) {
-                            err(ValidationError::Conflict); return;
-                          }
                         }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto lid = arenas_.lines.alloc(LineRecord{
@@ -998,19 +990,13 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!l_ptr) { err(CapError::Revoked); return; }
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
+                        const IoCaps caps = hw.io_caps();
+                        if (!caps.confines) { err(ValidationError::Unsupported); return; }
                         if (!lr.rid_range || !lr.rid_range->contains(s.rid.raw)) {
-                          err(ValidationError::OutOfRange); return;
+                          err(ValidationError::InvalidRange); return;
                         }
-                        if (!hw.io_caps().confines) { err(PolicyError::Denied); return; }
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
-                        }
-                        for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
-                          auto eidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-                          if (const auto* ex = arenas_.streams.get_idx(eidx);
-                              ex != nullptr && ex->rid == s.rid && !ex->revoked) {
-                            err(ValidationError::Conflict); return;
-                          }
                         }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto sid = arenas_.streams.alloc(StreamRecord{
@@ -1035,8 +1021,9 @@ class KernelHwBase : protected KernelIpcBase {
                           refund_objects(dom.idx, 1u);
                           err(h.error()); return;
                         }
+                        hw.function_control(s.rid, FunctionMode::DecodeAndMaster);  // bus mastering on
                         if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
-                        ok(h->raw());
+                        ok(h->raw(), caps.iova_bits, gran);
                       },
                       [&](const HwMintConfigTrap&) noexcept {
                         auto lres = resolve_lease(
@@ -1046,14 +1033,14 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!l_ptr) { err(CapError::Revoked); return; }
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
-                        if (!lr.rid_range) { err(ValidationError::OutOfRange); return; }
+                        if (!lr.bus_range) { err(ValidationError::InvalidRange); return; }  // scoped by bus (Swift)
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
                         }
                         if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
                         auto tid = arenas_.traps.alloc(TrapRecord{
                             .lease = lres->id.idx, .owner = dom, .kind = TrapKind::Config,
-                            .range_lo = lr.rid_range->lo, .range_hi = lr.rid_range->hi,
+                            .range_lo = lr.bus_range->lo, .range_hi = lr.bus_range->hi,
                             .handle_refs = 0,
                         });
                         if (!tid) { refund_objects(dom.idx, 1u); err(tid.error()); return; }
@@ -1075,7 +1062,7 @@ class KernelHwBase : protected KernelIpcBase {
                         const LeaseRecord& lr = **l_ptr;
                         if (lr.state != LeaseState::Active) { err(StateError::LeaseEnding); return; }
                         if (p.range_index >= 2 || !lr.port_ranges[p.range_index]) {
-                          err(ValidationError::OutOfRange); return;
+                          err(ValidationError::InvalidRange); return;
                         }
                         if (lr.objects_used >= lr.object_quota) {
                           err(ResourceError::BudgetExceeded); return;
@@ -1095,7 +1082,7 @@ class KernelHwBase : protected KernelIpcBase {
                           err(h.error()); return;
                         }
                         if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
-                        ok(h->raw());
+                        ok(h->raw(), 1u);
                       },
                   },
                   r.what);
@@ -1164,18 +1151,21 @@ class KernelHwBase : protected KernelIpcBase {
                         const TrapRecord& rec = **t_ptr;
                         const u32 width_bytes = static_cast<u32>(tr.width);
                         if (rec.kind == TrapKind::Config) {
-                          if (tr.rid.raw < rec.range_lo || tr.rid.raw > rec.range_hi ||
+                          // The RID's bus must be in the trap's bus range (Swift). The access must
+                          // also stay inside the function's 4 KiB config space (C++ deviation: past
+                          // it the access reaches another function's space).
+                          const u16 bus = static_cast<u16>(tr.rid.raw >> 8u);
+                          if (bus < rec.range_lo || bus > rec.range_hi ||
                               static_cast<u32>(tr.offset) + width_bytes > 4096u) {
-                            err(ValidationError::OutOfRange); return;
-                          }
-                          if ((static_cast<u32>(tr.offset) & (width_bytes - 1u)) != 0u) {
-                            err(ValidationError::UnalignedAddress); return;
+                            err(ValidationError::InvalidRange); return;
                           }
                           ok(hw.config_read(tr.rid, tr.offset, tr.width));
                         } else {
+                          // Port traps take RID 0 (Swift); the whole access must be in range (C++
+                          // deviation: Swift checks only the start port).
                           const u32 end_port = static_cast<u32>(tr.offset) + width_bytes - 1u;
-                          if (tr.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
-                            err(ValidationError::OutOfRange); return;
+                          if (tr.rid.raw != 0u || tr.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
+                            err(ValidationError::InvalidRange); return;
                           }
                           ok(hw.port_read(tr.offset, tr.width));
                         }
@@ -1192,8 +1182,8 @@ class KernelHwBase : protected KernelIpcBase {
                         } else {
                           const u32 width_bytes = static_cast<u32>(tw.width);
                           const u32 end_port = static_cast<u32>(tw.offset) + width_bytes - 1u;
-                          if (tw.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
-                            err(ValidationError::OutOfRange); return;
+                          if (tw.rid.raw != 0u || tw.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
+                            err(ValidationError::InvalidRange); return;
                           }
                           hw.port_write(tw.offset, tw.width, tw.value);
                           ok();
@@ -1350,6 +1340,7 @@ class KernelHwBase : protected KernelIpcBase {
                 ++bc.processed;
                 auto item = decode_item(BatchLineAck{}, buf);
                 Status st = Status::Ok;
+                u64 again = 0;
                 if (!item) {
                   st = item.error().status();
                 } else {
@@ -1358,14 +1349,21 @@ class KernelHwBase : protected KernelIpcBase {
                   if (!lres) {
                     st = lres.error().status();
                   } else if (auto* ln = arenas_.lines.get_idx_mut(lres->id.idx)) {
-                    ln->pending = false;
-                    if (ln->masked) {
-                      ln->masked = false;
-                      hw.line_unmask(lres->id.idx);
+                    // Swift `sysLineAckOne`: a line that fired again stays pending (again = 1);
+                    // otherwise it re-arms, unmasking a level line.
+                    if (ln->pending && ln->again) {
+                      ln->again = false;
+                      again = 1;
+                    } else if (ln->pending) {
+                      ln->pending = false;
+                      if (ln->masked) {
+                        ln->masked = false;
+                        hw.line_unmask(lres->id.idx);
+                      }
                     }
                   }
                 }
-                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc, 0x04, again, 4)) { set_comp(bc.partial()); return; }
               }
               set_comp(bc.done());
             },

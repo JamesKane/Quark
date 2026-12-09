@@ -71,19 +71,19 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | PA1 | Parts | `PART_MINT`: MintPart only, phase held, bad RID → `INVALID`, charged to lease quota, r1 = rid (`LeaseOps.swift:1297-1341`) | M | todo |
 | PA2 | Parts | `PART_CLAIM` creates a child lease (rid, msi, quota 8), consumes the Part handle, returns the lease handle, FunctionMode decode, lease policy check (`LeaseOps.swift:1343-1408`) | L | todo |
 | PA3 | Parts | `PART_REVOKE`: MintPart right, first match, ends the child lease, OK or `INVALID` (`LeaseOps.swift:1411-1434`) | M | todo |
-| HO1 | HW_OP | Trap read/write: config space checks the bus range (`INVALID`); ports require rid 0, start port only; Firmware `UNSUPPORTED` (`LeaseOps.swift:1126-1163`) | S | todo |
+| HO1 | HW_OP | Trap read/write: config space checks the bus range (`INVALID`); ports require rid 0, start port only; Firmware `UNSUPPORTED` (`LeaseOps.swift:1126-1163`) | S | done except Firmware traps (no C++ trap class); config reads bounded to 4 KiB and ports checked over the whole width (kept deviations, awaiting your decision) (`hw_caps::hw_window_mmio_and_traps`, `hw_bugs_regression_and_pending_io_sync`) |
 | DM1 | DMA | `DMA_DETACH` is polled: `BUSY` while the IOTLB sync is pending (handle kept); a failed sync quarantines, revokes and returns `BUSY` (`LeaseOps.swift:1577-1615`) | M | todo |
 | DM2 | DMA | Closing a loan handle without detaching fails closed: quarantines the stream (`LeaseOps.swift:1618-1651`) | M | todo |
 | DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | todo |
-| LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | todo |
+| LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | again and +4 done (`hw_caps::interrupt_lines_entry_line_and_ack`); `LEASE_ENDING` while draining waits on the lease phases (L3) |
 | EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | todo |
-| LX1 | Leases | `OUT_OF_RANGE` → `INVALID` wherever Swift rejects with `invalidRange` (LEASE_MINT containment, HW_MINT, PART_MINT, trap ops, LEASE_QUERY) (`swift-lease-spec.md` §2.1, §4, §5, §8) | S | todo |
-| LX2 | HW_MINT | Stream: `UNSUPPORTED` before the rid check, `functionControl(.decodeAndMaster)`, r1 = iovaBits, r2 = granule; port trap r1 = 1; MSI r1 = r2 = 0; budget after validity (§4) | S | todo |
-| LX3 | Traps | Config traps scoped by bus range: mint needs `spec.bus`, TRAP_QUERY returns the bus range, reads check `rid.bus` (§4.5, §5.2, §7.3) | S | todo |
-| LX4 | HW_MINT | C++-only `CONFLICT` checks (MSI (rid, index), wire, stream rid, part rid) and the MSI index bound: keep only if an escape test justifies them (§4, §8.1) | S | todo |
-| LX5 | Leases | LEASE_MINT: returns `copy\|manage\|watch`, `grantable` from the parent handle, parent must be held, quota `+1`, `len == 0 && base != 0` rejected, overlap before budgets (§2.1) | M | todo |
+| LX1 | Leases | `OUT_OF_RANGE` → `INVALID` wherever Swift rejects with `invalidRange` (LEASE_MINT containment, HW_MINT, PART_MINT, trap ops, LEASE_QUERY) (`swift-lease-spec.md` §2.1, §4, §5, §8) | S | partly: HW_MINT, trap ops and LEASE_QUERY done; LEASE_MINT and PART_MINT come with LX5 and PA |
+| LX2 | HW_MINT | Stream: `UNSUPPORTED` before the rid check, `functionControl(.decodeAndMaster)`, r1 = iovaBits, r2 = granule; port trap r1 = 1; MSI r1 = r2 = 0; budget after validity (§4) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
+| LX3 | Traps | Config traps scoped by bus range: mint needs `spec.bus`, TRAP_QUERY returns the bus range, reads check `rid.bus` (§4.5, §5.2, §7.3) | S | done (`hw_caps::hw_window_mmio_and_traps`, mutation-checked) |
+| LX4 | HW_MINT | C++-only `CONFLICT` checks (MSI (rid, index), wire, stream rid, part rid) and the MSI index bound: keep only if an escape test justifies them (§4, §8.1) | S | done: HW_MINT conflict checks and the MSI index bound removed (all backend routing is a stub, so no escape test exists; `hw_caps::cross_lease_same_msi_is_allowed`); the part-RID conflict is left for PA |
+| LX5 | Leases | LEASE_MINT: returns `copy\|manage\|watch`, `grantable` from the parent handle, parent must be held, quota `+1`, `len == 0 && base != 0` rejected, overlap before budgets; `LEASE_QUERY` 5 answers `(holder, manager, 0)` (§2.1) | M | todo |
 | LX6 | Teardown | A dying domain's leases end only through handle close; reaping does not wait on leases or streams (§11) | M | todo |
-| LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | todo |
+| LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
 | LX8 | Boot | Init's root table holds a handle to the init thread before the lease handles (`ThreadOps.swift:127`) | S | todo |
 | EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | done (syscall with no current thread already returned without dispatch) |
 
