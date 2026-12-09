@@ -546,8 +546,193 @@ class KernelStateBase {
       if (s == nullptr) break;
       u64 sum = 0;
       s->runtime_ns = qstd::add_overflow(s->runtime_ns, elapsed, sum) ? ~u64{0} : sum;
-      next = s->charge_parent ? s->parent : qstd::Optional<SlotIdx<SchedTag>>{};
+      if (s->replenish) {
+        s->replenish->charge(now_, Duration{elapsed});
+        if (s->replenish->exhausted_until(now_)) spent_check_ = true;
+      }
+      next = s->charge_parent;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Replenishing budgets (Swift `BudgetOps`)
+  // -------------------------------------------------------------------------
+  static constexpr qstd::Optional<Replenishment> replenishment_of(const BudgetSpec& spec) noexcept {
+    if (const auto* r = spec.get_if<BudgetReplenishing>()) {
+      return Replenishment{.budget = r->budget_ns, .period = r->period_ns};
+    }
+    return qstd::nullopt;
+  }
+
+  /// The first context in `sched`'s charge chain whose budget is spent at `now_`.
+  qstd::Optional<SlotIdx<SchedTag>> chain_exhausted(qstd::Optional<SlotIdx<SchedTag>> sched) const noexcept {
+    for (u32 depth = 0; depth < kMaxSchedChargeChain && sched; ++depth) {
+      const auto* s = arenas_.scheds.get_idx(*sched);
+      if (s == nullptr) return qstd::nullopt;
+      if (s->replenish && s->replenish->exhausted_until(now_)) return sched;
+      sched = s->charge_parent;
+    }
+    return qstd::nullopt;
+  }
+
+  bool any_throttled() const noexcept {
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      if (const auto* s = arenas_.scheds.get_idx(*SlotIdx<SchedTag>::from_raw(static_cast<u32>(i)));
+          s != nullptr && s->throttled_head) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Blocks a ready (or just descheduled) thread on `node`'s throttle list.
+  void throttle_thread(SlotIdx<ThreadTag> tidx, SlotIdx<SchedTag> node, bool count) noexcept {
+    auto* t = arenas_.threads.get_idx_mut(tidx);
+    auto* s = arenas_.scheds.get_idx_mut(node);
+    if (t == nullptr || s == nullptr) return;
+    auto* act = t->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr) return;
+    act->exec = ExecBlocked{BlockThrottled{node, s->throttled_head}, qstd::nullopt};
+    s->throttled_head = tidx;
+    if (count && s->replenish) ++s->replenish->throttles;
+    KernelThreadStore ts{&arenas_};
+    rq_sync(rq_, ts, tidx);
+  }
+
+  /// Takes `tidx` off the throttle list it is on (its state is left to the caller).
+  void unlink_throttled(SlotIdx<ThreadTag> tidx) noexcept {
+    const auto* t = arenas_.threads.get_idx(tidx);
+    if (t == nullptr) return;
+    const auto* act = t->lifecycle.get_if<ThreadActive>();
+    const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+    const auto* th = blk ? blk->reason.get_if<BlockThrottled>() : nullptr;
+    if (th == nullptr) return;
+    const auto node = th->charged;
+    const auto next = th->next;
+    auto* s = arenas_.scheds.get_idx_mut(node);
+    if (s == nullptr) return;
+    if (s->throttled_head == tidx) {
+      s->throttled_head = next;
+      return;
+    }
+    auto cur = s->throttled_head;
+    for (usize guard = 0; cur && guard < arenas_.threads.high_water(); ++guard) {
+      auto* ct = arenas_.threads.get_idx_mut(*cur);
+      auto* ca = ct ? ct->lifecycle.get_if<ThreadActive>() : nullptr;
+      auto* cb = ca ? ca->exec.get_if<ExecBlocked>() : nullptr;
+      auto* cth = cb ? cb->reason.get_if<BlockThrottled>() : nullptr;
+      if (cth == nullptr) return;
+      if (cth->next == tidx) {
+        cth->next = next;
+        return;
+      }
+      cur = cth->next;
+    }
+  }
+
+  /// Ends a throttle: the thread becomes ready, or stopped if a suspend stopped it meanwhile.
+  void unthrottle_to_runnable(SlotIdx<ThreadTag> tidx) noexcept {
+    auto* t = arenas_.threads.get_idx_mut(tidx);
+    auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+    if (act == nullptr) return;
+    act->exec = stop_is_stopped(act->stop) ? ExecState{ExecBlocked{BlockStopped{}, qstd::nullopt}}
+                                           : ExecState{ExecReady{t->prio.effective()}};
+    act->arrival = now_;
+    KernelThreadStore ts{&arenas_};
+    rq_sync(rq_, ts, tidx);
+  }
+
+  /// Releases `node`'s throttled threads; one whose chain is still spent elsewhere is throttled
+  /// there instead (not counted as a new throttle).
+  void release_throttled(SlotIdx<SchedTag> node) noexcept {
+    auto* s = arenas_.scheds.get_idx_mut(node);
+    if (s == nullptr) return;
+    auto cur = s->throttled_head;
+    s->throttled_head.reset();
+    for (usize guard = 0; cur && guard < arenas_.threads.high_water(); ++guard) {
+      const SlotIdx<ThreadTag> tidx = *cur;
+      const auto* t = arenas_.threads.get_idx(tidx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+      const auto* th = blk ? blk->reason.get_if<BlockThrottled>() : nullptr;
+      cur = th ? th->next : qstd::nullopt;
+      if (th == nullptr) break;
+      if (auto other = chain_exhausted(act->sched)) {
+        throttle_thread(tidx, *other, false);
+      } else {
+        unthrottle_to_runnable(tidx);
+      }
+    }
+  }
+
+  /// Releases every thread throttled on `node`, spent chains or not (the node is going away).
+  void release_throttled_unconditionally(SlotIdx<SchedTag> node) noexcept {
+    for (usize guard = 0; guard <= arenas_.threads.high_water(); ++guard) {
+      const auto* s = arenas_.scheds.get_idx(node);
+      if (s == nullptr || !s->throttled_head) return;
+      const auto head = *s->throttled_head;
+      unlink_throttled(head);
+      unthrottle_to_runnable(head);
+    }
+  }
+
+  /// Entry step after accounting (Swift `replenish`): releases the threads of every context
+  /// whose window has ended.
+  void replenish_budgets() noexcept {
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      const auto* s = arenas_.scheds.get_idx(sidx);
+      if (s == nullptr || !s->throttled_head) continue;
+      if (!s->replenish || !s->replenish->exhausted_until(now_)) release_throttled(sidx);
+    }
+  }
+
+  /// Entry step before scheduling (Swift `throttleExhausted`): throttles the CPU's running
+  /// thread and every ready thread whose charge chain has a spent context.
+  void throttle_exhausted(CpuId cpu) noexcept {
+    if (!(spent_check_ || any_throttled())) return;
+    if (auto cur = current_[cpu.index()]) {
+      const auto* t = arenas_.threads.get_idx(cur->idx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act != nullptr && act->exec.holds<ExecRunning>()) {
+        if (auto node = chain_exhausted(act->sched)) {
+          current_[cpu.index()].reset();
+          throttle_thread(cur->idx, *node, true);
+        }
+      }
+    }
+    spent_check_ = false;
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      const auto* t = arenas_.threads.get_idx(tidx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act == nullptr || !act->exec.holds<ExecReady>()) continue;
+      if (auto node = chain_exhausted(act->sched)) throttle_thread(tidx, *node, true);
+    }
+  }
+
+  /// Budget-driven timer deadlines (Swift `nextWakeup`): the end of each spent window that has
+  /// throttled threads, and when the running thread's chain will run out.
+  qstd::Optional<Instant> budget_wakeup(CpuId cpu) const noexcept {
+    qstd::Optional<Instant> best{};
+    auto note = [&](Instant t) noexcept { if (!best || t < *best) best = t; };
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto* s = arenas_.scheds.get_idx(*SlotIdx<SchedTag>::from_raw(static_cast<u32>(i)));
+      if (s == nullptr || !s->throttled_head || !s->replenish) continue;
+      if (auto until = s->replenish->exhausted_until(now_)) note(*until);
+    }
+    if (auto cur = current_[cpu.index()]) {
+      const auto* t = arenas_.threads.get_idx(cur->idx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      auto next = act ? act->sched : qstd::nullopt;
+      for (u32 depth = 0; depth < kMaxSchedChargeChain && next; ++depth) {
+        const auto* s = arenas_.scheds.get_idx(*next);
+        if (s == nullptr) break;
+        if (s->replenish) note(now_.saturating_add(s->replenish->remaining(now_)));
+        next = s->charge_parent;
+      }
+    }
+    return best;
   }
 
   /// Number of started threads currently bound to `sched` (SCHED_INFO(Time).r2).
@@ -678,6 +863,7 @@ class KernelStateBase {
         earliest = *lr->grace_deadline;
       }
     }
+    if (auto b = budget_wakeup(cpu); b && (!earliest || *b < *earliest)) earliest = *b;
     hw.set_timer(cpu, earliest);
   }
 
@@ -840,6 +1026,8 @@ class KernelStateBase {
   // Per-CPU start of the interval being charged to that CPU's running thread (account_running).
   qstd::Array<Instant, kMaxCpus> run_since_{};
   qstd::Optional<u8> halted_{};
+  // Set when a charge spends a budget (or a budget changes): throttle_exhausted must look.
+  bool spent_check_{false};
   u32 dying_domains_{0};
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
   qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};

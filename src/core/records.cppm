@@ -162,14 +162,56 @@ struct SchedCeiling {
   constexpr bool operator==(const SchedCeiling&) const noexcept = default;
 };
 
+/// A replenishing CPU budget (Swift `Replenishment`): at most `budget` of CPU time per window of
+/// `period`. A window opens lazily at the first charge at or after `period_end`.
+struct Replenishment {
+  Duration budget{};
+  Duration period{};
+  Duration used{};
+  qstd::Optional<Instant> period_end{};
+  u64 throttles{0};
+
+  /// Charges `elapsed` ending at `now`, opening a new window if the current one is over.
+  constexpr void charge(Instant now, Duration elapsed) noexcept {
+    if (!period_end || now >= *period_end) {
+      used = Duration::zero();
+      period_end = now.saturating_add(period);
+    }
+    used = used.saturating_add(elapsed);
+    if (used.ns > budget.ns) used = budget;
+  }
+  /// The end of the current window if the budget is spent in it.
+  constexpr qstd::Optional<Instant> exhausted_until(Instant now) const noexcept {
+    if (!period_end) return qstd::nullopt;
+    if (now < *period_end && used.ns >= budget.ns) return *period_end;
+    return qstd::nullopt;
+  }
+  /// Budget left at `now` (a full budget once the window is over).
+  constexpr Duration remaining(Instant now) const noexcept {
+    if (!period_end || now >= *period_end) return budget;
+    return used.ns >= budget.ns ? Duration::zero() : Duration{budget.ns - used.ns};
+  }
+  constexpr bool operator==(const Replenishment&) const noexcept = default;
+};
+
 struct SchedRecord {
   GenId<DomainTag> owner;
   FixedPriority priority{FixedPriority::default_priority()};
   SchedCeiling ceiling{SchedCeiling::root()};
-  BudgetSpec budget{BudgetUnlimited{}};
-  bool charge_parent{false};
-  qstd::Optional<SlotIdx<SchedTag>> parent{};
+  /// Empty: unlimited.
+  qstd::Optional<Replenishment> replenish{};
+  /// The context this one's CPU time is also charged to (`SCHED_CREATE` charge_parent).
+  qstd::Optional<SlotIdx<SchedTag>> charge_parent{};
+  /// Live contexts charging this one. A destroyed context with charged children is retired:
+  /// its handles are revoked and its quota refunded, but the record stays (still charged by and
+  /// throttling its children) until the last of them goes.
+  u32 charged_children{0};
+  bool retired{false};
+  /// Threads throttled on this context (head-inserted list through `BlockThrottled::next`).
+  qstd::Optional<SlotIdx<ThreadTag>> throttled_head{};
   u64 runtime_ns{0};
+
+  constexpr bool unlimited() const noexcept { return !replenish.has_value(); }
 
   constexpr Priority base_priority() const noexcept { return priority.as_priority(); }
   constexpr bool operator==(const SchedRecord&) const noexcept = default;
@@ -220,8 +262,14 @@ struct BlockAddrWait {
 struct BlockStopped {
   constexpr bool operator==(const BlockStopped&) const noexcept = default;
 };
-using BlockReason =
-    qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait, BlockStopped>;
+/// Throttled on `charged`, a context in the thread's charge chain whose budget is spent.
+struct BlockThrottled {
+  SlotIdx<SchedTag> charged;
+  qstd::Optional<SlotIdx<ThreadTag>> next{};
+  constexpr bool operator==(const BlockThrottled&) const noexcept = default;
+};
+using BlockReason = qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait,
+                                  BlockStopped, BlockThrottled>;
 
 struct StopRunning {
   constexpr bool operator==(const StopRunning&) const noexcept = default;
@@ -756,6 +804,7 @@ enum class InvariantError : u8 {
   DmaLoanMismatch = 19,
   LeaseOverlap = 20,
   FrameLoanMismatch = 21,
+  SchedMalformed = 22,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -781,6 +830,7 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::DmaLoanMismatch: return "DmaLoanMismatch";
     case InvariantError::LeaseOverlap: return "LeaseOverlap";
     case InvariantError::FrameLoanMismatch: return "FrameLoanMismatch";
+    case InvariantError::SchedMalformed: return "SchedMalformed";
   }
   return "Unknown";
 }

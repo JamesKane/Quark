@@ -605,7 +605,7 @@ QTEST(confirmed_bugs_regression) {
   auto& arenas = const_cast<KernelArenas&>(k.arenas());
   for (usize i = 0; i < arenas.scheds.high_water(); ++i) {
     auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
-    if (auto* sr = arenas.scheds.get_idx_mut(sidx); sr != nullptr && sr->parent.has_value()) {
+    if (auto* sr = arenas.scheds.get_idx_mut(sidx); sr != nullptr && i != 0) {  // every context but the root (slot 0)
       sr->ceiling.max_fixed_priority = FixedPriority::from_raw(50u).value();
     }
   }

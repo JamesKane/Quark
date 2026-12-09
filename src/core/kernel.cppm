@@ -52,6 +52,7 @@ class Kernel : protected KernelInvariantsBase {
     }
     now_ = hw.now();
     account_running(cpu);
+    replenish_budgets();
     sweep_draining_frames(hw);
     sweep_draining_loans(hw);
     const auto entry_tid = current_[cpu.index()];
@@ -81,6 +82,7 @@ class Kernel : protected KernelInvariantsBase {
     }
 
     advance_dying_domains(hw);
+    throttle_exhausted(cpu);
     settle_stop(cpu, entry_tid);
 
     const Exit ex = schedule_cpu(hw, cpu);
@@ -257,10 +259,6 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   auto root_sched_res = k.arenas_.scheds.alloc(SchedRecord{
       .owner = root_dom,
       .priority = FixedPriority::default_priority(),
-      .budget = BudgetUnlimited{},
-      .charge_parent = false,
-      .parent = qstd::nullopt,
-      .runtime_ns = 0,
   });
   if (!root_sched_res) return qstd::Unexpected{SyscallError{root_sched_res.error()}};
   auto root_sched_h = k.cap_insert(

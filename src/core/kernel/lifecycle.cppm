@@ -159,17 +159,11 @@ class KernelLifecycleBase : protected KernelHwBase {
 
   void destroy_sched(SlotIdx<SchedTag> sched_idx) noexcept {
     const auto* s = arenas_.scheds.get_idx(sched_idx);
-    if (s == nullptr) return;
+    if (s == nullptr || s->retired) return;
     const SlotIdx<DomainTag> owner = s->owner.idx;
-    // Sever children: `parent` is a bare slot index, so a reused slot would otherwise be
-    // charged (account_running) for a child's CPU time. Their time stops propagating here.
-    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
-      auto cidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
-      if (auto* c = arenas_.scheds.get_idx_mut(cidx); c != nullptr && c->parent == sched_idx) {
-        c->parent = {};
-        c->charge_parent = false;
-      }
-    }
+    arenas_.scheds.revoke_handles(sched_idx);
+    // Throttled threads are released to run (they are unbound below, so they park).
+    release_throttled_unconditionally(sched_idx);
     // Unbind its threads: `ThreadActive::sched` is a bare slot index, so a reused slot would
     // otherwise be charged for them, count them as bound and re-prioritise them. An unbound
     // thread is parked off the run queue (KernelThreadStore::rq_key) until SCHED_BIND; a running
@@ -191,8 +185,34 @@ class KernelLifecycleBase : protected KernelHwBase {
       KernelThreadStore ts{&arenas_};
       rq_sync(rq_, ts, tidx);
     }
-    arenas_.scheds.release(sched_idx);
     refund_objects(owner, 1u);
+    // Children still charge this context (Swift `chargedChildren`): keep the record, retired,
+    // until the last of them goes. Swift never frees it; C++ frees it then (see the ledger).
+    if (auto* sm = arenas_.scheds.get_idx_mut(sched_idx); sm && sm->charged_children > 0) {
+      sm->retired = true;
+      return;
+    }
+    free_sched_record(sched_idx);
+  }
+
+  /// Frees a destroyed context's record, and in turn each retired ancestor left with no charged
+  /// children.
+  void free_sched_record(SlotIdx<SchedTag> sched_idx) noexcept {
+    qstd::Optional<SlotIdx<SchedTag>> cur = sched_idx;
+    for (u32 depth = 0; cur && depth < kMaxSchedChargeChain + 1; ++depth) {
+      const auto* s = arenas_.scheds.get_idx(*cur);
+      if (s == nullptr) return;
+      const auto parent = s->charge_parent;
+      // A retired context can still have throttled its descendants' threads.
+      release_throttled_unconditionally(*cur);
+      arenas_.scheds.release(*cur);
+      cur.reset();
+      if (!parent) return;
+      auto* p = arenas_.scheds.get_idx_mut(*parent);
+      if (p == nullptr) return;
+      if (p->charged_children > 0) --p->charged_children;
+      if (p->retired && p->charged_children == 0) cur = parent;
+    }
   }
 
   template <HwDevice H>
@@ -206,6 +226,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     for (usize c = 0; c < config_.cpus; ++c) {
       if (current_[c] == *tid) current_[c].reset();
     }
+    unlink_throttled(tidx);
 
     // Cancel any active blocking wait registration
     if (const auto* act = t->lifecycle.get_if<ThreadActive>()) {
@@ -431,7 +452,8 @@ class KernelLifecycleBase : protected KernelHwBase {
     for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
       if (budget == 0) return;
       auto idx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sc = arenas_.scheds.get_idx(idx); sc != nullptr && sc->owner.idx == dom_idx) {
+      if (const auto* sc = arenas_.scheds.get_idx(idx);
+          sc != nullptr && !sc->retired && sc->owner.idx == dom_idx) {
         destroy_sched(idx);
         --budget;
       }
@@ -1183,6 +1205,12 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto parent_rec = arenas_.scheds.get(sres->id);
               if (!parent_rec) { err(CapError::Revoked); return; }
               const SchedCeiling parent_ceil = (*parent_rec)->ceiling;
+              // Under a budgeted parent a child must charge it and have a budget (Swift).
+              if (!(*parent_rec)->unlimited() &&
+                  (!r.charge_parent || r.budget.holds<BudgetUnlimited>())) {
+                err(PolicyError::Denied);
+                return;
+              }
               const FixedPriority init_prio =
                   (FixedPriority::default_priority() < parent_ceil.max_fixed_priority)
                       ? FixedPriority::default_priority()
@@ -1192,15 +1220,17 @@ class KernelLifecycleBase : protected KernelHwBase {
                   .owner = dom,
                   .priority = init_prio,
                   .ceiling = parent_ceil,
-                  .budget = r.budget,
-                  .charge_parent = r.charge_parent,
-                  .parent = sres->id.idx,
-                  .runtime_ns = 0,
+                  .replenish = replenishment_of(r.budget),
+                  .charge_parent = r.charge_parent ? qstd::Optional<SlotIdx<SchedTag>>{sres->id.idx}
+                                                   : qstd::nullopt,
               });
               if (!sid) { refund_objects(dom.idx, 1u); err(sid.error()); return; }
+              if (r.charge_parent) {
+                if (auto* pm = arenas_.scheds.get_idx_mut(sres->id.idx)) ++pm->charged_children;
+              }
               auto h = cap_insert(dom.idx, SchedCap{*sid, SchedRights::all()});
               if (!h) {
-                arenas_.scheds.release(sid->idx);
+                free_sched_record(sid->idx);
                 refund_objects(dom.idx, 1u);
                 err(h.error());
                 return;
@@ -1235,7 +1265,15 @@ class KernelLifecycleBase : protected KernelHwBase {
                 }
                 ok();
               } else if (const auto* sb = r.op.get_if<SchedSetBudget>()) {
-                (*s)->budget = sb->spec;
+                // A charging child may not become unlimited (Swift). A new budget starts afresh
+                // (used, window and throttle count reset) and releases the context's throttled
+                // threads, re-throttling any whose chain is still spent elsewhere.
+                if (sb->spec.holds<BudgetUnlimited>() && (*s)->charge_parent) {
+                  err(PolicyError::Denied); return;
+                }
+                (*s)->replenish = replenishment_of(sb->spec);
+                spent_check_ = true;
+                release_throttled(sres->id.idx);
                 ok();
               } else {
                 err(ValidationError::Unsupported);
@@ -1256,7 +1294,8 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!s) { err(CapError::Revoked); return; }
               switch (r.query) {
                 case SchedQuery::Time:
-                  ok((*s)->runtime_ns, 0u, count_bound_threads(sres->id.idx));
+                  ok((*s)->runtime_ns, (*s)->replenish ? (*s)->replenish->throttles : 0u,
+                     count_bound_threads(sres->id.idx));
                   return;
                 case SchedQuery::Class:
                   ok(0u, (*s)->priority.raw(), 0u);
@@ -1276,9 +1315,18 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto s = arenas_.scheds.get(sres->id);
               if (!t || !s) { err(CapError::Revoked); return; }
               if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {
+                // Rebinding takes a throttled thread off its throttle list; the next entry
+                // re-checks the new chain (Swift).
+                const bool was_throttled =
+                    act->exec.holds<ExecBlocked>() &&
+                    act->exec.get<ExecBlocked>().reason.holds<BlockThrottled>();
+                if (was_throttled) unlink_throttled(tres->id.idx);
+                spent_check_ = true;
                 act->sched = sres->id.idx;
                 (*t)->prio.base = (*s)->base_priority();
-                if (auto* rdy = act->exec.get_if<ExecReady>()) {
+                if (was_throttled) {
+                  unthrottle_to_runnable(tres->id.idx);
+                } else if (auto* rdy = act->exec.get_if<ExecReady>()) {
                   rdy->queued_level = (*t)->prio.effective();
                   KernelThreadStore ts{&arenas_};
                   rq_sync(rq_, ts, tres->id.idx);
@@ -1494,7 +1542,8 @@ class KernelLifecycleBase : protected KernelHwBase {
               }
               if (const auto* blk = act0->exec.get_if<ExecBlocked>()) {
                 if (blk->reason.holds<BlockIpcReply>()) { err(StateError::Busy); return; }
-                if (!blk->reason.holds<BlockStopped>()) {
+                // A throttled thread has no wait to interrupt (Swift leaves it alone).
+                if (!blk->reason.holds<BlockStopped>() && !blk->reason.holds<BlockThrottled>()) {
                   if (const auto* aw = blk->reason.get_if<BlockAddrWait>()) {
                     if (auto* ar = arenas_.addr_recs.get_idx_mut(aw->rec)) {
                       if (ar->waiter_count > 0) --ar->waiter_count;

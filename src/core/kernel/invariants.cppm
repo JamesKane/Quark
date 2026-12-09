@@ -21,10 +21,48 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
   // -------------------------------------------------------------------------
   // Continuous Invariant Verification
   // -------------------------------------------------------------------------
+  /// SchedContexts: each throttle list holds exactly the threads throttled on that context;
+  /// `charged_children` counts the contexts charging it; a retired context has children.
+  constexpr qstd::Expected<void, InvariantError> check_sched_invariants() const noexcept {
+    const auto bad = qstd::Unexpected{InvariantError::SchedMalformed};
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      const auto* s = arenas_.scheds.get_idx(sidx);
+      if (s == nullptr) continue;
+      u32 children = 0;
+      for (usize j = 0; j < arenas_.scheds.high_water(); ++j) {
+        const auto* c = arenas_.scheds.get_idx(*SlotIdx<SchedTag>::from_raw(static_cast<u32>(j)));
+        if (c != nullptr && c->charge_parent == sidx) ++children;
+      }
+      if (children != s->charged_children || (s->retired && children == 0)) return bad;
+      usize listed = 0;
+      auto cur = s->throttled_head;
+      for (; cur && listed <= arenas_.threads.high_water(); ++listed) {
+        const auto* t = arenas_.threads.get_idx(*cur);
+        const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+        const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+        const auto* th = blk ? blk->reason.get_if<BlockThrottled>() : nullptr;
+        if (th == nullptr || th->charged != sidx) return bad;
+        cur = th->next;
+      }
+      usize throttled = 0;
+      for (usize j = 0; j < arenas_.threads.high_water(); ++j) {
+        const auto* t = arenas_.threads.get_idx(*SlotIdx<ThreadTag>::from_raw(static_cast<u32>(j)));
+        const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+        const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+        const auto* th = blk ? blk->reason.get_if<BlockThrottled>() : nullptr;
+        if (th != nullptr && th->charged == sidx) ++throttled;
+      }
+      if (cur || listed != throttled) return bad;
+    }
+    return {};
+  }
+
   constexpr qstd::Expected<void, InvariantError> check_invariants() const noexcept {
     if (!arenas_.frames.check_invariants()) {
       return qstd::Unexpected{InvariantError::FrameTableMalformed};
     }
+    if (auto r = check_sched_invariants(); !r) return r;
     KernelThreadStore tstore{const_cast<KernelArenas*>(&arenas_)};
     if (!rq_check_invariants(rq_, tstore, arenas_.threads.high_water())) {
       return qstd::Unexpected{InvariantError::RunQueueMalformed};
@@ -121,7 +159,8 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
         for (usize j = 0; j < arenas_.scheds.high_water(); ++j) {
           auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(j));
-          if (const auto* s = arenas_.scheds.get_idx(sidx); s != nullptr && s->owner.idx == didx) {
+          if (const auto* s = arenas_.scheds.get_idx(sidx);
+              s != nullptr && !s->retired && s->owner.idx == didx) {
             ++actual_objects;
           }
         }

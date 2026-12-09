@@ -774,4 +774,204 @@ QTEST(region_protect_spans_mappings_and_rejects_holes_and_subregions) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// Budgets & throttling (Swift `BudgetTests` and `BudgetOps`)
+// ---------------------------------------------------------------------------
+namespace {
+Exit tick_to(Booted& b, u64 at) {
+  b.hw.now_ns = at;
+  Exit ex = sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  if (auto inv = b.k->check_invariants(); !inv.has_value()) {
+    std::fprintf(stderr, "  tick_to: invariant failed: %s\n", invariant_error_name(inv.error()));
+  }
+  return ex;
+}
+const ExecState* exec_of(Booted& b, GenId<ThreadTag> tid) {
+  auto t = b.k->arenas().threads.get(tid);
+  if (!t) return nullptr;
+  const auto* act = (*t)->lifecycle.get_if<ThreadActive>();
+  return act ? &act->exec : nullptr;
+}
+const BlockThrottled* throttled_of(Booted& b, GenId<ThreadTag> tid) {
+  const auto* ex = exec_of(b, tid);
+  const auto* blk = ex ? ex->get_if<ExecBlocked>() : nullptr;
+  return blk ? blk->reason.get_if<BlockThrottled>() : nullptr;
+}
+bool runs(const Exit& ex, GenId<ThreadTag> tid) {
+  const auto* r = ex.get_if<ExitRun>();
+  return r != nullptr && r->thread == tid;
+}
+struct Worker {
+  u64 sched;
+  u64 th;
+  GenId<ThreadTag> tid;
+};
+// Swift `startWorker`: a context under `parent`, priority 50, and a thread started on it (which
+// preempts init).
+Optional<Worker> start_worker(Booted& b, u64 parent, u64 budget, u64 period, u64 flags) {
+  auto sc = b.sys(syscall::kSchedCreate, {parent, budget, period, flags, 0, 0});
+  if (!sc || sc->comp.status != Status::Ok) return nullopt;
+  if (status_of(b.sys(syscall::kSchedConfigure, {sc->comp.r0, 0u, 50u, 0, 0, 0})) != Status::Ok) {
+    return nullopt;
+  }
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!tc || tc->comp.status != Status::Ok) return nullopt;
+  auto st = b.sys(syscall::kThreadStart, {tc->comp.r0, sc->comp.r0, 0u, 0, 0, 0});
+  if (!st || st->comp.status != Status::Ok || !st->exit.holds<ExitRun>()) return nullopt;
+  return Worker{sc->comp.r0, tc->comp.r0, st->exit.get<ExitRun>().thread};
+}
+}  // namespace
+
+QTEST(spent_budget_throttles_until_period_ends) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 t0 = b.hw.now_ns;
+  auto w = start_worker(b, b.h.root_sched.raw(), 300u, 1000u, 0u);
+  QREQUIRE(w.has_value() && w->tid != init);
+  QEXPECT(b.hw.timers[0] && b.hw.timers[0]->ns == t0 + 300u);
+
+  QEXPECT(runs(tick_to(b, t0 + 300u), init));
+  QEXPECT(throttled_of(b, w->tid) != nullptr);
+  QREQUIRE(b.hw.timers[0].has_value());
+  const u64 period_end = b.hw.timers[0]->ns;
+  QEXPECT(period_end == t0 + 300u + 1000u);
+
+  QEXPECT(runs(tick_to(b, period_end - 1u), init));
+  QEXPECT(runs(tick_to(b, period_end), w->tid));
+
+  auto c = b.sys(syscall::kSchedInfo, {w->sched, 0u, 0, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  QEXPECT(c->comp.r0 >= 300u);
+  QEXPECT(c->comp.r1 == 1u);
+}
+
+QTEST(childs_run_time_counts_against_charged_parent) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 t0 = b.hw.now_ns;
+  auto parent = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 400u, 10'000u, 0u, 0, 0});
+  QREQUIRE(parent.has_value() && parent->comp.status == Status::Ok);
+  auto w = start_worker(b, parent->comp.r0, 5'000u, 10'000u, 1u);
+  QREQUIRE(w.has_value());
+  QEXPECT(b.hw.timers[0] && b.hw.timers[0]->ns == t0 + 400u);
+
+  QEXPECT(runs(tick_to(b, t0 + 400u), init));
+  const auto* th = throttled_of(b, w->tid);
+  QREQUIRE(th != nullptr);
+  // Throttled on the parent (whose budget ran out), not on its own context.
+  const auto* node = b.k->arenas().scheds.get_idx(th->charged);
+  QREQUIRE(node != nullptr);
+  QEXPECT(node->charged_children == 1u);
+  QEXPECT(node->throttled_head == w->tid.idx);
+}
+
+QTEST(rebinding_throttled_thread_takes_it_off_list) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 t0 = b.hw.now_ns;
+  auto w = start_worker(b, b.h.root_sched.raw(), 100u, 10'000u, 0u);
+  QREQUIRE(w.has_value());
+  QEXPECT(!runs(tick_to(b, t0 + 100u), w->tid));
+  QREQUIRE(throttled_of(b, w->tid) != nullptr);
+  QREQUIRE(status_of(b.sys(syscall::kSchedBind, {w->th, b.h.root_sched.raw(), 0, 0, 0, 0})) ==
+           Status::Ok);
+  const auto* ex = exec_of(b, w->tid);
+  QREQUIRE(ex != nullptr);
+  QEXPECT(ex->holds<ExecReady>() || ex->holds<ExecRunning>());
+}
+
+QTEST(reconfiguring_budget_releases_throttled_threads) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 t0 = b.hw.now_ns;
+  auto w = start_worker(b, b.h.root_sched.raw(), 100u, 10'000u, 0u);
+  QREQUIRE(w.has_value());
+  (void)tick_to(b, t0 + 100u);
+  QREQUIRE(throttled_of(b, w->tid) != nullptr);
+  auto r = b.sys(syscall::kSchedConfigure, {w->sched, 1u, 0u, 0u, 0, 0});
+  QREQUIRE(r.has_value() && r->comp.status == Status::Ok);
+  QEXPECT(runs(r->exit, w->tid));
+}
+
+QTEST(sched_create_and_set_budget_policy_rules) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto budgeted = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 400u, 10'000u, 0u, 0, 0});
+  QREQUIRE(budgeted.has_value() && budgeted->comp.status == Status::Ok);
+  const u64 p = budgeted->comp.r0;
+  // Under a budgeted parent: must charge it, and must have a budget.
+  QEXPECT(status_of(b.sys(syscall::kSchedCreate, {p, 100u, 1'000u, 0u, 0, 0})) == Status::PolicyDenied);
+  QEXPECT(status_of(b.sys(syscall::kSchedCreate, {p, 0u, 0u, 0x3u, 0, 0})) == Status::PolicyDenied);
+  auto child = b.sys(syscall::kSchedCreate, {p, 100u, 1'000u, 1u, 0, 0});
+  QREQUIRE(child.has_value() && child->comp.status == Status::Ok);
+  // A charging child may not become unlimited; a non-charging one may.
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {child->comp.r0, 1u, 0u, 0u, 0, 0})) ==
+          Status::PolicyDenied);
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {p, 1u, 0u, 0u, 0, 0})) == Status::Ok);
+  // Under an unlimited parent anything goes.
+  QEXPECT(status_of(b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0})) == Status::Ok);
+}
+
+QTEST(destroyed_parent_with_charged_children_is_retired_then_freed) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u32 base = b.k->arenas().scheds.live_count();
+  auto p = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 400u, 10'000u, 0u, 0, 0});
+  QREQUIRE(p.has_value() && p->comp.status == Status::Ok);
+  auto c = b.sys(syscall::kSchedCreate, {p->comp.r0, 100u, 1'000u, 1u, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {p->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  // The handle is gone but the record stays while the child charges it.
+  QEXPECT(status_of(b.sys(syscall::kSchedInfo, {p->comp.r0, 0u, 0, 0, 0, 0})) != Status::Ok);
+  QEXPECT(b.k->arenas().scheds.live_count() == base + 2u);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {c->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->arenas().scheds.live_count() == base);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(retired_parent_keeps_throttling_its_children) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 t0 = b.hw.now_ns;
+  auto p = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 400u, 10'000u, 0u, 0, 0});
+  QREQUIRE(p.has_value() && p->comp.status == Status::Ok);
+  auto w = start_worker(b, p->comp.r0, 5'000u, 10'000u, 1u);
+  QREQUIRE(w.has_value());
+  // The worker (current) destroys the parent context: it is retired, still charged.
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {p->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(runs(tick_to(b, t0 + 400u), init));
+  QREQUIRE(throttled_of(b, w->tid) != nullptr);
+  // Destroying the child frees the retired parent and releases the thread throttled on it.
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {w->sched, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(throttled_of(b, w->tid) == nullptr);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(killing_a_throttled_thread_unlinks_it) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 t0 = b.hw.now_ns;
+  auto dc = b.sys(syscall::kDomainCreate, {4u, 16u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  auto sc = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 100u, 10'000u, 0u, 0, 0});
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {sc->comp.r0, 0u, 50u, 0, 0, 0})) == Status::Ok);
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate, {dc->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  auto st = b.sys(syscall::kThreadStart, {tc->comp.r0, sc->comp.r0, 0u, 0, 0, 0});
+  QREQUIRE(st.has_value() && st->exit.holds<ExitRun>());
+  const auto worker = st->exit.get<ExitRun>().thread;
+  (void)tick_to(b, t0 + 100u);
+  QREQUIRE(throttled_of(b, worker) != nullptr);
+  QREQUIRE(status_of(b.sys(syscall::kDomainKill, {dc->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  for (u32 i = 0; i < 8; ++i) (void)tick_to(b, t0 + 200u + i);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

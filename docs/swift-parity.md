@@ -17,7 +17,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | Q7 | Boot | Boot lease: manage handle (copy\|manage\|watch) + hold handle (all but manage); ports 0x100-0x3FF, wires 0-63, msi 32, quota 64 (`LeaseOps.swift:1729-1772`) | S | todo |
 | Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | todo |
 | Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | done |
-| A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | todo |
+| A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | done |
 | B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | todo |
 | C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | todo |
 | SMP | Sched | Per-CPU kick flags, `kick_others` on every entry, kick on kill; `THREAD_SUSPEND` of a thread running elsewhere blocks the caller until stopped (`settleSuspendWaiters`) | M | todo |
@@ -86,7 +86,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | ArenaHighWaterTests (2) | `arena_exhaustion_and_high_water` | partial |
 | BootChecksTests (8) | `swift_parity::boot_checks_*` (8) | done |
 | BootInfoTests (2) | | todo (Q8) |
-| BudgetTests (4) | | todo (A) |
+| BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | todo (verify) |
 | HwAgreementTests (5) | | todo (H) |
 | HwAndAddrTests (6) | | todo (D, L1) |
@@ -122,6 +122,8 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | CA6: closing the last handle of an endpoint, signal, WaitSet, window, line, stream or trap destroys it; closing a part (affine, one holder) destroys it | The object persists until `CAP_DESTROY` or owner teardown | With no handles left nobody can `CAP_DESTROY` it, so Swift keeps an unreachable object charged until the owner dies. C++'s refcounted teardown is a deliberate design (57235f1), pinned by `ipc::reproduced_bugs_regression` ("Bug 2"). On last close a blocked caller gets `PEER_DEAD`, watchers get a source-dead event, a blocked WaitSet waiter gets `REVOKED`, and the quota is refunded. No kernel path holds one of these objects without a handle (signals are raised only through `SIGNAL_RAISE`, and a handle-less fault endpoint has no receiver), and no Swift test relies on persistence |
 | RG1: `REGION_UNMAP` removes every mapping wholly inside the range | Removes at most 16 and silently leaves the rest mapped while reporting `OK` | Swift bug: the caller is told the range is unmapped when it is not |
 | RG3: `REGION_MAP` with `prot=None` installs PTEs with no access | Installs no PTEs | Swift bug: `hw.protect` only edits existing PTEs, so a `None` mapping could never be made accessible with `REGION_PROTECT` |
+| A: a destroyed context with charged children is retired and freed when its last charged child goes; its quota is refunded at destroy, and the teardown sweep skips it | Kept forever (only revoked) and still counted to its owner | Swift leak: the record is never freed, and after the owner dies it would look owned by whatever domain reuses the owner's slot |
+| A: throttled-thread scans walk the thread arena, and replenish walks the context arena | Intrusive `th` index of contexts with throttled threads; `quietRunning` fast path | Same order and outcomes; Swift's indices are only an optimisation |
 | IP1: `r1 = 1` (replied_prior) also when a `REPLY_RECV` receive fails asynchronously (timeout, endpoint destroyed) | `r1 = 1` only on the synchronous failure path | Doc 02 §IPC says `r1 = 1` whenever receive fails post-reply; it tells the server its reply was delivered |
 | IP3: `WAITSET_WATCH` also sets initial bits for an Ending/Ended lease and a quarantined stream | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
 | IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |
