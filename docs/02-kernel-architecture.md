@@ -13,50 +13,60 @@ template <HwDevice H>
 Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 ```
 
-- **`Entry`** (`qstd::Variant`): `Syscall{ number, args }`, `Fault{ info }`, `Timer{}`, `Line{ SlotIdx<LineTag> }`, `IoFault{}`, `CrossCpu{}`.
-- **`Exit`** (`qstd::Variant`): `Run{ GenId<ThreadTag> }`, `Idle{}`, `Halt{ uint8_t code }`.
-- **Single-entry discipline:** Every entry accounts CPU time, handles the event, advances `K`-bounded background teardown/sever work, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, updates `hw.set_timer(cpu, deadline)` with the earliest deadline, and sends `hw.notify(cpu)` kicks to other CPUs that need rescheduling.
+- **`Entry`** (`qstd::Variant`, `src/core/hw.cppm`): `EntrySyscall{ number, args }`, `EntryFault{ info }`, `EntryTimer{}`, `EntryLine{ SlotIdx<LineTag> }`, `EntryIoFault{}`, `EntryCrossCpu{}`.
+- **`Exit`** (`qstd::Variant`): `ExitRun{ GenId<ThreadTag> }`, `ExitIdle{}`, `ExitHalt{ uint8_t code }`.
+- **Single-entry discipline:** Every entry samples `hw.now()`, sweeps draining frames and DMA loans, handles the event (timers also expire blocked-call deadlines and lease grace deadlines), advances dying-domain teardown by a bounded budget, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, and re-arms `hw.set_timer(cpu, deadline)` with the earliest deadline. `hw.notify(cpu)` kicks a remote CPU when a thread running there must stop. *Not yet implemented:* per-entry CPU-time accounting (`SchedRecord.runtime_ns` is never advanced).
 
 ---
 
 ## 2. Domains, Quotas & Capability Directory
 
-- **Hierarchical Domains:** Root domain starts with unlimited frames/objects and permissive `DomainPolicy`. Child domains carve `FrameCount` and `ObjectCount` quotas from their parent and may only narrow `DomainPolicy` (`exec_mint`, `spawn_domain`, `hardware_lease`, `bad_handle`).
-- **Two-level Capability Directory:** Each domain owns a tree of `CapDirNode` -> `CapChunk` (16 slots/chunk), scaling past 256 handles per domain while staying fixed-capacity and zero-heap. Handle `SELF = (1ULL << 32)` always resolves to slot 0, generation 1.
-- **`K`-Bounded Domain Teardown (`DomainPhase`):** `Alive -> TearingDown{ TeardownStep } -> Dead`. Teardown drains capabilities (running close actions), kills threads, destroys owned endpoints/signals/waitsets/scheds, unmaps regions, re-parents surviving externally-mapped memories to the parent domain (preserving exact quota conservation), and refunds unused quota.
+- **Hierarchical Domains:** Root domain starts with unlimited frames/objects and permissive `DomainPolicy`. Child domains carve `FrameCount` and `ObjectCount` quotas from their parent and may only narrow `DomainPolicy` (`exec_mint`, `spawn_domain`, `hardware_lease`, `bad_handle`). `exec_mint`, `spawn_domain` and `hardware_lease` are enforced, but any non-`Allow` value is treated as `Deny`. *Not yet implemented:* the kill half of `PolicyRule::DenyAndKill`, and `BadHandleAction::Kill`; both are accepted and stored but never acted on.
+- **Two-level Capability Directory:** Each domain owns a tree of `CapDirRecord` nodes (fan-out `kCapDirFanout = 16`) over `CapChunkRecord`s (`kCapChunkSlots = 16` slots each), scaling past 256 handles per domain while staying fixed-capacity and zero-heap. Handle `SELF = (1ULL << 32)` (`HandleId::self_handle()`) always resolves to slot 0, generation 1.
+- **Bounded Domain Teardown (`DomainPhase`):** `Alive -> Dying -> Dead`. While `Dying`, teardown advances on every kernel entry by at most `kTeardownBudgetPerEntry = 64` units. It drains capabilities (running close actions), kills threads, destroys owned endpoints/signals/waitsets/scheds, unmaps regions, re-parents surviving externally-mapped memories to the parent domain (preserving exact quota conservation), and refunds unused quota. A `Dead` domain's slot is reaped (`try_reap_dead_domain`) once it has no children and no surviving owned memories, leases, loans or streams; outstanding handles then resolve to `REVOKED`.
 
 ---
 
 ## 3. Execution, Suspension, Faults & Scheduling
 
-- **Orthogonal Thread State (`ThreadLifecycle`):**
-  - `Created{ entry_pc, stack_sp, arg0 }`
-  - `Active{ sched, exec, stop, continuation, arrival, fault_binding }`
-  - `Dying{ sched, on_cpu }`
-- **Execution (`ExecState`):** `Ready{}`, `Running{ cpu, needs_init_frame }`, `Blocked{ reason, deadline }`, `InFault{ token }`.
-- **RAII Suspension (`StopOverlay`):** `Running{}`, `Stopping{ active_tokens, settle }`, `Stopped{ active_tokens }`.
-  - `SuspendMode::SettleSyscall` holds the transition to `Stopped` until any `Restarting` syscall continuation finishes, re-kicking the CPU so the thread makes progress.
-  - Closing the last `SuspendToken` automatically resumes the thread.
-- **Fault Handling:** Faults chain `Thread` binding -> `Domain` binding -> domain teardown, using pre-reserved `FaultRecord` + `CallRecord` slots so fault delivery cannot fail from arena exhaustion.
-- **Scheduling (`SchedContext`):**
-  - `Fixed` priority (`0..=63`) or `TimeConstraint` (EDF-style real-time with system-wide density admission bound, default 70% per CPU, and miss tracking).
-  - Hierarchical replenishing budgets (`BudgetSpec::Replenishing`) with parent charging and automatic throttling/unthrottling on period expiry.
-  - Intrusive O(1) priority bitmap `RunQueue`.
+- **Orthogonal Thread State (`ThreadLifecycle`, `src/core/records.cppm`):**
+  - `ThreadCreated{ entry_pc, stack_sp, arg0 }`
+  - `ThreadActive{ sched, exec, arrival, stop }`
+  - `ThreadDying{ exit_code }`
+
+  The fault binding, CPU placement (`PlacementFloating`/`PlacementPinned`), priority-inheritance state and last syscall `Completion` live on `ThreadRecord` itself.
+- **Execution (`ExecState`):** `ExecReady{ queued_level }`, `ExecRunning{ cpu, needs_init_frame }`, `ExecBlocked{ reason, deadline }`, `ExecInFault{ token }`. `BlockReason` is `BlockIpcReply`, `BlockIpcReceive`, `BlockWaitSet`, `BlockAddrWait`, or `BlockStopped`.
+- **Suspension (`StopOverlay`):** `StopRunning{}`, `StopStopping{ active_tokens, settle }`, `StopStopped{ active_tokens }`.
+  - A `Stopping` thread becomes `Stopped` (`ExecBlocked{ BlockStopped }`) the next time its CPU passes through `Kernel::entry`; a remote CPU is kicked with `hw.notify`.
+  - `SuspendMode::SettleSyscall` is recorded in `settle`, but has no distinct effect yet: there are no restartable syscall continuations to wait for.
+  - `THREAD_WRITE_STATE` returns `NOT_STOPPED` unless the stop overlay is `StopStopped` or the thread is `InFault`. It returns `BUSY` if the overlay is `StopStopped` but the thread is not yet parked in `ExecBlocked{ BlockStopped }`.
+  - Closing the last `SuspendToken` resumes the thread.
+- **Fault Handling:** Faults escalate through `FaultStage::Thread` (thread binding) and then `FaultStage::Domain` (domain binding). With no binding left, or if the `FaultRecord`/`CallRecord` for delivery cannot be allocated, the owning domain is torn down. The handler receives a `ThreadCap` with `Suspend | StateRead | StateWrite`.
+- **Scheduling (`SchedRecord`):**
+  - `Fixed` priority (`0..=63`), with a per-context `SchedCeiling` and an intrusive O(1) priority-bitmap run queue (`run_queue.cppm`).
+  - Futex priority inheritance (`PriorityState{ base, boost, owned_waits }`, `propagate_pi_boost`).
+  - `SCHED_CONFIGURE` can set a `BudgetReplenishing{ budget, period }` spec, which is stored but **not yet enforced**: no throttling, no replenishment, and `runtime_ns` is never advanced.
+  - *Not yet implemented:* `TimeConstraint` (EDF-style) scheduling (`SCHED_CONFIGURE` returns `UNSUPPORTED`), density admission, deadline-miss tracking, and `SCHED_INFO` (no handler; returns `UNSUPPORTED`).
 
 ---
 
-## 4. Memory, Virtual Regions, CoW & Step Machines
+## 4. Memory, Virtual Regions & CoW
 
-- **Strict `W^X` Memory Objects:** `mem_create` accepts only `ReadOnly` or `ReadWrite`. Executable memory is minted exclusively via `mem_clone_cow` with `ReadExec` (requiring `DomainPolicy::exec_mint == ExecMint::Allow`), which copies frames and invokes `hw.sync_instructions(frame)` (unless `QUARK_BENCH_NO_WX_SYNC` is defined in host benchmarks).
+- **Strict `W^X` Memory Objects:** `mem_create` accepts only `ReadOnly` or `ReadWrite` (the decoder rejects `ReadExec` and `None` with `WxViolation`). Executable memory is minted exclusively via `mem_clone_cow` with `ReadExec`, which requires the `Read` right and `DomainPolicy.exec_mint == PolicyRule::Allow`. The clone copies frames and calls `hw.sync_instructions(frame)` on each. A memory's `max_prot` bounds every mapping of it, and `check_invariants()` re-verifies this (`WxViolation`).
 - **Hierarchical `Region` AVL Tree (`range_tree.cppm`):** Each region tracks child subregions and mappings in an intrusive AVL tree augmented with `max_gap` for O(log N) first-fit kernel placement.
-- **`K`-Bounded Step Machines (`step_ops.cppm`):** CoW clone, CoW page break, and bulk region map/unmap/protect execute at most `K` pages per step, yielding cleanly and polling `hw.flush_status(epoch)`. If a TLB shootdown reports `FlushStatus::Failed`, the operation fails closed without claiming the flush succeeded.
+- **Deferred Frame Reuse After TLB Flush:** Region unmap and protect call `hw.flush(space)` and record the returned `FlushEpoch` as each affected frame's `pending_flush`. When a `Memory` is destroyed and a frame's last sharer drops while `hw.flush_status(pending_flush) == SyncStatus::Pending`, the frame enters `FrameDraining{ flush_epoch }`. Each `Kernel::entry` sweeps draining frames back to `FrameFree` only once the epoch reports `Done`, so a later `Failed` keeps the frame out of circulation. Two paths free a frame immediately without consulting the epoch:
+  - the frame's epoch had **already** reported `Failed` when the `Memory` was destroyed;
+  - the frame's last reference is a mapping dropped by `dec_map_ref` after its `Memory` is gone.
+
+  Both are fail-open gaps today.
+- *Not yet implemented:* resumable `K`-page step machines. CoW clone and bulk region map/unmap/protect currently complete within one entry, bounded only by the 64-item batch limit and arena/frame capacities.
 
 ---
 
 ## 5. Synchronous IPC, Signals, WaitSets & Address Waits
 
 - **Synchronous `Endpoint`/`Call`/`ReplyToken`:**
-  - `ipc_call` validates all arguments and capabilities before allocating a `CallRecord`; moved capabilities are marked `CapSlot::Reserved` and transferred atomically at `ipc_recv`.
+  - `ipc_call` validates all arguments and capabilities before allocating a `CallRecord`; moved capabilities are marked `CapSlotReserved` and transferred atomically at `ipc_recv`.
   - Failed `ipc_reply` consumes nothing (linear capabilities cannot be lost).
   - `ipc_reply_recv` validates the receive endpoint and buffer before replying; if receive fails post-reply, `r1 = 1`.
   - Caller timeout or death moves an in-progress call to `Abandoned`; server/endpoint death wakes callers with `Status::PeerDead` and restores reserved moved caps.
@@ -67,19 +77,25 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 ## 6. Hardware Leases & Fail-Closed DMA
 
-- **Lease Tree Lifecycle:** `Minted -> Held -> Quiescing -> Severing{ SeverStep } -> Clear -> Ended`.
-- **Ordered Sever (`SeverStep`):** Recursively severs child leases, disables bus mastering (`function_control(FunctionState::Decode)`), blocks IOMMU streams (`io_block`), unmaps MMIO windows + flushes TLB (stalling fail-closed if `flush_status == FlushStatus::Failed`), masks/unroutes IRQ lines, turns PCI function off (`function_control(FunctionState::Off)`), and drains pending IOMMU sync tokens before releasing DMA pins.
-- **Fail-Closed Quarantine:** Abnormal close of a `LoanToken` unmaps IOVA entries, triggers `io_invalidate`, moves the `Stream` to `StreamState::Quarantined`, and keeps frames pinned until explicit `ReleaseQuarantine` completes invalidation or the lease reaches `Clear`.
+- **Lease Tree Lifecycle (`LeaseState`):** `Active -> Ending -> Ended`. `LEASE_END` moves a lease to `Ending` with a `grace_deadline`. When the deadline expires (`expire_lease_grace_deadlines` on timer entries), or the lease is otherwise forced, `force_end_lease` marks it and every descendant `Ended` with a bounded iterative walk and notifies watchers. A lease slot stays pinned while any child object (e.g. a draining stream) still references it.
+- **Teardown of Leased Objects:** Destroying a `Line` masks it (`hw.line_mask`). Destroying a `Stream` detaches its DMA loans and blocks the IOMMU context (`hw.io_block`). Releasing a claimed `Part` turns the PCI function off (`hw.function_control(rid, FunctionMode::Off)`). Destroying a `Window` unmaps its pages and calls `hw.flush`, but discards the returned epoch (no draining is needed: window frames are device MMIO, not pool frames).
+- **Fail-Closed Quarantine:** Detaching a DMA loan (`DMA_DETACH` or closing a `LoanToken`) unmaps its IOVA pages, advances the stream's `unmap_epoch`, and issues `io_invalidate`; the frames stay pinned until the sync token reports `Done`. A stream gets `quarantined = true` in three cases:
+  - an invalidation reports `SyncStatus::Failed`, which also marks the loan `sync_failed`;
+  - the stream is destroyed, which also revokes it and blocks it with `io_block`;
+  - the IOMMU reports a fault (`EntryIoFault`), which records the reason and IOVA and also calls `io_block`.
+
+  Pinned frames of `sync_failed` loans are released only after `HW_OP(ReleaseQuarantine)` completes a fresh invalidation issued at or after the current `unmap_epoch` (`pending_release_sync`).
 
 ---
 
 ## 7. Continuous Invariant Verification (`Kernel::check_invariants()`)
 
-`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` and verifies on every host simulator transition and bare-metal smoke test:
-- Thread stop/kick/run-queue consistency across all CPUs
-- Strict `W^X` across all mappings and memories
-- Exact frame share counts, map counts, and DMA pin counts
-- Region AVL tree ordering, balance, and gap bookkeeping
-- Capability handle counts, affine token uniqueness, and endpoint/waitset list integrity
-- Exact frame and object quota conservation across nested domains
-- Lease tree containment and budget/time-constraint admissibility
+`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (21 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
+- Run-queue and per-CPU running-state consistency, suspend-token counts, and that no `Stopped` thread is running (`RunQueueMalformed`, `CpuStateMismatch`, `StopCountMismatch`, `StoppedThreadRunning`)
+- Strict `W^X` across all mappings and memories (`WxViolation`)
+- Frame table structure, memory map counts, and DMA loan/pin counts (`FrameTableMalformed`, `MemoryMapRefsMismatch`, `DmaLoanMismatch`, `FrameLoanMismatch`)
+- Region AVL tree ordering, balance, and gap bookkeeping (`RegionTreeMalformed`)
+- Capability handle reference counts and endpoint/wait-set queue integrity (`HandleRefsMismatch`, `EndpointQueueMalformed`, `WaitSetMalformed`)
+- Exact frame and object quota conservation across nested domains, and live-thread counts (`QuotaMismatch`, `LiveThreadsMismatch`)
+- Dead-domain hygiene: no live threads in dead domains, no orphaned IPC callers, no dead domain left unreaped when it could be reaped, and consistent priority-inheritance wait ownership (`LiveThreadInDeadDomain`, `OrphanedIpcCaller`, `ReclaimableDeadDomain`, `OwnedWaitMismatch`)
+- Lease tree well-formedness and non-overlapping sibling resources (`LeaseMalformed`, `LeaseOverlap`)
