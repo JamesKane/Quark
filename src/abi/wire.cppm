@@ -164,8 +164,12 @@ struct MsgBlock {
     m.rights[1] = read_u16_le(buf, 0x2A);
     m.rights[2] = read_u16_le(buf, 0x2C);
     m.pad = read_u16_le(buf, 0x2E);
-    for (usize i = 0; i < 256; ++i) {
-      m.data[i] = buf[0x30 + i];
+    // Bulk copy at run time: a checked per-byte index keeps clang from using memcpy.
+    if consteval {
+      for (usize i = 0; i < 256; ++i) m.data[i] = buf[0x30 + i];
+    } else {
+      if (buf.size() < kSize) __builtin_trap();
+      __builtin_memcpy(m.data.data(), buf.data() + 0x30, 256);
     }
     return m;
   }
@@ -183,8 +187,11 @@ struct MsgBlock {
     write_u16_le(buf, 0x2A, rights[1]);
     write_u16_le(buf, 0x2C, rights[2]);
     write_u16_le(buf, 0x2E, pad);
-    for (usize i = 0; i < 256; ++i) {
-      buf[0x30 + i] = data[i];
+    if consteval {
+      for (usize i = 0; i < 256; ++i) buf[0x30 + i] = data[i];
+    } else {
+      if (buf.size() < kSize) __builtin_trap();
+      __builtin_memcpy(buf.data() + 0x30, data.data(), 256);
     }
   }
 

@@ -513,7 +513,9 @@ struct Arm64Hw {
       const usize page_rem = static_cast<usize>(kPageSize - (cur & (kPageSize - 1ull)));
       const usize chunk = ((dst.size() - off) < page_rem) ? (dst.size() - off) : page_rem;
       const auto* src = reinterpret_cast<const u8*>(pa);
-      for (usize i = 0; i < chunk; ++i) dst[off + i] = src[i];
+      // One bulk copy (chunk <= dst.size() - off): a per-byte Span index is a checked store,
+      // which clang cannot turn into memcpy.
+      __builtin_memcpy(dst.data() + off, src, chunk);
       cur += chunk;
       off += chunk;
     }
@@ -533,7 +535,7 @@ struct Arm64Hw {
       const usize page_rem = static_cast<usize>(kPageSize - (cur & (kPageSize - 1ull)));
       const usize chunk = ((src.size() - off) < page_rem) ? (src.size() - off) : page_rem;
       auto* dst = reinterpret_cast<u8*>(pa);
-      for (usize i = 0; i < chunk; ++i) dst[i] = src[off + i];
+      __builtin_memcpy(dst, src.data() + off, chunk);  // see read_user
       cur += chunk;
       off += chunk;
     }
