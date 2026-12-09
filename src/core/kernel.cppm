@@ -121,9 +121,11 @@ class Kernel : protected KernelInvariantsBase {
     if (unreachable_check_) reap_unreachable_waitables(hw);
     advance_dying_domains(hw);
     tc_sweep();
-    throttle_exhausted(cpu);
     settle_stop(cpu, entry_tid);
     settle_suspend_waiters();
+    // After the settles (Swift 339fd33): a suspend waiter they just woke may be on a spent
+    // budget, and must be throttled before schedule_cpu can pick it.
+    throttle_exhausted(cpu);
 
     const Exit ex = schedule_cpu(hw, cpu);
     // This entry answers any kick to this CPU; a thread that must stop here kicks it again.

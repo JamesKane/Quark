@@ -211,7 +211,7 @@ class KernelLifecycleBase : protected KernelHwBase {
         act->exec = ExecReady{t->prio.effective()};
       }
       KernelThreadStore ts{&arenas_};
-      rq_sync(rq_, ts, tidx);
+      rq_sync_k(ts, tidx);
     }
     refund_objects(owner, 1u);
     // Children still charge this context (Swift `chargedChildren`): keep the record, retired,
@@ -561,7 +561,7 @@ class KernelLifecycleBase : protected KernelHwBase {
       }
     }
     KernelThreadStore ts{&arenas_};
-    rq_sync(rq_, ts, rec.target.idx);
+    rq_sync_k(ts, rec.target.idx);
   }
 
   template <HwDevice H>
@@ -601,7 +601,7 @@ class KernelLifecycleBase : protected KernelHwBase {
         }
       }
       KernelThreadStore ts{&arenas_};
-      rq_sync(rq_, ts, rec.thread.idx);
+      rq_sync_k(ts, rec.thread.idx);
     } else if (disp.holds<FaultTryNext>()) {
       if (rec.stage == FaultStage::Thread) {
         deliver_fault_stage(hw, rec.thread, rec.info, FaultStage::Domain);
@@ -1315,7 +1315,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                       }
                     }
                   }
-                  rq_sync(rq_, ts, tidx);
+                  rq_sync_k(ts, tidx);
                 }
                 ok();
               } else if (const auto* sb = r.op.get_if<SchedSetBudget>()) {
@@ -1411,7 +1411,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                 } else if (auto* rdy = act->exec.get_if<ExecReady>()) {
                   rdy->queued_level = (*t)->prio.effective();
                   KernelThreadStore ts{&arenas_};
-                  rq_sync(rq_, ts, tres->id.idx);
+                  rq_sync_k(ts, tres->id.idx);
                 }
               } else {
                 err(ValidationError::InvalidRange);  // not started, or dying (Swift)
@@ -1498,7 +1498,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               (*t)->prio.base = (*s)->base_priority();
               (*t)->lifecycle = ThreadActive{sres->id.idx, ExecReady{(*t)->prio.effective()}, now_};
               KernelThreadStore ts{&arenas_};
-              rq_sync(rq_, ts, tres->id.idx);
+              rq_sync_k(ts, tres->id.idx);
               ok();
             },
 
@@ -1675,7 +1675,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   }
                 }
                 KernelThreadStore ts{&arenas_};
-                rq_sync(rq_, ts, tres->id.idx);
+                rq_sync_k(ts, tres->id.idx);
               }
               ok();
             },

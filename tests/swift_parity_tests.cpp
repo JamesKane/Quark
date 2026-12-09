@@ -1280,6 +1280,93 @@ QTEST(thread_killed_while_running_elsewhere_kicks_its_cpu) {
   QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}}).holds<ExitIdle>());
 }
 
+// Swift 339fd33: a shared budget spent on one CPU must stop the thread another CPU runs on it,
+// and a THREAD_SUSPEND waiter woken on a spent budget must not run.
+namespace {
+u64 smp_budgeted(Booted& b, u64 budget, u64 period) {
+  const u64 s = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), budget, period, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kSchedConfigure, {s, 0u, 50u, 0, 0, 0});
+  return s;
+}
+bool suspending(Booted& b, GenId<ThreadTag> tid) {
+  const auto* ex = exec_of(b, tid);
+  const auto* blk = ex ? ex->get_if<ExecBlocked>() : nullptr;
+  return blk != nullptr && blk->reason.holds<BlockSuspending>();
+}
+}  // namespace
+
+QTEST(a_budget_spent_on_one_cpu_kicks_the_cpu_still_running_on_it) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 s = smp_budgeted(b, 300u, 10'000u);
+  (void)start_smp(b, CpuId::boot(), s, Optional<u16>{1u});
+  const Exit eb = sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QREQUIRE(eb.holds<ExitRun>());
+  const auto tb = eb.get<ExitRun>().thread;
+  (void)start_smp(b, CpuId::boot(), s, Optional<u16>{0u});
+  const auto ta = *b.k->current_thread(CpuId::boot());
+  QEXPECT(ta != tb);
+  b.hw.kicks.clear();
+  // CPU 0 alone spends the shared budget: A is throttled, and CPU 1 (still running B on the
+  // same budget) must be kicked so B stops too.
+  b.hw.advance_time(300u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(throttled_of(b, ta) != nullptr);
+  const auto ks = kicks(b);
+  QEXPECT(std::find(ks.begin(), ks.end(), u16{1}) != ks.end());
+  QEXPECT(b.k->check_invariants().has_value());
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QEXPECT(throttled_of(b, tb) != nullptr);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// The relaxed check still holds for a CPU that has not been kicked: a thread running on a spent
+// budget with no kick pending is a violation.
+QTEST(a_running_thread_on_a_spent_budget_without_a_kick_is_a_violation) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 s = smp_budgeted(b, 300u, 10'000u);
+  (void)start_smp(b, CpuId::boot(), s, Optional<u16>{0u});
+  const auto a = *b.k->current_thread(CpuId::boot());
+  b.hw.advance_time(100u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});  // charged, window open, kick answered
+  QREQUIRE(b.k->current_thread(CpuId::boot()) == Optional<GenId<ThreadTag>>{a});
+  QREQUIRE(b.k->check_invariants().has_value());
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  SchedRecord* rec = nullptr;
+  for (u32 i = 1; i < ar.scheds.capacity() && rec == nullptr; ++i) {
+    auto* r = ar.scheds.get_idx_mut(SlotIdx<SchedTag>::from_raw(i).value());
+    if (r != nullptr && r->replenish && r->replenish->period_end) rec = r;
+  }
+  QREQUIRE(rec != nullptr);
+  rec->replenish->used = rec->replenish->budget;
+  auto inv = b.k->check_invariants();
+  QEXPECT(!inv.has_value() && inv.error() == InvariantError::BudgetViolation);
+}
+
+QTEST(a_suspend_waiter_woken_on_a_spent_budget_does_not_run) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 target = start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const u64 s = smp_budgeted(b, 300u, 10'000u);
+  (void)start_smp(b, CpuId::boot(), s, nullopt);
+  const auto w = *b.k->current_thread(CpuId::boot());
+  // W spends its whole budget, then waits for the target (running on CPU 1) to stop.
+  b.hw.advance_time(300u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {target, 0, 0, 0, 0, 0}});
+  QEXPECT(suspending(b, w));
+  QEXPECT(b.k->current_thread(CpuId::boot()) != Optional<GenId<ThreadTag>>{w});
+  // The target leaves CPU 1 and W is woken there: its budget is spent, so it must not run.
+  const Exit e = sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QEXPECT(!runs(e, w));
+  QEXPECT(throttled_of(b, w) != nullptr);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 // ---------------------------------------------------------------------------
 // IPC validation (Swift `IpcValidationTests`)
 // ---------------------------------------------------------------------------

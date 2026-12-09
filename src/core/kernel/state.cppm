@@ -758,7 +758,18 @@ class KernelStateBase {
     s->throttled_head = tidx;
     if (count && s->replenish) ++s->replenish->throttles;
     KernelThreadStore ts{&arenas_};
+    rq_sync_k(ts, tidx);
+  }
+
+  /// `rq_sync` plus Swift `rqInsert`'s flag: a thread queued on a spent charge chain makes the
+  /// next `throttle_exhausted` look.
+  void rq_sync_k(KernelThreadStore& ts, SlotIdx<ThreadTag> tidx) noexcept {
     rq_sync(rq_, ts, tidx);
+    if (auto l = ts.rq_link(tidx); l && l->level) {
+      const auto* t = arenas_.threads.get_idx(tidx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act != nullptr && chain_exhausted(act->sched)) spent_check_ = true;
+    }
   }
 
   /// Takes `tidx` off the throttle list it is on (its state is left to the caller).
@@ -801,7 +812,7 @@ class KernelStateBase {
                                            : ExecState{ExecReady{t->prio.effective()}};
     act->arrival = now_;
     KernelThreadStore ts{&arenas_};
-    rq_sync(rq_, ts, tidx);
+    rq_sync_k(ts, tidx);
   }
 
   /// Releases `node`'s throttled threads; one whose chain is still spent elsewhere is throttled
@@ -928,7 +939,7 @@ class KernelStateBase {
       if (act == nullptr || act->sched != sched) continue;
       t->prio.base = base;
       if (auto* rdy = act->exec.get_if<ExecReady>()) rdy->queued_level = t->prio.effective();
-      rq_sync(rq_, ts, tidx);
+      rq_sync_k(ts, tidx);
     }
   }
 
@@ -944,7 +955,8 @@ class KernelStateBase {
   }
 
   /// Whether `cpu` must enter the kernel: idle with an eligible ready thread, running a thread
-  /// that must stop, or running one below the best ready thread it may take.
+  /// that must stop or whose budget is spent, or running one below the best ready thread it may
+  /// take.
   bool cpu_needs_entry(CpuId cpu) const noexcept {
     KernelThreadStore ts{const_cast<KernelArenas*>(&arenas_)};
     const auto best = rq_best_for(rq_, ts, cpu);
@@ -953,6 +965,11 @@ class KernelStateBase {
     auto t = arenas_.threads.get(*cur);
     if (!t) return false;
     if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>(); act && act->stop.holds<StopStopping>()) {
+      return true;
+    }
+    // Its budget was spent by another CPU sharing it: it must enter to be throttled (Swift 339fd33).
+    if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>();
+        act && act->exec.holds<ExecRunning>() && chain_exhausted(act->sched)) {
       return true;
     }
     if (best) {
@@ -1212,7 +1229,7 @@ class KernelStateBase {
       act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
     }
     KernelThreadStore ts{&arenas_};
-    rq_sync(rq_, ts, tid.idx);
+    rq_sync_k(ts, tid.idx);
   }
 
   /// A yield queues the thread strictly behind its peers (`max(arrival, now) + 1`); a preemption
@@ -1228,7 +1245,7 @@ class KernelStateBase {
           act->arrival = now_;
         }
         KernelThreadStore ts{&arenas_};
-        rq_sync(rq_, ts, tid.idx);
+        rq_sync_k(ts, tid.idx);
       }
     }
     current_[cpu.index()].reset();

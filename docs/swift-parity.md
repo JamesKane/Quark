@@ -1,6 +1,6 @@
 # Swift Parity Ledger
 
-Tracks functional parity of quark-cpp with the Embedded Swift reference kernel (`../quark`). **Acceptance criterion:** every one of the 133 Swift test cases (Swift `bd9095f`: the original 88 plus 26 `AuditFixTests`, 12 `RollbackTests` and 7 `ParityBugTests`) maps to a passing C++ test, or to a recorded deliberate deviation. Where the two disagree on wire-visible behaviour, Swift wins (doc 05 §15 item 5). C++-only hardening is kept unless a Swift test pins the opposite, and is recorded under *Deviations*.
+Tracks functional parity of quark-cpp with the Embedded Swift reference kernel (`../quark`). **Acceptance criterion:** every one of the 135 Swift test cases (Swift `339fd33`: the original 88 plus 2 new `SmpTests`, 26 `AuditFixTests`, 12 `RollbackTests` and 7 `ParityBugTests`) maps to a passing C++ test, or to a recorded deliberate deviation. Where the two disagree on wire-visible behaviour, Swift wins (doc 05 §15 item 5). C++-only hardening is kept unless a Swift test pins the opposite, and is recorded under *Deviations*.
 
 Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 
@@ -162,9 +162,9 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | SU29 | Objects | `aCopiedCapDiscardedWithItsCallReleasesTheObject` | done: `af_a_copied_cap_discarded_with_its_call_releases_the_object`, `destroying_an_endpoint_releases_an_endpoint_only_its_queued_call_carried` (the reap repeats) |
 | SU26 | IPC | REPLY_RECV ended by THREAD_SUSPEND / interrupt after replying reports `r1 = 1` (d9189ad; C++ hard-codes 0 in `lifecycle.cppm`) | done: `an_interrupted_reply_recv_after_replying_reports_replied_prior` (`with_replied_prior` on every wake and on THREAD_INTERRUPT) |
 
-## Swift reference updates (a1f3ae4 .. bd9095f)
+## Swift reference updates (a1f3ae4 .. 339fd33)
 
-Ledger last checked against Swift `bd9095f` (`0867bf8` + `bd9095f`: Swift fixed the bugs this port found against `a1f3ae4`; the quota fuzz trace and all three BFS counts are unchanged there). The C++ behaviour those rows kept as deviations is now Swift's, and their tests are parity tests.
+Ledger last checked against Swift `339fd33` (the rows below through SU40 against `bd9095f`; `0867bf8` + `bd9095f`: Swift fixed the bugs this port found against `a1f3ae4`; the quota fuzz trace and all three BFS counts are unchanged there). The C++ behaviour those rows kept as deviations is now Swift's, and their tests are parity tests.
 
 | # | Area | Swift test / change | Status |
 |---|---|---|---|
@@ -179,6 +179,8 @@ Ledger last checked against Swift `bd9095f` (`0867bf8` + `bd9095f`: Swift fixed 
 | SU38 | CoW | `aDmaAttachCowBreakKeepsCpuAndDeviceOnOneFrame` | done: `a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame` |
 | SU39 | CoW | `aCowCloneLeavesALoanedPageWritable` | done: `a_cow_clone_leaves_a_loaned_page_writable` |
 | SU40 | Break op | `aBreakOpOnAPageThatIsNotCowKeepsItMapped`, `aBreakOpWhoseFlushFailsKeepsThePageMapped`, `aBreakOpWithNoFreeFrameKeepsThePageMapped` | done: `a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped`, `a_break_op_whose_flush_fails_keeps_the_page_mapped`, `a_break_op_with_no_free_frame_keeps_the_page_mapped` (each `reinstall_page` call mutation-checked). A page that is not CoW and has no frame now succeeds, as Swift (unreachable: no entry loses its frame) |
+| SU41 | SMP | `aBudgetSpentOnOneCpuKicksTheCpuStillRunningOnIt` (339fd33: `cpuNeedsEntry` reports a CPU running a thread whose chain is spent; the budget invariant allows that only while the CPU is kicked) | done: `a_budget_spent_on_one_cpu_kicks_the_cpu_still_running_on_it`, `a_running_thread_on_a_spent_budget_without_a_kick_is_a_violation`. C++ had the same bug. Mutation-checked |
+| SU42 | SMP | `aSuspendWaiterWokenOnASpentBudgetDoesNotRun` (339fd33: throttling after the settles) | done: `a_suspend_waiter_woken_on_a_spent_budget_does_not_run`. C++ had the same bug, and also lacked Swift `rqInsert`'s `spentCheck` (queuing a thread on a spent chain), without which the moved throttle pass skips the woken waiter; every run-queue insert now goes through `rq_sync_k`. Mutation-checked; quota fuzz trace and BFS counts unchanged at `339fd33` |
 
 ## Deviations (kept deliberately)
 

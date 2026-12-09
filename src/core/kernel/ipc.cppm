@@ -43,7 +43,7 @@ class KernelIpcBase : protected KernelMemBase {
         act->exec = ExecReady{(*t)->prio.effective()};
         if (act->arrival < now_) act->arrival = now_;  // Swift: max(arrival, now)
         KernelThreadStore ts{&arenas_};
-        rq_sync(rq_, ts, tid.idx);
+        rq_sync_k(ts, tid.idx);
       }
     }
   }
@@ -755,7 +755,7 @@ class KernelIpcBase : protected KernelMemBase {
       }
     }
     KernelThreadStore ts{&arenas_};
-    rq_sync(rq_, ts, tid.idx);
+    rq_sync_k(ts, tid.idx);
 
     if (waiting_rec) {
       if (const auto* ar = arenas_.addr_recs.get_idx(*waiting_rec); ar && ar->owner_thread) {
