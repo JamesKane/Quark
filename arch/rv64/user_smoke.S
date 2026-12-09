@@ -397,6 +397,48 @@ rv64_user_smoke_start:
     srli t0, t0, 12
     li   t1, 0x100010     // 0x0001_0001_0000 >> 12
     bne  t0, t1, .Lfail_step4
+
+    // THREAD_WRITE_STATE validation on a real saved frame (rv64-abi.md §2), using the ThreadCap
+    // delivered with the fault (caps[0] at msg + 0x10). The MsgBlock area is reused as the
+    // 272-byte General image. t3..t5 survive ecalls (all non-result GPRs are preserved).
+    ld   t3, 0x10(sp)         // t3 = faulted thread's ThreadCap
+    li   a7, 0x5100000F       // ThreadReadState(t3, General, sp, 272)
+    mv   a0, t3
+    li   a1, 0
+    mv   a2, sp
+    li   a3, 272
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step4
+    li   t1, 272
+    bne  a1, t1, .Lfail_step4
+    jal  ra, .Lwrite_state    // unchanged image (real sstatus: SPIE/FS/UXL/SD) -> Ok
+    bnez a0, .Lfail_step4
+    ld   t4, 0x100(sp)        // pc = 0 -> Invalid
+    sd   zero, 0x100(sp)
+    jal  ra, .Lwrite_state
+    li   t1, 0x11
+    bne  a0, t1, .Lfail_step4
+    sd   t4, 0x100(sp)
+    ld   t4, 0x108(sp)        // status |= SUM -> Invalid
+    li   t5, (1 << 18)
+    or   t5, t4, t5
+    sd   t5, 0x108(sp)
+    jal  ra, .Lwrite_state
+    li   t1, 0x11
+    bne  a0, t1, .Lfail_step4
+    sd   t4, 0x108(sp)
+    ld   t4, 0x10(sp)         // sp (x2) = user_hi (1 << 38) -> Invalid (was an off-by-one)
+    li   t5, 1
+    slli t5, t5, 38
+    sd   t5, 0x10(sp)
+    jal  ra, .Lwrite_state
+    li   t1, 0x11
+    bne  a0, t1, .Lfail_step4
+    sd   t4, 0x10(sp)
+    jal  ra, .Lwrite_state    // restored image -> Ok
+    bnez a0, .Lfail_step4
     li   a7, 0x51000013       // FaultResolve(token, EmulateReturn 0xE0E0/0x5A5A, carry=1)
     mv   a0, s9
     li   a1, 1
@@ -606,6 +648,18 @@ rv64_user_smoke_start:
     li   a3,   0
     li   a4,   0
     li   a5,   0
+    ecall
+    ret
+
+// Helper: .Lwrite_state() -> a0 = status of ThreadWriteState(t3, General, sp, 272)
+.Lwrite_state:
+    li   a7, 0x51000010
+    mv   a0, t3
+    li   a1, 0
+    mv   a2, sp
+    li   a3, 272
+    li   a4, 0
+    li   a5, 0
     ecall
     ret
 

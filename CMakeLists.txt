@@ -93,6 +93,8 @@ if(QUARK_HOST_BUILD)
   target_include_directories(quark_kernel_wx_tests PRIVATE "${CMAKE_SOURCE_DIR}/arch/common")
   quark_add_host_test(quark_syscall_abi_tests tests/syscall_abi_tests.cpp quark_std)
   target_include_directories(quark_syscall_abi_tests PRIVATE "${CMAKE_SOURCE_DIR}/arch/common")
+  quark_add_host_test(quark_rv64_state_check_tests tests/rv64_state_check_tests.cpp quark_std)
+  target_include_directories(quark_rv64_state_check_tests PRIVATE "${CMAKE_SOURCE_DIR}/arch/common")
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
@@ -107,6 +109,7 @@ if(QUARK_HOST_BUILD)
     ${QUARK_CORE_MODULES}
     "${CMAKE_SOURCE_DIR}/arch/common/kernel_wx.hpp"
     "${CMAKE_SOURCE_DIR}/arch/common/syscall_abi.hpp"
+    "${CMAKE_SOURCE_DIR}/arch/common/rv64_state_check.hpp"
     "${CMAKE_SOURCE_DIR}/arch/common/main.cpp"
   )
   add_test(NAME kernel_discipline_check
@@ -175,6 +178,7 @@ set(QUARK_KERNEL_CPP_SOURCES
   "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_runtime.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/kernel_wx.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/syscall_abi.hpp"
+  "${CMAKE_SOURCE_DIR}/arch/common/rv64_state_check.hpp"
   "${QUARK_ARCH_MAIN}"
 )
 add_custom_command(TARGET kernel.elf POST_BUILD

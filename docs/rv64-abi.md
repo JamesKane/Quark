@@ -27,19 +27,20 @@ Little-endian words. The image layout is the kernel trap frame (`Rv64TrapFrame` 
 | `Float` | 33 × `uint64_t` (264 bytes): `f0`–`f31` (8 bytes each, NaN-boxed for single-precision), `fcsr` (low 32 bits valid, upper 32 bits MBZ) |
 
 ### Write Validation
+
+`THREAD_WRITE_STATE` rejects any violation with `Status::Invalid` and leaves the thread unchanged. It never silently repairs an image.
+
 - `pc` non-zero and `< user_hi`.
 - `sp` (`x2`) and `tp` (`x4`) `< user_hi`.
-- `status`: only user-safe bits may be set (all privilege/interrupt-enable/SUM bits are controlled by the kernel and must be zero in the image).
+- `status` must be zero in the privilege, interrupt and access-control bits, and in every reserved bit:
+  - `SIE` (1), `UBE` (6), `SPP` (8), `SUM` (18), `MXR` (19);
+  - every bit RV64 leaves undefined in `sstatus`.
+- `status` kernel-owned bits may hold any value, which is ignored: `SPIE` (5), `VS` (10:9), `FS` (14:13), `XS` (16:15), `UXL` (33:32), `SD` (63). This lets an image from `THREAD_READ_STATE`, which reports the `sstatus` saved at the last trap, be written back unchanged. The kernel never loads the image's `status` into hardware: it enters U-mode with `SPP = U`, `SIE`/`SUM`/`MXR` clear, and `SPIE` and `FS` set.
 - `fcsr`: upper 32 bits and reserved bits `[31:8]` are MBZ.
 
-> **Implementation status:** `Rv64Hw::state_write` is currently more permissive than these rules:
-> - `pc` is checked only as `< 1 << 38` (the Sv39 limit, not `user_hi`), and `pc == 0` is accepted.
-> - `sp` is checked as `<= 1 << 38` (an off-by-one against `<`).
-> - `tp` is not checked.
-> - `status` is silently replaced with the kernel's fixed U-mode value (`SPIE | FS=Dirty`) instead of rejecting non-user bits.
-> - `fcsr` is silently masked to bits `[7:0]` instead of rejecting MBZ violations.
->
-> These have not been fixed yet; the rules above remain normative.
+`user_hi` is `BootConfig::user_va_limit` (`1 << 38` under Sv39). The rules are implemented by `arch/common/rv64_state_check.hpp` and unit-tested on the host (`tests/rv64_state_check_tests.cpp`). The rv64 QEMU smoke test also checks them against a real saved frame:
+- an unchanged read-back image is accepted;
+- `pc = 0`, `status | SUM` and `sp = user_hi` are each rejected.
 
 ## 3. Page Granule & Address Space
 

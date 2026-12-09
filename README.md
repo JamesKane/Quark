@@ -43,9 +43,9 @@ src/
   sim/               # Host simulator (quark.sim: SimHw, HostKernelBacking, sim_boot/sim_entry)
 tests/
   qtest.hpp          # Fast zero-dependency C++26 test harness
-  *_tests.cpp        # Host unit, ABI conformance, IPC, lifecycle/fault, hw_caps, and seeded fuzz suites (15 test executables + ABI-manifest and kernel-discipline checks = 17 host CTest targets)
+  *_tests.cpp        # Host unit, ABI conformance, IPC, lifecycle/fault, hw_caps, and seeded fuzz suites (16 test executables + ABI-manifest and kernel-discipline checks = 18 host CTest targets)
 arch/
-  common/            # Shared bare-metal headers (bare_metal_arenas.hpp, bare_metal_runtime.hpp, kernel_wx.hpp, syscall_abi.hpp) & fallback main.cpp
+  common/            # Shared bare-metal headers (bare_metal_arenas.hpp, bare_metal_runtime.hpp, kernel_wx.hpp, syscall_abi.hpp, rv64_state_check.hpp) & fallback main.cpp
   arm64/             # AArch64 EL1/EL0 kernel: boot.S, vectors.S, main.cpp, user_smoke.S, hal.c, link.ld
   amd64/             # x86-64 Ring-0/Ring-3 kernel: boot.S, vectors.S, main.cpp, user_smoke.S, hal.c, link.ld
   rv64/              # RISC-V 64 S/U-mode kernel (Sv39 + Sstc): boot.S, vectors.S, main.cpp, user_smoke.S, hal.c, link.ld

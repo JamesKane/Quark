@@ -12,6 +12,7 @@ import quark.core;
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
 #include "syscall_abi.hpp"
+#include "rv64_state_check.hpp"
 
 namespace {
 
@@ -47,6 +48,8 @@ constexpr u64 kRv64VaLimit = 1ull << 38u;
 constexpr u64 kNsPerTick = 100ull;
 // sstatus for U-mode: SPP=0 (U-mode), SPIE=1 (bit 5), FS=Dirty (3 << 13), SUM=0, MXR=0
 constexpr u64 kUserSstatus = (1ull << 5u) | (3ull << 13u);
+static_assert((kUserSstatus & ~quark::arch::kRv64SstatusKernelOwned) == 0u,
+              "state_read images must pass state_write validation unchanged");
 
 u64 ns_to_mtime_ticks(u64 ns) noexcept {
   constexpr u64 kMaxU64 = ~0ull;
@@ -553,20 +556,24 @@ struct Rv64Hw {
       Rv64FpState fp_tmp{};
       auto* dst = reinterpret_cast<u8*>(&fp_tmp);
       for (usize i = 0; i < need; ++i) dst[i] = src[i];
-      fp_tmp.fcsr &= 0xFFull;
+      if (!quark::arch::rv64_fcsr_valid(fp_tmp.fcsr)) {  // bits 63:8 MBZ (rv64-abi.md §2)
+        return Unexpected{ValidationError::InvalidRange};
+      }
       trap_frames[thr.index()].fp = fp_tmp;
       return {};
     }
 
-    // Validate user PC/SP and force sstatus to U-mode (preventing S-mode escalation!)
+    // Normative validation (rv64-abi.md §2): reject, never repair. kRv64VaLimit is user_hi
+    // (BootConfig::user_va_limit on rv64).
     Rv64TrapFrame tmp = trap_frames[thr.index()];
     auto* dst = reinterpret_cast<u8*>(&tmp);
     for (usize i = 0; i < need; ++i) dst[i] = src[i];
-    tmp.x[0] = 0ull;
-    if (tmp.sepc >= kRv64VaLimit || tmp.x[2] > kRv64VaLimit) {
+    tmp.x[0] = 0ull;  // x0 is ignored on write
+    const quark::arch::Rv64GeneralImage img{tmp.sepc, tmp.x[2], tmp.x[4], tmp.sstatus};
+    if (!quark::arch::rv64_general_image_valid(img, kRv64VaLimit)) {
       return Unexpected{ValidationError::InvalidRange};
     }
-    tmp.sstatus = kUserSstatus;
+    tmp.sstatus = kUserSstatus;  // Kernel-owned bits; rv64_enter_umode never loads this field
     trap_frames[thr.index()] = tmp;
     return {};
   }
