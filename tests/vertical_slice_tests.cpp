@@ -998,6 +998,17 @@ struct FlushFixture {
     auto r = invoke_syscall(*k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
     return r && r->comp.r0 == 1u;
   }
+  bool protect(u64 va, PageProt prot) {
+    Array<u8, RangeItem::kSize> buf{};
+    Span<u8> pi(buf);
+    pi[0x04] = static_cast<u8>(prot);
+    write_u64_le(pi, 0x08, va);
+    write_u32_le(pi, 0x10, 1u);
+    if (!hw.write_user(root_dom, scratch, pi).has_value()) return false;
+    auto r = invoke_syscall(*k, hw, syscall::kRegionProtect, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    if (!r || r->comp.r0 != 1u || !hw.read_user(root_dom, scratch, pi).has_value()) return false;
+    return read_u32_le(pi, 0x00) == 0u;
+  }
   bool tick() { return invoke_syscall(*k, hw, syscall::kTimeNow).has_value(); }
   u32 free_count() const { return k->arenas().frames.free_count(); }
   u32 draining() const { return k->arenas().frames.draining_count(); }
@@ -1056,6 +1067,40 @@ QTEST(done_flush_frees_frame_immediately) {
   QREQUIRE(mem.has_value());
   const auto va = fx.map(*mem);
   QREQUIRE(va.has_value());
+  QREQUIRE(fx.unmap(*va));
+  QREQUIRE(fx.close(*mem));
+  QEXPECT(fx.free_count() == free_before);
+  QEXPECT(fx.draining() == 0u);
+}
+
+QTEST(failed_protect_flush_quarantines_frame) {
+  FlushFixture fx{};
+  QREQUIRE(fx.boot());
+  const u32 free_before = fx.free_count();
+  const auto mem = fx.mem_create();
+  QREQUIRE(mem.has_value());
+  const auto va = fx.map(*mem);
+  QREQUIRE(va.has_value());
+
+  fx.hw.fail_flushes = true;  // RW -> RO downgrade shootdown fails: stale writable TLB may remain
+  QREQUIRE(fx.protect(*va, PageProt::ReadOnly));
+  fx.hw.fail_flushes = false;
+  QREQUIRE(fx.unmap(*va));    // Later successful flush must not clear the failed epoch
+  QREQUIRE(fx.close(*mem));
+  QREQUIRE(fx.tick());
+  QEXPECT(fx.free_count() == free_before - 1u);
+  QEXPECT(fx.draining() == 1u);
+}
+
+QTEST(successful_protect_flush_does_not_pin_frame) {
+  FlushFixture fx{};
+  QREQUIRE(fx.boot());
+  const u32 free_before = fx.free_count();
+  const auto mem = fx.mem_create();
+  QREQUIRE(mem.has_value());
+  const auto va = fx.map(*mem);
+  QREQUIRE(va.has_value());
+  QREQUIRE(fx.protect(*va, PageProt::ReadOnly));
   QREQUIRE(fx.unmap(*va));
   QREQUIRE(fx.close(*mem));
   QEXPECT(fx.free_count() == free_before);

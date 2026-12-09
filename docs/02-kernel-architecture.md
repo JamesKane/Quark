@@ -59,10 +59,11 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - **Hierarchical `Region` AVL Tree (`range_tree.cppm`):** Each region tracks child subregions and mappings in an intrusive AVL tree augmented with `max_gap` for O(log N) first-fit kernel placement.
 - **Fail-Closed Frame Reuse After TLB Flush:** Every path that removes live PTEs of pool frames calls `hw.flush(space)` and records the returned `FlushEpoch` as each affected frame's `pending_flush`:
   - region unmap and region destroy (`unmap_and_free_mapping`);
+  - `REGION_PROTECT`, since another CPU may keep the old, possibly more permissive PTE cached until the shootdown completes;
   - a partially installed `REGION_MAP` that is rolled back.
 
   An epoch that has already reported `Failed` is sticky; a later epoch never overwrites it (`note_frame_flush`). `FrameTable` has a single zero-reference transition, shared by dropping the last sharer, map ref or DMA loan. A frame with a `pending_flush` that `hw.flush_status` does not report `Done` enters `FrameDraining{ flush_epoch }` instead of the free list. `Kernel::entry` (and `MEM_CREATE`) sweeps draining frames back to `FrameFree` once the epoch reports `Done`. A `Failed` epoch keeps the frame quarantined permanently. The `HwDevice` contract requires strictly increasing epochs that complete in issue order, with `Failed` terminal.
-  - `REGION_PROTECT` flushes but does not track its epoch. It never frees frames, but a failed permission-downgrade shootdown is not yet detected.
+  - A failed `REGION_PROTECT` shootdown is not reported to the caller (flushes may complete asynchronously). It only guarantees that the affected frames are never reused.
 - *Not yet implemented:* resumable `K`-page step machines. CoW clone and bulk region map/unmap/protect currently complete within one entry, bounded only by the 64-item batch limit and arena/frame capacities.
 
 ---

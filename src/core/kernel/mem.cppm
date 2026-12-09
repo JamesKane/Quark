@@ -505,10 +505,20 @@ class KernelMemBase : protected KernelStateBase {
       }
     }
     mr->prot = prot;
+    const MappingBacking backing = mr->backing;
     for (u32 i = 0; i < pages.raw(); ++i) {
       hw.protect(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran}, prot);
     }
-    (void)hw.flush(reg_copy.owner.idx);
+    // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
+    // completes. Record it on the frames so a Failed shootdown keeps them out of reuse.
+    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+    if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+      for (u32 i = 0; i < pages.raw(); ++i) {
+        if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
+          note_frame_flush(hw, *pf, ep);
+        }
+      }
+    }
     return {};
   }
 
