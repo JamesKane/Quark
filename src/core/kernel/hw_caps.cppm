@@ -411,20 +411,6 @@ class KernelHwBase : protected KernelIpcBase {
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
   }
 
-  template <HwDevice H>
-  void destroy_part(H& hw, SlotIdx<PartTag> pidx) noexcept {
-    const auto* pr = arenas_.parts.get_idx(pidx);
-    if (pr == nullptr) return;
-    const SlotIdx<LeaseTag> lease = pr->lease;
-    const Rid rid = pr->rid;
-    const bool claimed = pr->claimed;
-    if (claimed) hw.function_control(rid, FunctionMode::Off);
-    arenas_.parts.release(pidx);
-    if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) {
-      --l->objects_used;
-    }
-  }
-
   // -------------------------------------------------------------------------
   // Lease end path (Swift `beginLeaseEnd`, `advanceLeaseSever`, `finishLeaseEnded`,
   // `onLeaseHandleClosed`, `tryReleaseLease`)
@@ -722,10 +708,13 @@ class KernelHwBase : protected KernelIpcBase {
     const auto parent = l->parent;
     const u16 msi = l->msi_budget;
     const u32 charge = l->object_quota + 1u;
+    const bool charged = !l->claimed_part.has_value();  // a claimed part's lease charged nothing
     if (parent) {
       if (auto* p = arenas_.leases.get_idx_mut(*parent)) {
-        p->msi_used = (p->msi_used > msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
-        p->objects_used = (p->objects_used >= charge) ? (p->objects_used - charge) : 0u;
+        if (charged) {
+          p->msi_used = (p->msi_used > msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
+          p->objects_used = (p->objects_used >= charge) ? (p->objects_used - charge) : 0u;
+        }
         if (p->state == LeaseState::Severing && p->step != SeverStep::HardwareStalled) {
           advance_lease_sever(hw, *parent);
         }
@@ -744,8 +733,15 @@ class KernelHwBase : protected KernelIpcBase {
       if (l == nullptr || l->state != LeaseState::Ended || l->total_handles > 0 || l->children > 0) return;
       const auto parent = l->parent;
       const SlotIdx<DomainTag> owner = l->owner.idx;
+      const auto claimed_part = l->claimed_part;
       if (auto lid = arenas_.leases.gen_id(*cur)) {
         notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
+      }
+      if (claimed_part) {
+        if (auto* pm = arenas_.parts.named_mut(*claimed_part)) {
+          pm->state = PartState::Spent;
+          pm->child.reset();
+        }
       }
       arenas_.leases.release(*cur);
       if (parent) {
@@ -1123,41 +1119,32 @@ class KernelHwBase : protected KernelIpcBase {
             },
 
             [&](const req::PartMint& r) noexcept {
+              // Swift `sysPartMint`: MintPart on a Held lease whose RID range holds `rid`
+              // (`INVALID`), one object of the lease's quota. No MSI or duplicate-RID check.
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
               if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
                 err(PolicyError::Denied); return;
               }
-              auto lres = resolve_lease(
-                  dom.idx, r.lease, LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::MintPart));
+              auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::MintPart));
               if (!lres) { err(lres.error()); return; }
               auto l_ptr = arenas_.leases.get(lres->id);
               if (!l_ptr) { err(CapError::Revoked); return; }
               const LeaseRecord& lr = **l_ptr;
               if (lr.state != LeaseState::Held) { err(StateError::LeaseEnding); return; }
               if (!lr.rid_range || !lr.rid_range->contains(r.rid.raw)) {
-                err(ValidationError::OutOfRange); return;
+                err(ValidationError::InvalidRange); return;
               }
               if (lr.objects_used >= lr.object_quota) {
                 err(ResourceError::BudgetExceeded); return;
               }
-              // Per-part MSI cap; actual msi_used is charged when HwMintMsi mints lines.
-              if (r.msi_lines > lr.msi_budget) { err(ResourceError::BudgetExceeded); return; }
-              // Reject duplicate live Part for the same RID across all leases
-              for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
-                auto eidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
-                if (const auto* ex = arenas_.parts.get_idx(eidx);
-                    ex != nullptr && ex->rid == r.rid && !ex->revoked) {
-                  err(ValidationError::Conflict); return;
-                }
-              }
               auto pid = arenas_.parts.alloc(PartRecord{
                   .lease = lres->id.idx,
-                  .owner = dom,
                   .rid = r.rid,
                   .bars = r.bars,
                   .msi_lines = r.msi_lines,
-                  .claimed = false,
-                  .revoked = false,
+                  .state = PartState::Offered,
+                  .child = qstd::nullopt,
+                  .seq = part_seq_,
               });
               if (!pid) { err(pid.error()); return; }
               auto h = cap_insert(dom.idx, PartCap{*pid, PartRights::all()});
@@ -1166,54 +1153,94 @@ class KernelHwBase : protected KernelIpcBase {
                 err(h.error());
                 return;
               }
+              ++part_seq_;
               if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) {
                 ++lm->objects_used;
               }
-              ok(h->raw());
+              ok(h->raw(), r.rid.raw);
             },
 
             [&](const req::PartClaim& r) noexcept {
+              // Swift `sysPartClaim`: the claim becomes a child lease of the part's lease (the
+              // part's RID, its MSI lines as budget, quota 8), held by the caller. The part handle
+              // is consumed and the function set to `Decode`.
+              const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
+                err(PolicyError::Denied); return;
+              }
               auto pres = resolve_part(dom.idx, r.part, PartRights(PartRight::Claim));
               if (!pres) { err(pres.error()); return; }
-              auto* pr = arenas_.parts.get_idx_mut(pres->id.idx);
-              if (pr == nullptr || pr->revoked) { err(CapError::Revoked); return; }
-              if (pr->claimed) { err(StateError::Busy); return; }
-              const auto* lr = arenas_.leases.get_idx(pr->lease);
-              if (lr == nullptr || lr->state != LeaseState::Held) {
-                err(StateError::LeaseEnding); return;
+              const auto* pr = arenas_.parts.get_idx(pres->id.idx);
+              if (pr == nullptr) { err(CapError::Revoked); return; }
+              if (pr->state != PartState::Offered) { err(StateError::LeaseEnding); return; }
+              const PartRecord part = *pr;
+              const auto* parent = arenas_.leases.get_idx(part.lease);
+              if (parent == nullptr) { err(CapError::Revoked); return; }
+              if (parent->state != LeaseState::Held) { err(StateError::LeaseEnding); return; }
+              const LeaseRights grant_mask =
+                  LeaseRights(LeaseRight::Mmio) | LeaseRights(LeaseRight::Irq) | LeaseRights(LeaseRight::Dma);
+              const LeaseRights grantable = LeaseRights(static_cast<u16>(parent->grantable.bits & grant_mask.bits));
+              LeaseRecord child{
+                  .parent = part.lease,
+                  .owner = dom,
+                  .state = LeaseState::Held,
+              };
+              child.rid_range = RidRange{part.rid.raw, part.rid.raw};
+              child.msi_budget = part.msi_lines;
+              child.object_quota = 8u;
+              child.grantable = grantable;
+              child.claimed_part = pres->id;
+              auto cid = arenas_.leases.alloc(child);
+              if (!cid) { err(cid.error()); return; }
+              if (auto* pl = arenas_.leases.get_idx_mut(part.lease)) ++pl->children;
+              if (auto* pm = arenas_.parts.get_idx_mut(pres->id.idx)) {
+                pm->state = PartState::Claimed;
+                pm->child = cid->idx;
               }
-              pr->claimed = true;
-              hw.function_control(pr->rid, FunctionMode::DecodeAndMaster);
-              ok(pr->rid.raw, pr->bars, pr->msi_lines);
+              (void)cap_take(dom.idx, r.part);
+              const LeaseRights hold_rights = LeaseRights(LeaseRight::Copy) | LeaseRights(LeaseRight::Hold) |
+                                              LeaseRights(LeaseRight::Watch) | grantable;
+              // The take just freed a slot, so this fails only if that slot's generation retired.
+              // Undo the child then (the part stays offered; its handle is already gone).
+              auto h = cap_insert(dom.idx, LeaseCap{*cid, hold_rights});
+              if (!h) {
+                if (auto* pl = arenas_.leases.get_idx_mut(part.lease); pl && pl->children > 0) --pl->children;
+                if (auto* pm = arenas_.parts.get_idx_mut(pres->id.idx)) {
+                  pm->state = PartState::Offered;
+                  pm->child.reset();
+                }
+                arenas_.leases.release(cid->idx);
+                err(h.error()); return;
+              }
+              hw.function_control(part.rid, FunctionMode::Decode);
+              ok(h->raw());
             },
 
             [&](const req::PartRevoke& r) noexcept {
-              auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::Manage));
+              // Swift `sysPartRevoke`: the lease's most recent part with this RID (`INVALID` if
+              // none). A claimed part's child lease ends with the kernel's ack; the part's handles
+              // are revoked. The part itself stays until its lease's sever.
+              auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::MintPart));
               if (!lres) { err(lres.error()); return; }
-              u64 revoked_cnt = 0;
+              if (!arenas_.leases.get(lres->id)) { err(CapError::Revoked); return; }
+              qstd::Optional<SlotIdx<PartTag>> found{};
+              u64 best = 0;
               for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
                 auto pidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
-                auto* pr = arenas_.parts.get_idx_mut(pidx);
-                if (pr == nullptr || pr->revoked || pr->rid != r.rid ||
-                    !lease_is_descendant_of(pr->lease, lres->id.idx)) {
-                  continue;
-                }
-                pr->revoked = true;
-                pr->claimed = false;
-                hw.function_control(r.rid, FunctionMode::Off);
-                arenas_.parts.revoke_handles(pidx);
-                ++revoked_cnt;
-              }
-              // Single RID has at most one live stream (enforced by HwMintStream), so work is bounded.
-              for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
-                auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-                if (const auto* sr = arenas_.streams.get_idx(sidx);
-                    sr != nullptr && !sr->revoked && sr->rid == r.rid &&
-                    lease_is_descendant_of(sr->lease, lres->id.idx)) {
-                  destroy_stream(hw, sidx);
+                const auto* pr = arenas_.parts.get_idx(pidx);
+                if (pr == nullptr || pr->lease != lres->id.idx || pr->rid != r.rid) continue;
+                if (!found || pr->seq > best) {
+                  found = pidx;
+                  best = pr->seq;
                 }
               }
-              ok(revoked_cnt);
+              if (!found) { err(ValidationError::InvalidRange); return; }
+              const auto* pr = arenas_.parts.get_idx(*found);
+              if (pr->state == PartState::Claimed && pr->child) {
+                begin_lease_end(hw, *pr->child, qstd::nullopt, EndAck::Auto);
+              }
+              arenas_.parts.revoke_handles(*found);
+              ok();
             },
 
             [&](const req::HwMintReq& r) noexcept {

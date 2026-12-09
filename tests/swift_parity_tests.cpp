@@ -4135,9 +4135,6 @@ QTEST(rb_lease_grant_into_a_full_cap_table_leaves_the_lease_grantable) {
 }
 
 QTEST(rb_part_claim_whose_insert_fails_undoes_the_child_lease) {
-  // PART_CLAIM does not create a child lease yet (ledger PA2): no insert can fail here.
-  constexpr bool kPartClaimMintsLease = false;
-  if constexpr (!kPartClaimMintsLease) return;
   RbMachine m(true);
   QREQUIRE(m.k.has_value());
   const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
@@ -4165,13 +4162,12 @@ QTEST(rb_part_claim_whose_insert_fails_undoes_the_child_lease) {
   const auto bus = m.hw.bus_master_enabled;
   auto c = m.sys(syscall::kPartClaim, {*forged, 0, 0, 0, 0, 0});
   QREQUIRE(c.has_value());
-  if (c->comp.status != Status::NoMemory) std::fprintf(stderr, "  PART_CLAIM status %u\n", unsigned(c->comp.status));
   QEXPECT(c->comp.status == Status::NoMemory);
   QEXPECT(m.k->arenas().leases.live_count() == leases);
   QEXPECT(m.hw.bus_master_enabled == bus);
   u32 offered = 0;
   for (u32 i = 0; i < m.k->arenas().parts.capacity(); ++i) {
-    if (const auto* p = m.k->arenas().parts.get_idx(*SlotIdx<PartTag>::from_raw(i)); p && !p->claimed && !p->revoked) ++offered;
+    if (const auto* p = m.k->arenas().parts.get_idx(*SlotIdx<PartTag>::from_raw(i)); p && p->state == PartState::Offered) ++offered;
   }
   QEXPECT(offered == 1u);
 }
@@ -4298,6 +4294,118 @@ QTEST(rb_region_map_hardware_failure_part_way_rolls_back) {
   m.hw.fail_map_device_after = 2u;
   QEXPECT(rb_map_fails_without_leak(m, "REGION_MAP(window)", win, 3u));
   m.hw.fail_map_device_after.reset();
+}
+
+// ---------------------------------------------------------------------------
+// Parts (PA1-PA3), checked against the Swift kernel at a1f3ae4.
+// ---------------------------------------------------------------------------
+namespace {
+struct PartRig {
+  Booted b;
+  u64 mgr{0}, hold{0};
+  PartRig() {
+    if (!b.k) return;
+    map_scratch(b);
+    LeaseSpecWire sw{};
+    sw.rid_lo = 0x300u; sw.rid_hi = 0x30Fu;
+    sw.msi_budget = 8u; sw.object_quota = 10u;
+    sw.flags = LeaseSpecWire::kFlagHasRid;
+    put_in(b, af_dom(b), kScratchVa, Span<const u8>(sw.to_bytes()));
+    mgr = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})->comp.r0;
+    hold = b.sys(syscall::kLeaseGrant, {mgr, 0x3FFu, 0, 0, 0, 0})->comp.r0;
+  }
+  const LeaseRecord* parent() {
+    for (u32 i = 0; i < b.k->arenas().leases.capacity(); ++i) {
+      const auto* l = b.k->arenas().leases.get_idx(*SlotIdx<LeaseTag>::from_raw(i));
+      if (l != nullptr && l->rid_range && l->rid_range->lo == 0x300u && !l->claimed_part) return l;
+    }
+    return nullptr;
+  }
+};
+u32 rig_parts_in(Booted& b, PartState st) {
+  u32 n = 0;
+  for (u32 i = 0; i < b.k->arenas().parts.capacity(); ++i) {
+    if (const auto* p = b.k->arenas().parts.get_idx(*SlotIdx<PartTag>::from_raw(i)); p && p->state == st) ++n;
+  }
+  return n;
+}
+}  // namespace
+
+QTEST(part_mint_claim_and_end_follow_swift) {
+  PartRig r;
+  QREQUIRE(r.b.k.has_value());
+  auto& b = r.b;
+  auto pm = b.sys(syscall::kPartMint, {r.hold, 0x301u, 2u, 3u, 0, 0});
+  QREQUIRE(pm.has_value() && pm->comp.status == Status::Ok);
+  QEXPECT(pm->comp.r1 == 0x301u);
+  QEXPECT(status_of(b.sys(syscall::kPartMint, {r.hold, 0x400u, 2u, 3u, 0, 0})) == Status::Invalid);
+  QEXPECT(status_of(b.sys(syscall::kPartMint, {r.mgr, 0x301u, 2u, 3u, 0, 0})) == Status::NoRights);
+  auto pm2 = b.sys(syscall::kPartMint, {r.hold, 0x301u, 0u, 0u, 0, 0});  // same RID: no conflict
+  QREQUIRE(pm2.has_value() && pm2->comp.status == Status::Ok);
+  QEXPECT(rig_parts_in(b, PartState::Offered) == 2u);
+
+  auto cl = b.sys(syscall::kPartClaim, {pm->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(cl.has_value() && cl->comp.status == Status::Ok);
+  QEXPECT(cl->comp.r1 == 0u && cl->comp.r2 == 0u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {pm->comp.r0, 0, 0, 0, 0, 0})) == Status::Revoked);
+  QEXPECT(b.sys(syscall::kCapInfo, {cl->comp.r0, 0, 0, 0, 0, 0})->comp.r1 == 0x1CBu);  // copy|hold|watch|mmio|irq|dma
+  QEXPECT(b.sys(syscall::kLeaseQuery, {cl->comp.r0, 0, 0, 0, 0, 0})->comp.r0 == 2u);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {cl->comp.r0, 4u, 0, 0, 0, 0})->comp.r0 == 3u);
+  auto q5 = b.sys(syscall::kLeaseQuery, {cl->comp.r0, 5u, 0, 0, 0, 0});
+  QEXPECT(q5->comp.r0 == 1u && q5->comp.r1 == 0u);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {r.hold, 4u, 0, 0, 0, 0})->comp.r0 == 8u);  // parent not charged
+  QEXPECT(b.hw.bus_master_enabled[0x301u] == false);  // Decode
+  QEXPECT(rig_parts_in(b, PartState::Claimed) == 1u);
+
+  // The child mints a line from its own budget.
+  QEXPECT(status_of(b.sys(syscall::kHwMint, {cl->comp.r0, 1u, 0, 0, 0, 0})) == Status::Ok);
+  // Its quota is 8: the line and seven streams fit, the next does not.
+  for (u32 i = 0; i < 7u; ++i) QEXPECT(status_of(b.sys(syscall::kHwMint, {cl->comp.r0, 3u, 0x301u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kHwMint, {cl->comp.r0, 3u, 0x301u, 0, 0, 0})) == Status::BudgetExceeded);
+  // Closing the child's only holder ends and frees it: the part is spent.
+  af_close(b, cl->comp.r0);
+  QEXPECT(rig_parts_in(b, PartState::Spent) == 1u);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {r.hold, 4u, 0, 0, 0, 0})->comp.r0 == 8u);
+  QEXPECT(status_of(b.sys(syscall::kPartClaim, {pm->comp.r0, 0, 0, 0, 0, 0})) == Status::Revoked);
+}
+
+QTEST(part_revoke_takes_the_latest_match_and_parts_outlive_their_handles) {
+  PartRig r;
+  QREQUIRE(r.b.k.has_value());
+  auto& b = r.b;
+  const u64 p0 = b.sys(syscall::kPartMint, {r.hold, 0x301u, 2u, 3u, 0, 0})->comp.r0;
+  const u64 p1 = b.sys(syscall::kPartMint, {r.hold, 0x301u, 0u, 0u, 0, 0})->comp.r0;
+  const u64 c1 = b.sys(syscall::kPartClaim, {p1, 0, 0, 0, 0, 0})->comp.r0;
+  // The later part (claimed) is the match: its child ends, the earlier part stays offered.
+  QEXPECT(status_of(b.sys(syscall::kPartRevoke, {r.hold, 0x301u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {c1, 0, 0, 0, 0, 0})->comp.r0 == 6u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {p0, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kPartRevoke, {r.mgr, 0x301u, 0, 0, 0, 0})) == Status::NoRights);
+  QEXPECT(status_of(b.sys(syscall::kPartRevoke, {r.hold, 0x305u, 0, 0, 0, 0})) == Status::Invalid);
+  // Closing a part's handle leaves the part (and its quota charge) until the lease's sever.
+  const u32 used = r.parent()->objects_used;
+  af_close(b, p0);
+  QEXPECT(rig_parts_in(b, PartState::Offered) == 1u);
+  QEXPECT(r.parent()->objects_used == used);
+  QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {r.mgr, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->arenas().parts.live_count() == 0u);
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): Swift charges its parent nothing for a
+// claimed part's lease but refunds quota + 1 and the MSI budget when it ends, so the parent
+// forgets its parts and a quota-10 lease ends up holding 12. C++ neither charges nor refunds.
+QTEST(an_ended_claim_does_not_refund_its_parent) {
+  PartRig r;
+  QREQUIRE(r.b.k.has_value());
+  auto& b = r.b;
+  const u64 p0 = b.sys(syscall::kPartMint, {r.hold, 0x301u, 2u, 3u, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kPartMint, {r.hold, 0x301u, 0u, 0u, 0, 0});
+  const u64 c0 = b.sys(syscall::kPartClaim, {p0, 0, 0, 0, 0, 0})->comp.r0;
+  af_close(b, c0);
+  QEXPECT(r.parent()->objects_used == 2u);
+  u32 extra = 0;
+  while (status_of(b.sys(syscall::kPartMint, {r.hold, 0x302u, 0, 0, 0, 0})) == Status::Ok && extra < 50u) ++extra;
+  QEXPECT(extra == 8u);  // Swift: 10
 }
 
 QTEST_MAIN("swift_parity")

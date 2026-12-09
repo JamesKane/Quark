@@ -776,6 +776,9 @@ struct LeaseRecord {
   u32 sever_cursor{0};
   StallPoint stall_at{StallPoint::None};
   qstd::Optional<u64> pending_flush{};  // latest TLB flush epoch from unmapping its windows
+  // Swift `origin: .claimedPart`: a lease made by PART_CLAIM. Its parent is not charged for it,
+  // so nothing is refunded when it ends (C++ deviation: Swift refunds anyway).
+  qstd::Optional<GenId<PartTag>> claimed_part{};
   constexpr bool operator==(const LeaseRecord&) const noexcept = default;
 };
 
@@ -873,14 +876,18 @@ struct TrapRecord {
   constexpr bool operator==(const TrapRecord&) const noexcept = default;
 };
 
+/// Swift `PartState`: offered until claimed; a claimed part names its child lease until that
+/// lease is freed, then it is spent. A part lives until its lease's sever releases it.
+enum class PartState : u8 { Offered, Claimed, Spent };
+
 struct PartRecord {
   SlotIdx<LeaseTag> lease;
-  GenId<DomainTag> owner;
   Rid rid{0};
   u8 bars{0};
   u16 msi_lines{0};
-  bool claimed{false};
-  bool revoked{false};
+  PartState state{PartState::Offered};
+  qstd::Optional<SlotIdx<LeaseTag>> child{};  // while Claimed
+  u64 seq{0};  // mint order: PART_REVOKE takes the most recent match (Swift's list head)
   constexpr bool operator==(const PartRecord&) const noexcept = default;
 };
 

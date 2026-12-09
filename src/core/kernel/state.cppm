@@ -1158,6 +1158,7 @@ class KernelStateBase {
   // runs before dying-domain teardown advances (Swift `unreachableCheck`). Teardown can raise it
   // after that, so it may carry into the next entry, as in Swift.
   bool unreachable_check_{false};
+  u64 part_seq_{0};  // next PartRecord::seq
   u32 draining_loans_{0};
   u32 failed_loans_{0};
   usize failed_loan_cursor_{0};

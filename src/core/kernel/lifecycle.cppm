@@ -494,14 +494,6 @@ class KernelLifecycleBase : protected KernelHwBase {
         --budget;
       }
     }
-    for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
-      if (const auto* pr = arenas_.parts.get_idx(idx); pr != nullptr && pr->owner.idx == dom_idx) {
-        destroy_part(hw, idx);
-        --budget;
-      }
-    }
     for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
       if (budget == 0) return;
       auto idx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
@@ -808,8 +800,8 @@ class KernelLifecycleBase : protected KernelHwBase {
       close_fault_token(hw, fc->id);
     } else if (const auto* lnc = cap.get_if<LoanCap>()) {
       if (arenas_.loans.names(lnc->id)) close_loan_token(hw, lnc->id.idx);
-    } else if (const auto* pc = cap.get_if<PartCap>()) {
-      if (arenas_.parts.names(pc->id)) destroy_part(hw, pc->id.idx);
+    } else if (cap.holds<PartCap>()) {
+      // A part lives until its lease's sever (Swift): closing its handle changes nothing.
     } else if (const auto* lc = cap.get_if<LeaseCap>()) {
       on_lease_handle_closed(hw, lc->id, lc->rights);
     } else if (const auto* winc = cap.get_if<WindowCap>()) {

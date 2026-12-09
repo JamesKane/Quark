@@ -237,22 +237,35 @@ QTEST(part_mint_claim_and_revoke) {
   QREQUIRE(pm.has_value() && pm->comp.status == Status::Ok);
   const u64 part_h = pm->comp.r0;
 
-  // PartClaim enables bus master on rid 0x0102
+  QEXPECT(pm->comp.r1 == 0x0102u);  // r1 = rid (Swift)
+
+  // PartClaim (Swift): a held child lease for the RID, the part handle consumed, function Decode
   auto pc = invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0});
   QREQUIRE(pc.has_value() && pc->comp.status == Status::Ok);
-  QEXPECT(pc->comp.r0 == 0x0102u && pc->comp.r1 == 0x3u && pc->comp.r2 == 4u);
-  QEXPECT(hw.bus_master_enabled[0x0102u] == true);
-
-  // Second PartClaim fails with Busy
-  QEXPECT(invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0})
-              ->comp.status == Status::Busy);
-
-  // PartRevoke turns off bus master and revokes part handle
-  auto pr = invoke_syscall(k, hw, syscall::kPartRevoke, {lease_h, 0x0102u, 0, 0, 0, 0});
-  QREQUIRE(pr.has_value() && pr->comp.status == Status::Ok && pr->comp.r0 == 1u);
+  const u64 child_h = pc->comp.r0;
+  QEXPECT(pc->comp.r1 == 0u && pc->comp.r2 == 0u);
   QEXPECT(hw.bus_master_enabled[0x0102u] == false);
+  auto q0 = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_h, 0, 0, 0, 0, 0});
+  QEXPECT(q0.has_value() && q0->comp.r0 == 2u);  // Held
+  auto q4 = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_h, 4u, 0, 0, 0, 0});
+  QEXPECT(q4.has_value() && q4->comp.r0 == 4u);  // the part's MSI lines as budget
+  auto q5 = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_h, 5u, 0, 0, 0, 0});
+  QEXPECT(q5.has_value() && q5->comp.r0 == 1u && q5->comp.r1 == 0u);  // one holder, no manager
+
+  // The part handle is gone
   QEXPECT(invoke_syscall(k, hw, syscall::kPartClaim, {part_h, 0, 0, 0, 0, 0})
               ->comp.status == Status::Revoked);
+
+  // PartRevoke ends the claimed child (kernel's ack), turning the function off
+  auto pr = invoke_syscall(k, hw, syscall::kPartRevoke, {*hold, 0x0102u, 0, 0, 0, 0});
+  QREQUIRE(pr.has_value() && pr->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseQuery, {child_h, 0, 0, 0, 0, 0})->comp.r0 == 6u);
+  QEXPECT(hw.bus_master_enabled[0x0102u] == false);
+  // A manager handle lacks MintPart; a RID with no part is INVALID
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartRevoke, {lease_h, 0x0102u, 0, 0, 0, 0})->comp.status ==
+          Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartRevoke, {*hold, 0x0105u, 0, 0, 0, 0})->comp.status ==
+          Status::Invalid);
 }
 
 // ---------------------------------------------------------------------------
@@ -815,16 +828,15 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold, 1u, 8u, 0, 0, 0})
               ->comp.status == Status::Ok);
 
-  // Slice 6 #6: Duplicate PartMint for same RID fails with Conflict;
-  // PartRevoke on parent reaches child lease stream & ReleaseQuarantine cannot undo it!
+  // Swift has no part-RID conflict: a second part for the same RID mints. PART_REVOKE reaches
+  // only the named lease's own parts, so the boot lease's manager (no MintPart) cannot.
   QREQUIRE(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0106u, 0x1u, 1u, 0, 0})
                ->comp.status == Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0106u, 0x1u, 1u, 0, 0})
-              ->comp.status == Status::Conflict);
-  QREQUIRE(invoke_syscall(k, hw, syscall::kPartRevoke, {h.root_lease.raw(), 0x0106u, 0, 0, 0, 0})
-               ->comp.status == Status::Ok);
-  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})
-              ->comp.status == Status::Revoked);
+              ->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartRevoke, {h.root_lease.raw(), 0x0106u, 0, 0, 0, 0})
+              ->comp.status == Status::NoRights);
+  (void)stream_h;
 }
 
 // ---------------------------------------------------------------------------
@@ -1620,8 +1632,12 @@ QTEST(part_revoke_with_live_dma_loans) {
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
-  QREQUIRE(invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0104u, 0x1u, 1u, 0, 0})->comp.status == Status::Ok);
-  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+  auto pm = invoke_syscall(k, hw, syscall::kPartMint, {*hold, 0x0104u, 0x1u, 1u, 0, 0});
+  QREQUIRE(pm.has_value() && pm->comp.status == Status::Ok);
+  // The claim's child lease carries the stream and its loan.
+  auto pc = invoke_syscall(k, hw, syscall::kPartClaim, {pm->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(pc.has_value() && pc->comp.status == Status::Ok);
+  auto sm = invoke_syscall(k, hw, syscall::kHwMint, {pc->comp.r0, 3u, 0x0104u, 0, 0, 0});
   QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
   auto mem = invoke_syscall(
       k, hw, syscall::kMemCreate,
@@ -1631,24 +1647,26 @@ QTEST(part_revoke_with_live_dma_loans) {
                           {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
                ->comp.status == Status::Ok);
 
-  // PartRevoke while pending_io_sync=true -> revokes part (count=1), pins stream until drain
+  // PartRevoke ends the child: its sever blocks the stream and waits for the block to sync, so
+  // the loan stays pinned while the sync is pending.
   hw.pending_io_sync = true;
-  auto pr1 = invoke_syscall(k, hw, syscall::kPartRevoke, {lm->comp.r0, 0x0104u, 0, 0, 0, 0});
-  QREQUIRE(pr1.has_value() && pr1->comp.status == Status::Ok && pr1->comp.r0 == 1u);
+  auto pr1 = invoke_syscall(k, hw, syscall::kPartRevoke, {*hold, 0x0104u, 0, 0, 0, 0});
+  QREQUIRE(pr1.has_value() && pr1->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseQuery, {pc->comp.r0, 0, 0, 0, 0, 0})->comp.r0 == 4u);
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(k.arenas().streams.live_count() == 1u);
   QREQUIRE(k.check_invariants().has_value());
 
-  // Repeat PartRevoke does NOT recount already-revoked part!
-  auto pr2 = invoke_syscall(k, hw, syscall::kPartRevoke, {lm->comp.r0, 0x0104u, 0, 0, 0, 0});
-  QREQUIRE(pr2.has_value() && pr2->comp.status == Status::Ok && pr2->comp.r0 == 0u);
+  // A repeat revoke finds the same part; its child is already ending.
+  QEXPECT(invoke_syscall(k, hw, syscall::kPartRevoke, {*hold, 0x0104u, 0, 0, 0, 0})->comp.status == Status::Ok);
 
-  // Finish pending IO sync -> loan and stream both reap!
+  // Once the sync completes, the next timer entry finishes the sever: loan and stream go.
   hw.pending_io_sync = false;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
   QEXPECT(k.arenas().loans.live_count() == 0u);
   QEXPECT(k.arenas().streams.live_count() == 0u);
-  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseQuery, {pc->comp.r0, 0, 0, 0, 0, 0})->comp.r0 == 6u);
 }
 
 // ---------------------------------------------------------------------------

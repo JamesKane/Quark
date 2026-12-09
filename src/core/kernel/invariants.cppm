@@ -744,7 +744,8 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
           auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
           if (const auto* ch = arenas_.leases.get_idx(cidx);
-              ch != nullptr && ch->parent == idx && ch->state != LeaseState::Ended) {  // refunded at Ended
+              ch != nullptr && ch->parent == idx && ch->state != LeaseState::Ended &&  // refunded at Ended
+              !ch->claimed_part) {  // a claimed part's lease is not charged to its parent
             actual_used += u64{ch->object_quota} + 1u;
             actual_msi += ch->msi_budget;
           }
