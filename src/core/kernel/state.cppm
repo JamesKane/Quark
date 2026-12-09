@@ -103,7 +103,7 @@ struct KernelThreadStore {
     const auto* t = arenas->threads.get_idx(idx);
     if (t == nullptr) return qstd::nullopt;
     const auto* act = t->lifecycle.get_if<ThreadActive>();
-    if (act == nullptr) return qstd::nullopt;
+    if (act == nullptr || !act->sched) return qstd::nullopt;  // unscheduled: parked
     const auto* rdy = act->exec.get_if<ExecReady>();
     if (rdy == nullptr) return qstd::nullopt;
     return RqKey{rdy->queued_level, act->arrival};
@@ -521,7 +521,7 @@ class KernelStateBase {
     for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
       const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
       if (const auto* t = arenas_.threads.get_idx(tidx)) {
-        if (const auto* act = t->lifecycle.get_if<ThreadActive>(); act && act->sched == sched) ++n;
+        if (const auto* act = t->lifecycle.get_if<ThreadActive>(); act && act->sched && *act->sched == sched) ++n;
       }
     }
     return n;

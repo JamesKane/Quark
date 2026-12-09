@@ -146,6 +146,27 @@ class KernelLifecycleBase : protected KernelHwBase {
         c->charge_parent = false;
       }
     }
+    // Unbind its threads: `ThreadActive::sched` is a bare slot index, so a reused slot would
+    // otherwise be charged for them, count them as bound and re-prioritise them. An unbound
+    // thread is parked off the run queue (KernelThreadStore::rq_key) until SCHED_BIND; a running
+    // one is descheduled now (its completion is delivered when it runs again), a blocked one
+    // parks when woken.
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto* t = arenas_.threads.get_idx_mut(tidx);
+      if (t == nullptr) continue;
+      auto* act = t->lifecycle.get_if<ThreadActive>();
+      if (act == nullptr || !act->sched || *act->sched != sched_idx) continue;
+      act->sched = {};
+      if (act->exec.holds<ExecRunning>()) {
+        for (usize c = 0; c < config_.cpus; ++c) {
+          if (current_[c] && current_[c]->idx == tidx) current_[c].reset();
+        }
+        act->exec = ExecReady{t->prio.effective()};
+      }
+      KernelThreadStore ts{&arenas_};
+      rq_sync(rq_, ts, tidx);
+    }
     arenas_.scheds.release(sched_idx);
     refund_objects(owner, 1u);
   }
@@ -1143,7 +1164,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
                   if (auto* t = arenas_.threads.get_idx_mut(tidx)) {
                     if (auto* act = t->lifecycle.get_if<ThreadActive>();
-                        act != nullptr && act->sched == sres->id.idx) {
+                        act != nullptr && act->sched && *act->sched == sres->id.idx) {
                       t->prio.base = new_prio;
                       if (auto* rdy = act->exec.get_if<ExecReady>()) {
                         rdy->queued_level = t->prio.effective();

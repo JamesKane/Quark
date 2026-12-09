@@ -730,6 +730,75 @@ QTEST(sched_info_time_class_feedback_and_charge_chain) {
   QEXPECT(p2t->comp.r0 == 0u);
 }
 
+// Destroying a SchedContext unbinds its threads: a running one is descheduled and parked off the
+// run queue; a context reusing the slot neither counts, charges nor re-prioritises it; SCHED_BIND
+// to a live context resumes it with its pending completion.
+QTEST(sched_destroy_parks_bound_threads_until_rebound) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto c = invoke_syscall(k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {c->comp.r0, 0u, 70u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tc->comp.r0, c->comp.r0, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const auto worker = k.current_thread(CpuId::boot());
+  QREQUIRE(worker.has_value() && *worker != h.root_thread);
+  const auto* wt0 = k.arenas().threads.get_idx(worker->idx);
+  QREQUIRE(wt0 != nullptr && wt0->lifecycle.get_if<ThreadActive>()->sched.has_value());
+  const SlotIdx<SchedTag> c_idx = *wt0->lifecycle.get_if<ThreadActive>()->sched;
+
+  // The worker destroys its own context: it is descheduled and the root thread runs.
+  auto d = invoke_syscall(k, hw, syscall::kCapDestroy, {c->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(d.has_value() && d->comp.status == Status::Ok);
+  QEXPECT(k.current_thread(CpuId::boot()) == h.root_thread);
+  const auto* wt = k.arenas().threads.get_idx(worker->idx);
+  QREQUIRE(wt != nullptr);
+  const auto* act = wt->lifecycle.get_if<ThreadActive>();
+  QREQUIRE(act != nullptr);
+  QEXPECT(!act->sched.has_value());
+  QEXPECT(act->exec.holds<ExecReady>());
+  QEXPECT(!wt->rq.level.has_value());  // parked: not on the run queue
+  QEXPECT(k.check_invariants().has_value());
+
+  // A context reusing the slot: no bound threads, no charge, no priority change for the worker.
+  auto p2 = invoke_syscall(k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(p2.has_value() && p2->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {p2->comp.r0, 0u, 5u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const auto* reused = k.arenas().scheds.get_idx(c_idx);
+  QREQUIRE(reused != nullptr && reused->priority.raw() == 5u);  // p2 occupies C's old slot
+  QEXPECT(k.arenas().threads.get_idx(worker->idx)->prio.base == Priority{70});
+  hw.advance_time(900u);
+  auto p2t = invoke_syscall(k, hw, syscall::kSchedInfo, {p2->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(p2t.has_value() && p2t->comp.status == Status::Ok);
+  QEXPECT(p2t->comp.r0 == 0u && p2t->comp.r2 == 0u);
+  QEXPECT(k.current_thread(CpuId::boot()) == h.root_thread);  // worker still parked
+
+  // Rebinding to a live context resumes it, and it receives its CAP_DESTROY completion.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {p2->comp.r0, 0u, 70u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  auto b = invoke_syscall(k, hw, syscall::kSchedBind, {tc->comp.r0, p2->comp.r0, 0, 0, 0, 0});
+  QREQUIRE(b.has_value() && b->comp.status == Status::Ok);
+  QEXPECT(k.current_thread(CpuId::boot()) == worker);
+  auto wc = k.last_completion(*worker);
+  QREQUIRE(wc.has_value());
+  QEXPECT(wc->status == Status::Ok);
+  QEXPECT(k.check_invariants().has_value());
+}
+
 // ---------------------------------------------------------------------------
 // 5. Rights matrix for Slice 5 syscalls
 // ---------------------------------------------------------------------------

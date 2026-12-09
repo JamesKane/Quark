@@ -274,7 +274,9 @@ struct ThreadCreated {
   constexpr bool operator==(const ThreadCreated&) const noexcept = default;
 };
 struct ThreadActive {
-  SlotIdx<SchedTag> sched;
+  // Bound SchedContext. Empty = unscheduled: the context was destroyed, so the thread is kept
+  // off the run queue (even when ExecReady) until SCHED_BIND gives it a new one.
+  qstd::Optional<SlotIdx<SchedTag>> sched;
   ExecState exec;
   Instant arrival{Instant::zero()};
   StopOverlay stop{StopRunning{}};
