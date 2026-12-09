@@ -2724,11 +2724,28 @@ QTEST(lease_objects_do_not_charge_the_domain) {
   QEXPECT(used() == before);
   QEXPECT(lq(4).r0 == 1u);  // one MSI left
   QEXPECT(b.k->check_invariants().has_value());
+  // Map the window, so closing its handle leaves it alive until the unmap below frees it.
+  auto rr = b.sys(syscall::kDomainRootRegion, {HandleId::self_handle().raw(), 0, 0, 0, 0, 0});
+  QREQUIRE(rr.has_value() && rr->comp.status == Status::Ok);
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = hs[0]; mi.pages = 1u; mi.va_page = ~u64{0};
+  put_in(b, w->child, kScratchVa, Span<const u8>(mi.to_bytes()));
+  QREQUIRE(b.sys(syscall::kRegionMap, {rr->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> mout{};
+  QREQUIRE(b.hw.read_user(w->child, *UserPtr::from_raw(kScratchVa), mout).has_value());
+  const u64 mapped_va = read_u64_le(Span<const u8>(mout), 0x20);
   for (usize i = 0; i < nh; ++i) {
     put_in(b, w->child, kScratchVa, Span<const u8>(close_item(hs[i])));
     auto r = b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
     QEXPECT(r.has_value() && r->comp.r0 == 1u);
   }
+  QEXPECT(b.k->check_invariants().has_value());
+  Array<u8, RangeItem::kSize> ui{};
+  write_u64_le(Span<u8>(ui), 0x08, mapped_va);
+  write_u32_le(Span<u8>(ui), 0x10, 1u);
+  put_in(b, w->child, kScratchVa, Span<const u8>(ui));
+  QREQUIRE(b.sys(syscall::kRegionUnmap, {rr->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
   QEXPECT(lq(4).r0 == 2u);
   QEXPECT(used() == before);
   QEXPECT(b.k->check_invariants().has_value());

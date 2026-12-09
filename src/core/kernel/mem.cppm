@@ -68,11 +68,10 @@ class KernelMemBase : protected KernelStateBase {
   void release_window_if_unreferenced(SlotIdx<WindowTag> widx) noexcept {
     const auto* w = arenas_.windows.get_idx(widx);
     if (w == nullptr || w->handle_refs > 0 || w->map_refs > 0) return;
-    const SlotIdx<DomainTag> owner = w->owner.idx;
     const SlotIdx<LeaseTag> lease = w->lease;
     arenas_.windows.release(widx);
+    // L3: a window charges its lease, not the domain.
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
-    refund_objects(owner, 1u);
   }
 
 
