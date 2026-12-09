@@ -475,19 +475,14 @@ constexpr qstd::Expected<const CapSlotLive*, SyscallError> resolve_live_slot(
     if (live->gen.raw_value == h.gen) {
       return live;
     }
-    if (h.gen < live->gen.raw_value) {
-      return qstd::Unexpected{SyscallError{CapError::Revoked}};
-    }
-    return qstd::Unexpected{SyscallError{CapError::BadHandle}};
+    // Swift `capLookupFailed`: any other generation on a live slot is REVOKED.
+    return qstd::Unexpected{SyscallError{CapError::Revoked}};
   }
   if (const auto* res = slot.get_if<CapSlotReserved>()) {
     if (res->gen.raw_value == h.gen) {
       return qstd::Unexpected{SyscallError{StateError::Busy}};
     }
-    if (h.gen < res->gen.raw_value) {
-      return qstd::Unexpected{SyscallError{CapError::Revoked}};
-    }
-    return qstd::Unexpected{SyscallError{CapError::BadHandle}};
+    return qstd::Unexpected{SyscallError{CapError::Revoked}};
   }
   if (const auto* emp = slot.get_if<CapSlotEmpty>()) {
     if (h.gen < emp->next_gen.raw_value) {

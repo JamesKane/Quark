@@ -106,6 +106,12 @@ QTEST(cap_error_semantics_match_swift_table) {
   QEXPECT(live_old_rm.error() == SyscallError{CapError::Revoked});
   QEXPECT(live_old_res.error() == SyscallError{CapError::Revoked});
 
+  // Live slot with a newer handle generation -> Revoked too (Swift `capLookupFailed`).
+  const HandleId live_future{h2->index, *NonZeroU32::from_raw(3u)};
+  auto live_future_l = cap_table_lookup(table, chunks.arena(), dirs.arena(), live_future);
+  QREQUIRE(!live_future_l);
+  QEXPECT(live_future_l.error() == SyscallError{CapError::Revoked});
+
   // Reserve slot 1 (gen=2) -> Reserved(gen=2)
   const auto call_idx = *SlotIdx<CallTag>::from_raw(5);
   QREQUIRE(cap_table_reserve(table, chunks.arena(), dirs.arena(), *h2, call_idx).has_value());
@@ -114,6 +120,10 @@ QTEST(cap_error_semantics_match_swift_table) {
   auto res_old = cap_table_lookup(table, chunks.arena(), dirs.arena(), *h1);
   QREQUIRE(!res_old);
   QEXPECT(res_old.error() == SyscallError{CapError::Revoked});
+  auto res_future = cap_table_lookup(table, chunks.arena(), dirs.arena(),
+                                     HandleId{h2->index, *NonZeroU32::from_raw(3u)});
+  QREQUIRE(!res_future);
+  QEXPECT(res_future.error() == SyscallError{CapError::Revoked});
 
   // Row 2: Reserved slot with matching handle generation -> Busy
   auto res_busy_l = cap_table_lookup(table, chunks.arena(), dirs.arena(), *h2);
