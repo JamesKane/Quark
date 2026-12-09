@@ -164,14 +164,20 @@ class KernelLifecycleBase : protected KernelHwBase {
   /// `settleSuspendWaiters`): OK with the token once stopped, REVOKED if it is no longer
   /// stopping (resumed or dying), PEER_DEAD if it is gone.
   void settle_suspend_waiters() noexcept {
-    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
-      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
-      const auto waiter = arenas_.threads.gen_id(tidx);
+    // The suspend-waiter list (Swift `index.sw`), newest first, not a scan of every thread.
+    auto cur = sw_head_;
+    while (cur) {
+      const auto tidx = *cur;
       const auto* t = arenas_.threads.get_idx(tidx);
+      cur = t ? t->sw_link.next : qstd::nullopt;
+      const auto waiter = arenas_.threads.gen_id(tidx);
       const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
       const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
       const auto* sw = blk ? blk->reason.get_if<BlockSuspending>() : nullptr;
-      if (!waiter || sw == nullptr) continue;
+      if (!waiter || sw == nullptr) {
+        sw_unlink(tidx);
+        continue;
+      }
       Completion comp{Status::PeerDead, 0, 0, 0};
       if (auto target = arenas_.threads.get(sw->target)) {
         const auto* ta = (*target)->lifecycle.get_if<ThreadActive>();
@@ -180,6 +186,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                    ? Completion{Status::Ok, sw->token.raw(), 0, 0}
                    : Completion{Status::Revoked, 0, 0, 0};
       }
+      sw_unlink(tidx);
       wake_thread_with_completion(*waiter, comp);
     }
   }
@@ -315,6 +322,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     hw.thread_discard(tidx);
     if (const auto* tr = arenas_.threads.get_idx(tidx)) release_thread_fault_slots(*tr);
     unlink_owned(arenas_.threads, &OwnedHeads::threads, owner_idx, tidx);
+    sw_unlink(tidx);
     arenas_.threads.release(tidx);
     refund_objects(owner_idx, kThreadObjects);
   }
@@ -874,6 +882,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     hw.thread_discard(tid.idx);
     if (const auto* tr = arenas_.threads.get_idx(tid.idx)) release_thread_fault_slots(*tr);
     if (owner_idx) unlink_owned(arenas_.threads, &OwnedHeads::threads, *owner_idx, tid.idx);
+    sw_unlink(tid.idx);
     arenas_.threads.release(tid.idx);
     if (owner_idx) {
       refund_objects(*owner_idx, kThreadObjects);
@@ -1574,6 +1583,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                     cact->exec = ExecBlocked{BlockSuspending{tres->id, *h}, qstd::nullopt};
                   }
                 }
+                sw_push(tid.idx);
                 current_[cpu.index()].reset();
                 return;
               }

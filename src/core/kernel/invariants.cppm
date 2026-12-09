@@ -188,6 +188,21 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
 
   /// Swift `danglingBlockReason`, `stoppingWithoutKick`, `schedulingInversion`, `cpuNotKicked`.
   constexpr qstd::Expected<void, InvariantError> check_thread_sched_invariants() const noexcept {
+    // The suspend-waiter list is well formed: every member is a live record marked on it, with
+    // a matching back link, and the walk ends within the arena.
+    {
+      qstd::Optional<SlotIdx<ThreadTag>> prev{};
+      auto cur = sw_head_;
+      usize steps = 0;
+      while (cur) {
+        const auto* t = arenas_.threads.get_idx(*cur);
+        if (t == nullptr || !t->sw_on || t->sw_link.prev != prev || ++steps > arenas_.threads.capacity()) {
+          return qstd::Unexpected{InvariantError::DanglingBlockReason};
+        }
+        prev = cur;
+        cur = t->sw_link.next;
+      }
+    }
     for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
       const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
       const auto* t = arenas_.threads.get_idx(tidx);
@@ -214,6 +229,8 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       } else if (const auto* ra = blk->reason.get_if<BlockAddrWait>()) {
         dangling = arenas_.addr_recs.get_idx(ra->rec) == nullptr;
       }
+      // A suspend waiter off the list would never be settled.
+      if (blk->reason.holds<BlockSuspending>() && !t->sw_on) dangling = true;
       if (dangling) return qstd::Unexpected{InvariantError::DanglingBlockReason};
     }
     for (u16 c = 0; c < config_.cpus; ++c) {

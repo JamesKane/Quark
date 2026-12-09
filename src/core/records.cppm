@@ -492,6 +492,10 @@ struct ThreadRecord {
   qstd::Optional<SlotIdx<CallTag>> fault_call_slot{};
 
   OwnerLink<ThreadTag> owner_link{};  // Swift `ownerLink`
+  // Swift `sw`: on the suspend-waiter list (`KernelStateBase::sw_head_`), so the settle at the
+  // end of each entry visits only these threads instead of scanning every thread.
+  bool sw_on{false};
+  OwnerLink<ThreadTag> sw_link{};
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
 };
 

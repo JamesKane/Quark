@@ -198,7 +198,7 @@ class KernelStateBase {
            config_ == o.config_ && rq_ == o.rq_ && current_ == o.current_ && root_domain_ == o.root_domain_ &&
            halted_ == o.halted_ && spent_check_ == o.spent_check_ && kick_ == o.kick_ &&
            dying_domains_ == o.dying_domains_ && unreachable_check_ == o.unreachable_check_ &&
-           part_seq_ == o.part_seq_ && dy_head_ == o.dy_head_ && draining_loans_ == o.draining_loans_ && failed_loans_ == o.failed_loans_ &&
+           part_seq_ == o.part_seq_ && dy_head_ == o.dy_head_ && sw_head_ == o.sw_head_ && draining_loans_ == o.draining_loans_ && failed_loans_ == o.failed_loans_ &&
            failed_loan_cursor_ == o.failed_loan_cursor_;
   }
 
@@ -239,6 +239,7 @@ class KernelStateBase {
     unreachable_check_ = o.unreachable_check_;
     part_seq_ = o.part_seq_;
     dy_head_ = o.dy_head_;
+    sw_head_ = o.sw_head_;
     draining_loans_ = o.draining_loans_;
     failed_loans_ = o.failed_loans_;
     failed_loan_cursor_ = o.failed_loan_cursor_;
@@ -304,6 +305,35 @@ class KernelStateBase {
     }
     d->dy_on = false;
     d->dy_link = OwnerLink<DomainTag>{};
+  }
+
+  // Swift `swPush` / `swUnlink`: threads blocked on BlockSuspending, newest first. Pushed where
+  // a thread starts waiting; settle_suspend_waiters unlinks those that no longer wait, and a
+  // thread is unlinked before its record is released.
+  void sw_push(SlotIdx<ThreadTag> idx) noexcept {
+    auto* t = arenas_.threads.get_idx_mut(idx);
+    if (t == nullptr || t->sw_on) return;
+    t->sw_on = true;
+    t->sw_link = OwnerLink<ThreadTag>{qstd::nullopt, sw_head_};
+    if (sw_head_) {
+      if (auto* h = arenas_.threads.get_idx_mut(*sw_head_)) h->sw_link.prev = idx;
+    }
+    sw_head_ = idx;
+  }
+  void sw_unlink(SlotIdx<ThreadTag> idx) noexcept {
+    auto* t = arenas_.threads.get_idx_mut(idx);
+    if (t == nullptr || !t->sw_on) return;
+    const OwnerLink<ThreadTag> l = t->sw_link;
+    if (l.prev) {
+      if (auto* p = arenas_.threads.get_idx_mut(*l.prev)) p->sw_link.next = l.next;
+    } else {
+      sw_head_ = l.next;
+    }
+    if (l.next) {
+      if (auto* n = arenas_.threads.get_idx_mut(*l.next)) n->sw_link.prev = l.prev;
+    }
+    t->sw_on = false;
+    t->sw_link = OwnerLink<ThreadTag>{};
   }
 
   void inc_cap_handle_ref(const Capability& cap) noexcept {
@@ -1310,6 +1340,7 @@ class KernelStateBase {
   bool unreachable_check_{false};
   u64 part_seq_{0};  // next PartRecord::seq
   qstd::Optional<SlotIdx<DomainTag>> dy_head_{};  // Swift `index.dy`: dying domains, newest first
+  qstd::Optional<SlotIdx<ThreadTag>> sw_head_{};  // Swift `index.sw`: suspend waiters, newest first
   u32 draining_loans_{0};
   u32 failed_loans_{0};
   usize failed_loan_cursor_{0};
