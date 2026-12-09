@@ -200,7 +200,7 @@ class KernelIpcBase : protected KernelMemBase {
     if (!call_res) return;
     const CallRecord call = **call_res;
     endpoint_unlink_serving(call.endpoint.idx, call_id.idx);
-    arenas_.calls.release(call_id.idx);
+    release_call(call_id.idx);
     if (call.phase == CallPhaseKind::InProgress) {
       refund_objects(call.caller_domain.idx, 1u);
       wake_thread_with_completion(call.caller_thread, Completion{Status::PeerDead, 0, 0, 0});
@@ -424,7 +424,7 @@ class KernelIpcBase : protected KernelMemBase {
     // Remove reply token without triggering PeerDead wake
     (void)cap_take(caller_dom.idx, token_h);
     endpoint_unlink_serving(call.endpoint.idx, rres->id.idx);
-    arenas_.calls.release(rres->id.idx);
+    release_call(rres->id.idx);
     refund_objects(call.caller_domain.idx, 1u);
 
     wake_thread_with_completion(
@@ -803,7 +803,7 @@ class KernelIpcBase : protected KernelMemBase {
               }
             }
             endpoint_unlink_queued_call(ep_idx, ir->call.idx);
-            arenas_.calls.release(ir->call.idx);
+            release_call(ir->call.idx);
             refund_objects(cdom, 1u);
           } else if (c->phase == CallPhaseKind::InProgress) {
             c->phase = CallPhaseKind::Abandoned;
@@ -935,7 +935,7 @@ class KernelIpcBase : protected KernelMemBase {
                     }
                   }
                 }
-                arenas_.calls.release(call_id->idx);
+                release_call(call_id->idx);
                 refund_objects(dom.idx, 1u);
               };
               for (u8 i = 0; i < msg.cap_count; ++i) {

@@ -33,7 +33,7 @@ class KernelLifecycleBase : protected KernelHwBase {
   /// Frees a reaped thread's fault and fault-call slots (withdrawing a queued fault call first).
   void release_thread_fault_slots(const ThreadRecord& t) noexcept {
     withdraw_queued_fault_call(t);
-    if (t.fault_call_slot) arenas_.calls.release(*t.fault_call_slot);
+    if (t.fault_call_slot) release_call(*t.fault_call_slot);
     if (t.fault_slot) arenas_.faults.release(*t.fault_slot);
   }
 
@@ -70,7 +70,7 @@ class KernelLifecycleBase : protected KernelHwBase {
         const auto cdom = c->caller_domain.idx;
         const auto cthr = c->caller_thread;
         const auto phase = c->phase;
-        arenas_.calls.release(*s_head);
+        release_call(*s_head);
         if (phase == CallPhaseKind::InProgress) {
           refund_objects(cdom, 1u);
           wake_thread_with_completion(cthr, Completion{Status::PeerDead, 0, 0, 0});
@@ -92,7 +92,7 @@ class KernelLifecycleBase : protected KernelHwBase {
       if (origin.holds<CallOriginKernelFault>()) {
         arenas_.calls.revoke_handles(cidx);  // a thread's fault-call slot: keep it
       } else {
-        arenas_.calls.release(cidx);
+        release_call(cidx);
       }
       if (const auto* kf = origin.get_if<CallOriginKernelFault>()) {
         apply_fault_disposition(hw, kf->fault, FaultTryNext{});
@@ -275,7 +275,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                 }
               }
               endpoint_unlink_queued_call(ep_idx, ir->call.idx);
-              arenas_.calls.release(ir->call.idx);
+              release_call(ir->call.idx);
               refund_objects(owner_idx, 1u);
             } else if (c->phase == CallPhaseKind::InProgress) {
               c->phase = CallPhaseKind::Abandoned;
@@ -733,7 +733,7 @@ class KernelLifecycleBase : protected KernelHwBase {
       begin_domain_teardown(hw, owner.idx);
       return;
     }
-    arenas_.calls.release(call_slot);
+    release_call(call_slot);
 
     qstd::Array<qstd::Optional<CallCap>, kMaxMsgCaps> fcaps{};
     fcaps[0] = CallCap{CallCapCopied{
@@ -798,18 +798,10 @@ class KernelLifecycleBase : protected KernelHwBase {
       }
     } else if (const auto* rc = cap.get_if<ReplyCap>()) {
       close_reply_token(rc->id);
-    } else if (const auto* ec = cap.get_if<EndpointCap>()) {
-      if (auto ep = arenas_.endpoints.get(ec->id); ep && (*ep)->handle_refs == 0) {
-        destroy_endpoint(hw, ec->id.idx);
-      }
-    } else if (const auto* sc = cap.get_if<SignalCap>()) {
-      if (auto sg = arenas_.signals.get(sc->id); sg && (*sg)->handle_refs == 0) {
-        destroy_signal(hw, sc->id.idx);
-      }
-    } else if (const auto* wc = cap.get_if<WaitSetCap>()) {
-      if (auto ws = arenas_.waitsets.get(wc->id); ws && (*ws)->handle_refs == 0) {
-        destroy_waitset(hw, wc->id.idx);
-      }
+    } else if (cap.holds<EndpointCap>() || cap.holds<SignalCap>() || cap.holds<WaitSetCap>()) {
+      // Destroyed at the end of the entry once no handle and no queued call's copy names it
+      // (Swift c145a81): `reap_unreachable_waitables`.
+      unreachable_check_ = true;
     } else if (const auto* su = cap.get_if<SuspendCap>()) {
       close_suspend_token(su->id);
     } else if (const auto* fc = cap.get_if<FaultCap>()) {
@@ -835,6 +827,69 @@ class KernelLifecycleBase : protected KernelHwBase {
     } else if (const auto* trc = cap.get_if<TrapCap>()) {
       if (auto tr = arenas_.traps.get(trc->id); tr && (*tr)->handle_refs == 0) {
         destroy_trap(trc->id.idx);
+      }
+    }
+  }
+
+  /// Whether a call still waiting to be delivered carries a copy of a capability `matches`
+  /// accepts. Such a copy keeps the object reachable: delivery installs it as a handle.
+  template <typename F>
+  bool copied_in_queued_call(F matches) const noexcept {
+    for (usize i = 0; i < arenas_.calls.high_water(); ++i) {
+      const auto* c = arenas_.calls.get_idx(*SlotIdx<CallTag>::from_raw(static_cast<u32>(i)));
+      if (c == nullptr || c->phase != CallPhaseKind::Queued) continue;
+      for (const auto& cc : c->caps) {
+        if (const auto* cp = cc ? cc->get_if<CallCapCopied>() : nullptr; cp && matches(cp->cap)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Swift `reapUnreachableWaitables`: destroys every endpoint, signal and WaitSet that no handle
+  /// and no queued call's copied cap names (nobody could CAP_DESTROY it). Destroying one can
+  /// discard queued calls carrying more copies, so this repeats until nothing changes.
+  template <HwDevice H>
+  void reap_unreachable_waitables(H& hw) noexcept {
+    while (unreachable_check_) {
+      unreachable_check_ = false;
+      for (usize i = 0; i < arenas_.endpoints.high_water(); ++i) {
+        const auto idx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(i));
+        const auto* e = arenas_.endpoints.get_idx(idx);
+        auto id = arenas_.endpoints.gen_id(idx);
+        if (e == nullptr || e->handle_refs != 0 || !id) continue;
+        if (copied_in_queued_call([&](const Capability& c) {
+              const auto* x = c.get_if<EndpointCap>();
+              return x != nullptr && x->id == *id;
+            })) {
+          continue;
+        }
+        destroy_endpoint(hw, idx);
+      }
+      for (usize i = 0; i < arenas_.signals.high_water(); ++i) {
+        const auto idx = *SlotIdx<SignalTag>::from_raw(static_cast<u32>(i));
+        const auto* sg = arenas_.signals.get_idx(idx);
+        auto id = arenas_.signals.gen_id(idx);
+        if (sg == nullptr || sg->handle_refs != 0 || !id) continue;
+        if (copied_in_queued_call([&](const Capability& c) {
+              const auto* x = c.get_if<SignalCap>();
+              return x != nullptr && x->id == *id;
+            })) {
+          continue;
+        }
+        destroy_signal(hw, idx);
+      }
+      for (usize i = 0; i < arenas_.waitsets.high_water(); ++i) {
+        const auto idx = *SlotIdx<WaitSetTag>::from_raw(static_cast<u32>(i));
+        const auto* w = arenas_.waitsets.get_idx(idx);
+        auto id = arenas_.waitsets.gen_id(idx);
+        if (w == nullptr || w->handle_refs != 0 || !id) continue;
+        if (copied_in_queued_call([&](const Capability& c) {
+              const auto* x = c.get_if<WaitSetCap>();
+              return x != nullptr && x->id == *id;
+            })) {
+          continue;
+        }
+        destroy_waitset(hw, idx);
       }
     }
   }
@@ -1431,7 +1486,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   .fault_call_slot = slots->call,
               });
               if (!new_tid) {
-                arenas_.calls.release(slots->call);
+                release_call(slots->call);
                 arenas_.faults.release(slots->fault);
                 refund_objects(dres->id.idx, kThreadObjects);
                 err(new_tid.error());
@@ -1446,7 +1501,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   if (target_d->live_threads > 0) --target_d->live_threads;
                 }
                 arenas_.threads.release(new_tid->idx);
-                arenas_.calls.release(slots->call);
+                release_call(slots->call);
                 arenas_.faults.release(slots->fault);
                 refund_objects(dres->id.idx, kThreadObjects);
                 err(h.error());

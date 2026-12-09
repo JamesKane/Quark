@@ -3431,6 +3431,113 @@ QTEST(af_bad_handle_return_error_and_revoked_handles_do_not_kill) {
   QEXPECT(af_alive(b2, *child2));
 }
 
+namespace {
+u32 af_live_endpoints(Booted& b) { return b.k->arenas().endpoints.live_count(); }
+u32 af_live_signals(Booted& b) { return b.k->arenas().signals.live_count(); }
+void af_close(Booted& b, u64 h) {
+  put_in(b, af_dom(b), kScratchVa + 0xF00u, Span<const u8>(close_item(h)));
+  QEXPECT(b.sys(syscall::kCapClose, {kScratchVa + 0xF00u, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+}
+Optional<GenId<ThreadTag>> af_second_thread(Booted& b) {
+  const u64 base = b.cfg.user.base.raw;
+  const u64 h = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {h, b.h.root_sched.raw(), 0, 0, 0, 0});
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  const auto* r = e.get_if<ExitRun>();
+  if (r == nullptr) return nullopt;
+  return r->thread;
+}
+Exit af_call_with_copied_cap(Booted& b, u64 ep, u64 cap, u64 deadline,
+                             u16 rights = SignalRights(SignalRight::Raise).bits) {
+  MsgBlock msg{};
+  msg.cap_count = 1u;
+  msg.caps[0] = cap;
+  msg.rights[0] = rights;
+  put_in(b, af_dom(b), kScratchVa + 0x200u, Span<const u8>(msg.to_bytes()));
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {ep, kScratchVa + 0x200u, deadline, 0, 0, 0}});
+  QEXPECT(b.k->check_invariants().has_value());
+  return e;
+}
+}  // namespace
+
+QTEST(af_closing_the_last_handle_destroys_an_endpoint_and_wakes_its_receiver) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u32 before = af_live_endpoints(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const auto t0 = *b.k->current_thread(CpuId::boot());
+  auto t1 = af_second_thread(b);
+  QREQUIRE(t1.has_value() && *t1 != t0);
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcRecv, {ep, kScratchVa + 0x500u, ~u64{0}, 0, 0, 0}}), t0));
+  af_close(b, ep);
+  QEXPECT(af_live_endpoints(b) == before);
+  auto c = b.k->last_completion(*t1);
+  QEXPECT(c.has_value() && c->status == Status::PeerDead);
+}
+
+QTEST(af_a_copied_cap_in_a_queued_call_keeps_its_object_until_delivered) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 sig = b.sys(syscall::kSignalCreate)->comp.r0;
+  const u32 before = af_live_signals(b);
+  const auto t0 = *b.k->current_thread(CpuId::boot());
+  auto t1 = af_second_thread(b);
+  QREQUIRE(t1.has_value() && *t1 != t0);
+  QEXPECT(runs(af_call_with_copied_cap(b, ep, sig, ~u64{0}), t0));
+  af_close(b, sig);
+  QEXPECT(af_live_signals(b) == before);
+  auto c = b.sys(syscall::kIpcRecv, {ep, kScratchVa + 0x500u, 0, 0, 0, 0});
+  QEXPECT(c.has_value() && c->comp.status == Status::Ok);
+  Array<u8, MsgBlock::kSize> raw{};
+  QEXPECT(b.hw.read_user(af_dom(b), *UserPtr::from_raw(kScratchVa + 0x500u), Span<u8>(raw)).has_value());
+  const u64 got = MsgBlock::from_bytes(Span<const u8>(raw)).caps[0];
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {got, 0, 0, 0, 0, 0})) == Status::Ok);
+  af_close(b, got);
+  QEXPECT(af_live_signals(b) == before - 1u);
+}
+
+QTEST(af_a_copied_cap_discarded_with_its_call_releases_the_object) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 sig = b.sys(syscall::kSignalCreate)->comp.r0;
+  const u32 before = af_live_signals(b);
+  const auto t0 = *b.k->current_thread(CpuId::boot());
+  auto t1 = af_second_thread(b);
+  QREQUIRE(t1.has_value() && *t1 != t0);
+  QEXPECT(runs(af_call_with_copied_cap(b, ep, sig, b.hw.now_ns + 50u), t0));
+  af_close(b, sig);
+  QEXPECT(af_live_signals(b) == before);
+  (void)af_tick(b, 100u);
+  QEXPECT(af_live_signals(b) == before - 1u);
+}
+
+// C++-side companion (Swift `reapUnreachableWaitables` repeats until nothing changes): closing an
+// endpoint discards the queued call carrying the only copy of an earlier endpoint, which the
+// same pass already skipped; the repeat destroys it in the same entry.
+QTEST(destroying_an_endpoint_releases_an_endpoint_only_its_queued_call_carried) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u32 eps = af_live_endpoints(b);
+  const u64 carried = b.sys(syscall::kEndpointCreate)->comp.r0;  // lower slot: scanned first
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const auto t0 = *b.k->current_thread(CpuId::boot());
+  auto t1 = af_second_thread(b);
+  QREQUIRE(t1.has_value() && *t1 != t0);
+  QEXPECT(runs(af_call_with_copied_cap(b, ep, carried, ~u64{0}, EndpointRights(EndpointRight::Call).bits), t0));
+  af_close(b, carried);
+  QEXPECT(af_live_endpoints(b) == eps + 2u);
+  af_close(b, ep);
+  QEXPECT(af_live_endpoints(b) == eps);
+  auto c = b.k->last_completion(*t1);
+  QEXPECT(c.has_value() && c->status == Status::PeerDead);
+}
+
 QTEST(af_frames_wait_for_an_incomplete_shootdown_before_reuse) {
   Booted b;
   QREQUIRE(b.k.has_value());

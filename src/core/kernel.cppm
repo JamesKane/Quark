@@ -84,6 +84,7 @@ class Kernel : protected KernelInvariantsBase {
       return ExitHalt{*halted_};
     }
 
+    if (unreachable_check_) reap_unreachable_waitables(hw);
     advance_dying_domains(hw);
     tc_sweep();
     throttle_exhausted(cpu);

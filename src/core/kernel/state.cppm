@@ -222,6 +222,17 @@ class KernelStateBase {
     return *h;
   }
 
+  /// Frees a call record. A call still queued was never delivered, so the copies it carried may
+  /// have been the last references to their objects.
+  void release_call(SlotIdx<CallTag> idx) noexcept {
+    if (const auto* c = arenas_.calls.get_idx(idx); c && c->phase == CallPhaseKind::Queued) {
+      for (const auto& cc : c->caps) {
+        if (cc && cc->holds<CallCapCopied>()) unreachable_check_ = true;
+      }
+    }
+    arenas_.calls.release(idx);
+  }
+
   /// Removes a handle and adjusts refcounts WITHOUT triggering destroy/close side-effects.
   /// Used for moves, reply token consumption, and rollback paths.
   qstd::Expected<Capability, SyscallError> cap_take(
@@ -1142,6 +1153,10 @@ class KernelStateBase {
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
   qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};
   bool bad_handle_seen_{false};
+  // Set when an endpoint, signal or WaitSet may have lost its last reference this entry (a
+  // handle closed, or a queued call carrying a copy discarded); `reap_unreachable_waitables`
+  // runs before the entry ends (Swift `unreachableCheck`). Always false between entries.
+  bool unreachable_check_{false};
   u32 draining_loans_{0};
   u32 failed_loans_{0};
   usize failed_loan_cursor_{0};
