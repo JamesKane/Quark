@@ -485,6 +485,9 @@ class KernelStateBase {
     return RegionRights(RegionRight::MapRo);
   }
 
+  /// True when `p` lies below the end of the configured user range (Swift `belowUserHi`).
+  constexpr bool below_user_hi(UserPtr p) const noexcept { return p.raw() < config_.user.end().raw; }
+
   /// Upper bound on the `charge_parent` chain walked by CPU-time accounting.
   static constexpr u32 kMaxSchedChargeChain = 16;
 

@@ -1223,12 +1223,16 @@ class KernelLifecycleBase : protected KernelHwBase {
                   KernelThreadStore ts{&arenas_};
                   rq_sync(rq_, ts, tres->id.idx);
                 }
+              } else {
+                err(ValidationError::InvalidRange);  // not started, or dying (Swift)
+                return;
               }
               ok();
             },
 
             [&](const req::ThreadCreate& r) noexcept {
-              if (r.pc.raw() >= config_.user_va_limit || r.sp.raw() > config_.user_va_limit) {
+              // pc and sp must lie below the top of the user range (Swift `belowUserHi`).
+              if (!below_user_hi(r.pc) || !below_user_hi(r.sp)) {
                 err(ValidationError::InvalidRange);
                 return;
               }
@@ -1298,6 +1302,10 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             [&](const req::ThreadSetTls& r) noexcept {
+              if ((r.tls0 && !below_user_hi(*r.tls0)) || (r.tls1 && !below_user_hi(*r.tls1))) {
+                err(ValidationError::InvalidRange);
+                return;
+              }
               hw.thread_set_tls(tid.idx, r.tls0, r.tls1);
               ok();
             },

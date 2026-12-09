@@ -45,11 +45,12 @@ class Kernel : protected KernelInvariantsBase {
   // -------------------------------------------------------------------------
   template <HwDevice H>
   Exit entry(H& hw, CpuId cpu, Entry event) noexcept {
+    // A halt (DEBUG_OP 1) is sticky: every later entry reports it again (Swift `Kernel.entry`).
+    if (halted_) return ExitHalt{*halted_};
     if (cpu.index() >= config_.cpus) {
       return ExitIdle{};
     }
     now_ = hw.now();
-    halted_.reset();
     account_running(cpu);
     sweep_draining_frames(hw);
     sweep_draining_loans(hw);
@@ -194,14 +195,25 @@ struct Kernel::BootResult {
 template <HwDevice H>
 qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
     H& hw, BootConfig config, KernelArenas&& arenas) noexcept {
-  if (config.cpus == 0 || config.cpus > kMaxCpus) {
+  // BootConfig validation, in the reference kernel's order (Swift `BootConfig.validate`):
+  // address zero (the first granule) is never user-mappable, the range stays below the limit,
+  // is granule-aligned, holds the first thread's pc and sp, and the CPU count is in range.
+  const u64 gran = granule_bytes(config.granule);
+  const u64 ubase = config.user.base.raw;
+  const u64 uend = config.user.end().raw;
+  if (config.user_va_limit == 0 || config.user_va_limit > kUserVaLimit || ubase < gran ||
+      uend > config.user_va_limit) {
     return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
   }
-  if (config.user_va_limit == 0 || config.user_va_limit > kUserVaLimit ||
-      config.user.end().raw > config.user_va_limit ||
-      config.init_pc.raw() >= config.user_va_limit ||
-      config.init_sp.raw() > config.user_va_limit) {
+  if (ubase % gran != 0 || uend % gran != 0) {
+    return qstd::Unexpected{SyscallError{ValidationError::UnalignedAddress}};
+  }
+  const auto in_user = [&](u64 a) noexcept { return a >= ubase && a < uend; };
+  if (!in_user(config.init_pc.raw()) || !in_user(config.init_sp.raw())) {
     return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+  }
+  if (config.cpus == 0 || config.cpus > kMaxCpus) {
+    return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
   }
   Kernel k(config, qstd::move(arenas));
   k.now_ = hw.now();

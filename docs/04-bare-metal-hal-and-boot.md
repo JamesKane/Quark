@@ -52,7 +52,7 @@ Unexpected kernel-mode exceptions go to `arm64_el1_panic` / `amd64_ring0_panic` 
 - `0x0001_0001_0000`: user init text page (`ReadExec`, cloned from `ReadWrite` via `MEM_CLONE_COW` + `sync_instructions`).
 - `0x0001_0002_0000`: user init stack page (`ReadWrite`, top at `0x0001_0002_1000`).
 
-Each arch also sets `BootConfig.user_va_limit` to its hardware limit: `1 << 39` on arm64 (`TCR_EL1.T0SZ = 25`), `1 << 47` on amd64, `1 << 38` on rv64 (Sv39). Register-image writes validate `pc`/`sp` against this limit.
+Each arch also sets `BootConfig.user_va_limit` to its hardware limit: `1 << 39` on arm64 (`TCR_EL1.T0SZ = 25`), `1 << 47` on amd64, `1 << 38` on rv64 (Sv39). Register-image writes validate `pc`/`sp` against this limit. Boot additionally checks the configuration as the Swift reference does: the user range starts at or above one granule (address zero is never mappable) and ends at or below the limit (`INVALID`), is granule-aligned (`UNALIGNED`), holds the first thread's `pc` and `sp` (`INVALID`), and the CPU count is `1..=kMaxCpus` (`OUT_OF_RANGE`). `THREAD_CREATE` (`pc`, `sp`) and `THREAD_SET_TLS` (each present pointer) require addresses below the end of the user range.
 
 ---
 
