@@ -1358,15 +1358,17 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!sid) { err(sid.error()); return; }
                         const auto dctx = *SlotIdx<DeviceCtxTag>::from_raw(sid->idx.raw());
                         if (auto* sr = arenas_.streams.get_idx_mut(sid->idx)) sr->device_ctx = dctx;
-                        if (auto b = hw.io_bind(dctx, s.rid); !b) {
-                          arenas_.streams.release(sid->idx);
-                          err(b.error()); return;
-                        }
+                        // Insert, then bind (Swift): every fallible step precedes the hardware,
+                        // which has no synchronous unbind to undo with.
                         auto h = cap_insert(dom.idx, StreamCap{*sid, StreamRights::all()});
                         if (!h) {
-                          (void)hw.io_block(dctx);
                           arenas_.streams.release(sid->idx);
                           err(h.error()); return;
+                        }
+                        if (auto b = hw.io_bind(dctx, s.rid); !b) {
+                          (void)cap_take(dom.idx, *h);
+                          arenas_.streams.release(sid->idx);
+                          err(b.error()); return;
                         }
                         hw.function_control(s.rid, FunctionMode::DecodeAndMaster);  // bus mastering on
                         if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
@@ -1593,10 +1595,13 @@ class KernelHwBase : protected KernelIpcBase {
                   err(ValidationError::Conflict); return;
                 }
               }
+              // Every page must have a frame before anything is charged or pinned (Swift).
+              for (u32 i = 0; i < r.pages.raw(); ++i) {
+                if (!mem_get_frame(mres->id.idx, r.page.raw + i)) {
+                  err(ResourceError::ArenaExhausted); return;  // Swift: NO_MEMORY
+                }
+              }
               if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
-
-              // Pre-allocate LoanRecord so any partial io_map rollback can safely drain via
-              // detach_dma_loan without unpinning frames before IOTLB invalidation finishes.
               auto lid = arenas_.loans.alloc(LoanRecord{
                   .stream = sres->id,
                   .memory = mres->id.idx,
@@ -1610,45 +1615,58 @@ class KernelHwBase : protected KernelIpcBase {
                 refund_objects(dom.idx, 1u);
                 err(lid.error()); return;
               }
-              auto rollback_via_drain = [&](u32 mapped_count) noexcept {
-                if (mapped_count == 0u) {
+              // Pin every frame: kernel-only state that `finish_detach_loan` undoes exactly.
+              for (u32 i = 0; i < r.pages.raw(); ++i) {
+                const auto f = *mem_get_frame(mres->id.idx, r.page.raw + i);
+                if (!arenas_.frames.inc_dma_loan(f)) {  // C++: a saturated pin count is refused
+                  for (u32 j = 0; j < i; ++j) {
+                    arenas_.frames.dec_dma_loan(*mem_get_frame(mres->id.idx, r.page.raw + j), flush_done_fn(hw));
+                  }
                   arenas_.loans.release(lid->idx);
                   refund_objects(dom.idx, 1u);
-                  return;
-                }
-                if (auto* lr = arenas_.loans.get_idx_mut(lid->idx)) {
-                  lr->pages = *NonZeroU32::from_raw(mapped_count);
-                }
-                if (auto* st = arenas_.streams.get_idx_mut(sres->id.idx)) ++st->dma_loans;
-                if (auto* m = arenas_.memories.get_idx_mut(mres->id.idx)) ++m->dma_loans;
-                detach_dma_loan(hw, lid->idx);
-              };
-              for (u32 i = 0; i < r.pages.raw(); ++i) {
-                auto f = mem_get_frame(mres->id.idx, r.page.raw + i);
-                if (!f) {
-                  rollback_via_drain(i);
-                  err(ResourceError::ArenaExhausted); return;  // Swift: NO_MEMORY
-                }
-                if (!arenas_.frames.inc_dma_loan(*f)) {
-                  rollback_via_drain(i);
                   err(ResourceError::BudgetExceeded); return;
                 }
-                if (auto im = hw.io_map(scopy.device_ctx, IoPage{r.iova_page.raw + i},
-                                        arenas_.frames.phys_of(*f), r.access);
-                    !im) {
-                  arenas_.frames.dec_dma_loan(*f, flush_done_fn(hw));
-                  rollback_via_drain(i);
-                  err(im.error()); return;
-                }
-              }
-
-              auto h = cap_insert(dom.idx, LoanCap{*lid, LoanRights::all()});
-              if (!h) {
-                rollback_via_drain(r.pages.raw());
-                err(h.error()); return;
               }
               if (auto* sm = arenas_.streams.get_idx_mut(sres->id.idx)) ++sm->dma_loans;
               if (auto* mm = arenas_.memories.get_idx_mut(mres->id.idx)) ++mm->dma_loans;
+
+              // Insert before programming the IOMMU, so a full cap table needs no device-side undo.
+              auto h = cap_insert(dom.idx, LoanCap{*lid, LoanRights::all()});
+              if (!h) {
+                finish_detach_loan(hw, lid->idx);
+                err(h.error()); return;
+              }
+              for (u32 p = 0; p < r.pages.raw(); ++p) {
+                const auto f = *mem_get_frame(mres->id.idx, r.page.raw + p);
+                auto im = hw.io_map(scopy.device_ctx, IoPage{r.iova_page.raw + p}, arenas_.frames.phys_of(f), r.access);
+                if (im) continue;
+                (void)cap_take(dom.idx, *h);
+                for (u32 q = 0; q < p; ++q) hw.io_unmap(scopy.device_ctx, IoPage{r.iova_page.raw + q});
+                if (p == 0) {
+                  finish_detach_loan(hw, lid->idx);
+                  err(im.error()); return;
+                }
+                // Pages already mapped stay reachable until the invalidation drains. If it already
+                // has, free the loan outright; otherwise keep the frames pinned and fence the
+                // stream, as `close_loan_token` does, so HW_OP ReleaseQuarantine frees it.
+                auto* st = arenas_.streams.get_idx_mut(sres->id.idx);
+                if (st != nullptr) {
+                  ++st->unmap_epoch;
+                  st->pending_release_sync.reset();
+                }
+                const IoSyncToken tok = hw.io_invalidate(scopy.device_ctx);
+                if (hw.sync_status(tok) == SyncStatus::Done || st == nullptr) {
+                  finish_detach_loan(hw, lid->idx);
+                } else {
+                  if (auto* ln = arenas_.loans.get_idx_mut(lid->idx)) {
+                    ln->pending_sync = tok;
+                    ln->state = LoanState::Quarantining;
+                    ++draining_loans_;
+                  }
+                  st->quarantined = true;
+                }
+                err(im.error()); return;
+              }
               ok(h->raw());
             },
 

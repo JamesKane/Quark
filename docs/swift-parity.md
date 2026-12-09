@@ -138,18 +138,18 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | SU11 | AuditFix | `aThreadOwningMoreThanFourWaitsKeepsEveryBoost` (b017234: no four-wait limit) | done: `af_a_thread_owning_more_than_four_waits_keeps_every_boost`, `a_handoff_wake_drops_the_old_owners_boost` (ownership lives only on the record; boost recomputed from every record naming the thread) |
 | SU12 | AuditFix | `protectingPartOfAMappingSplitsIt` (b017234: REGION_PROTECT splits; one object per new record) | done: `af_protecting_part_of_a_mapping_splits_it` (straddling mappings split; one object per new record) |
 | SU13 | AuditFix | `emulateReturnWritesTheReturnRegisters` (`Hw.threadEmulateReturn`) | done: `af_emulate_return_writes_the_return_registers` |
-| SU14 | Rollback | `createsIntoAFullCapTableLeaveNothingBehind` | todo |
-| SU15 | Rollback | `domainCreateUndoesTheChildWhenTheCallersHandlesDoNotFit` | todo |
-| SU16 | Rollback | `ipcCallNamingOneMoveHandleTwiceReservesNothingAndRefunds` | todo |
-| SU17 | Rollback | `leaseMintIntoAFullCapTableUndoesTheChild` | todo |
-| SU18 | Rollback | `leaseGrantIntoAFullCapTableLeavesTheLeaseGrantable` | todo |
-| SU19 | Rollback | `partClaimWhoseInsertFailsUndoesTheChildLease` | todo |
-| SU20 | Rollback | `hwMintRoutingAndBindFailuresLeaveNothingBehind` (SimHw failure knobs) | todo |
-| SU21 | Rollback | `dmaAttachIntoAFullCapTableUnpinsAndFrees` | todo |
-| SU22 | Rollback | `dmaAttachIoMapFailureOnFirstPageFreesOutright` | todo |
-| SU23 | Rollback | `dmaAttachIoMapFailureAfterADrainedInvalidateFreesOutright` | todo |
-| SU24 | Rollback | `dmaAttachIoMapFailureWithAPendingInvalidateQuarantines` | todo |
-| SU25 | Rollback | `regionMapHardwareFailurePartWayRollsBack` | todo |
+| SU14 | Rollback | `createsIntoAFullCapTableLeaveNothingBehind` | done: `rb_creates_into_a_full_cap_table_leave_nothing_behind` (HW_MINT(stream) now inserts the handle before `io_bind`, as Swift, so a full cap table leaves no context bound) |
+| SU15 | Rollback | `domainCreateUndoesTheChildWhenTheCallersHandlesDoNotFit` | done: `rb_domain_create_undoes_the_child_when_the_callers_handles_do_not_fit` |
+| SU16 | Rollback | `ipcCallNamingOneMoveHandleTwiceReservesNothingAndRefunds` | done: `rb_ipc_call_naming_one_move_handle_twice_reserves_nothing_and_refunds` |
+| SU17 | Rollback | `leaseMintIntoAFullCapTableUndoesTheChild` | done: `rb_lease_mint_into_a_full_cap_table_undoes_the_child` |
+| SU18 | Rollback | `leaseGrantIntoAFullCapTableLeavesTheLeaseGrantable` | done: `rb_lease_grant_into_a_full_cap_table_leaves_the_lease_grantable` |
+| SU19 | Rollback | `partClaimWhoseInsertFailsUndoesTheChildLease` | todo with PA2: ported as `rb_part_claim_whose_insert_fails_undoes_the_child_lease`, gated until PART_CLAIM mints a child lease |
+| SU20 | Rollback | `hwMintRoutingAndBindFailuresLeaveNothingBehind` (SimHw failure knobs) | done: `rb_hw_mint_routing_and_bind_failures_leave_nothing_behind` (SimHw `fail_msi_route`, `fail_wire_route`, `fail_io_bind`) |
+| SU21 | Rollback | `dmaAttachIntoAFullCapTableUnpinsAndFrees` | done: `rb_dma_attach_into_a_full_cap_table_unpins_and_frees` |
+| SU22 | Rollback | `dmaAttachIoMapFailureOnFirstPageFreesOutright` | done: `rb_dma_attach_io_map_failure_on_first_page_frees_outright` |
+| SU23 | Rollback | `dmaAttachIoMapFailureAfterADrainedInvalidateFreesOutright` | done: `rb_dma_attach_io_map_failure_after_a_drained_invalidate_frees_outright` |
+| SU24 | Rollback | `dmaAttachIoMapFailureWithAPendingInvalidateQuarantines` | done: `rb_dma_attach_io_map_failure_with_a_pending_invalidate_quarantines` (DMA_ATTACH now pins every frame and inserts before `io_map`; a later-page failure with a pending invalidate quarantines the loan and stream; `hw_caps::dma_attach_partial_rollback_waits_for_io_sync` re-seated) |
+| SU25 | Rollback | `regionMapHardwareFailurePartWayRollsBack` | done: `rb_region_map_hardware_failure_part_way_rolls_back` (SimHw `fail_map_device_after`) |
 | SU27 | Objects | `closingTheLastHandleDestroysAnEndpointAndWakesItsReceiver` (c145a81: Swift adopts CA6 for endpoints, signals, WaitSets) | todo |
 | SU28 | Objects | `aCopiedCapInAQueuedCallKeepsItsObjectUntilDelivered` (c145a81: a cap copied into a queued `IPC_CALL` counts as a reference; C++ `ipc.cppm` `CallCapCopied` does not) | todo |
 | SU29 | Objects | `aCopiedCapDiscardedWithItsCallReleasesTheObject` | todo |
@@ -159,7 +159,6 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 
 | C++ behaviour | Swift behaviour | Reason |
 |---|---|---|
-| Full rollback on cap-insert/reserve failure (DOMAIN_CREATE, ENDPOINT/SIGNAL/WAITSET_CREATE, IPC_CALL, REGION_MAP window/hw map, DMA_ATTACH io_map) | Leaks the object and its charge | Swift bug; leaking quota is not behaviour worth matching |
 | DenyAndKill teardown runs after dispatch | Inline before the error returns | Same status to the caller; deferral keeps teardown out of handler bodies |
 | DM2: releasing a `Quarantined` loan (failed invalidation) needs a fresh invalidation, issued at or after the stream's latest unmap, to complete first (`hw_caps::release_quarantine_retry_outcomes`, `release_quarantine_does_not_reuse_stale_flush_after_detach`) | `releaseQuarantinedLoans` frees it at once (checked: detach with a failing sync, then release with the sync still failing, frees both frames) | Swift bug: the device may still translate the IOVAs through a stale IOTLB entry and write into frames that are being reused. Awaiting your decision |
 | DM1: a failed invalidation also blocks the device context (`io_block`); the release rebinds it | Leaves the context translating | Fail-closed while the IOTLB state is unknown; no Swift test observes `iommuBlocked`. Awaiting your decision |

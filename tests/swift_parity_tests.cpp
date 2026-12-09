@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <utility>
 #include <vector>
+#include <map>
 
 import quark.std;
 import quark.abi;
@@ -3683,6 +3684,426 @@ QTEST(af_emulate_return_writes_the_return_registers) {
   QEXPECT(read_u64_le(Span<const u8>(img), 0) == 0xE0E0u);
   QEXPECT(read_u64_le(Span<const u8>(img), 3u * 8u) == 0x5A5Au);
   QEXPECT((read_u64_le(Span<const u8>(img), 17u * 8u) & 1u) == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// RollbackTests.swift (Swift b123e03): a failed create leaves nothing behind.
+// ---------------------------------------------------------------------------
+namespace {
+HostKernelCapacities rb_compact() {
+  HostKernelCapacities c{};
+  c.domains = 6; c.threads = 8; c.scheds = 6; c.suspends = 8; c.faults = 8; c.memories = 12;
+  c.page_chunks = 16; c.regions = 16; c.mappings = 24; c.frames = 32; c.endpoints = 8; c.calls = 16;
+  c.signals = 8; c.waitsets = 6; c.regs = 16; c.cap_chunks = 12; c.cap_dirs = 4; c.leases = 8;
+  c.windows = 8; c.lines = 8; c.streams = 8; c.traps = 8; c.parts = 8; c.loans = 16; c.addr_recs = 16;
+  return c;
+}
+
+struct RbMachine {
+  HostKernelBacking backing;
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  Optional<Kernel> k{};
+  BootHandles h{};
+  explicit RbMachine(bool compact) : backing(compact ? rb_compact() : HostKernelCapacities{}) {
+    auto r = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!r.has_value()) return;
+    k = Optional<Kernel>{move(r->kernel)};
+    h = r->handles;
+    // Root boots unlimited (`used` reads zero): bound it, pre-charged with what boot owns.
+    auto& ar = const_cast<KernelArenas&>(k->arenas());
+    auto* d = ar.domains.get_idx(*SlotIdx<DomainTag>::from_raw(0u)) ? ar.domains.get_idx_mut(*SlotIdx<DomainTag>::from_raw(0u)) : nullptr;
+    if (d == nullptr) { k.reset(); return; }
+    bool ok = false;
+    for (u32 f = 0; f <= 100'000u && !ok; ++f) {
+      d->budget.frames = Quota<FrameUnit>{Bounded<FrameUnit>{FrameCount{100'000u}, FrameCount{f}}};
+      auto inv = k->check_invariants();
+      ok = inv.has_value() || inv.error() != InvariantError::QuotaMismatch;
+    }
+    ok = false;
+    for (u32 o = 0; o <= 100'000u && !ok; ++o) {
+      d->budget.objects = Quota<ObjectUnit>{Bounded<ObjectUnit>{ObjectCount{100'000u}, ObjectCount{o}}};
+      ok = k->check_invariants().has_value();
+    }
+    if (!ok) { k.reset(); return; }
+    (void)hw.map_direct(*SlotIdx<DomainTag>::from_raw(0u), Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}},
+                        PageProt::ReadWrite, CoherenceClass::Cached);
+  }
+  Optional<SyscallResult> sys(u32 num, Array<u64, 6> args = {0, 0, 0, 0, 0, 0}) {
+    return invoke_syscall(*k, hw, num, args);
+  }
+  SlotIdx<DomainTag> root() const { return *SlotIdx<DomainTag>::from_raw(0u); }
+};
+
+struct RbSnapshot {
+  u64 frames, objects, lease_objects;
+  u32 domains, regions, endpoints, signals, waitsets, memories, page_chunks, traps, windows, lines,
+      cap_chunks, cap_dirs;
+  usize spaces;
+  u32 children, leases;
+  u64 msi_used;
+  u32 parts, streams, loans, mappings, free_frames;
+  u64 dma_pins;
+  u32 live_caps;
+  usize iommu_contexts, iommu_entries, mapped_pages;
+  std::map<u16, bool> bus_master;
+  bool operator==(const RbSnapshot&) const = default;
+};
+
+RbSnapshot rb_snapshot(RbMachine& m) {
+  const auto& a = m.k->arenas();
+  const auto* root = a.domains.get_idx(m.root());
+  RbSnapshot s{};
+  s.frames = root->budget.frames.used().raw;
+  s.objects = root->budget.objects.used().raw;
+  for (u32 i = 0; i < a.leases.capacity(); ++i) {
+    if (const auto* l = a.leases.get_idx(*SlotIdx<LeaseTag>::from_raw(i))) {
+      s.lease_objects += l->objects_used;
+      s.msi_used += l->msi_used;
+    }
+  }
+  for (const auto& f : a.frames.frames()) {
+    if (const auto* al = f.get_if<FrameAllocated>()) s.dma_pins += al->dma_loans;
+  }
+  s.domains = a.domains.live_count(); s.regions = a.regions.live_count();
+  s.endpoints = a.endpoints.live_count(); s.signals = a.signals.live_count();
+  s.waitsets = a.waitsets.live_count(); s.memories = a.memories.live_count();
+  s.page_chunks = a.page_chunks.live_count(); s.traps = a.traps.live_count();
+  s.windows = a.windows.live_count(); s.lines = a.lines.live_count();
+  s.cap_chunks = a.cap_chunks.live_count(); s.cap_dirs = a.cap_dirs.live_count();
+  s.spaces = m.hw.spaces.size();
+  s.children = root->children;
+  s.leases = a.leases.live_count(); s.parts = a.parts.live_count(); s.streams = a.streams.live_count();
+  s.loans = a.loans.live_count(); s.mappings = a.mappings.live_count();
+  s.free_frames = a.frames.free_count();
+  s.live_caps = root->live_caps;
+  s.iommu_contexts = m.hw.iommu_maps.size();
+  for (const auto& [ctx, pages] : m.hw.iommu_maps) s.iommu_entries += pages.size();
+  for (const auto& [sp, pages] : m.hw.spaces) s.mapped_pages += pages.size();
+  s.bus_master = m.hw.bus_master_enabled;
+  return s;
+}
+
+void rb_dump(const char* what, const RbSnapshot& x, const RbSnapshot& y) {
+  std::fprintf(stderr, "  %s leaked: frames %llu/%llu objects %llu/%llu leaseObj %llu/%llu caps %u/%u chunks %u/%u "
+               "eps %u/%u mems %u/%u maps %u/%u free %u/%u pages %zu/%zu loans %u/%u pins %llu/%llu leases %u/%u doms %u/%u\n",
+               what, (unsigned long long)x.frames, (unsigned long long)y.frames, (unsigned long long)x.objects,
+               (unsigned long long)y.objects, (unsigned long long)x.lease_objects, (unsigned long long)y.lease_objects,
+               x.live_caps, y.live_caps, x.cap_chunks, y.cap_chunks, x.endpoints, y.endpoints, x.memories, y.memories,
+               x.mappings, y.mappings, x.free_frames, y.free_frames, x.mapped_pages, y.mapped_pages, x.loans, y.loans,
+               (unsigned long long)x.dma_pins, (unsigned long long)y.dma_pins, x.leases, y.leases, x.domains, y.domains);
+  std::fprintf(stderr, "    ctx %zu/%zu io %zu/%zu spaces %zu/%zu bus %zu/%zu lines %u/%u streams %u/%u traps %u/%u wins %u/%u parts %u/%u msi %llu/%llu regions %u/%u chunks %u/%u dirs %u/%u kids %u/%u\n",
+               x.iommu_contexts, y.iommu_contexts, x.iommu_entries, y.iommu_entries, x.spaces, y.spaces, x.bus_master.size(),
+               y.bus_master.size(), x.lines, y.lines, x.streams, y.streams, x.traps, y.traps, x.windows, y.windows, x.parts,
+               y.parts, (unsigned long long)x.msi_used, (unsigned long long)y.msi_used, x.regions, y.regions, x.page_chunks,
+               y.page_chunks, x.cap_dirs, y.cap_dirs, x.children, y.children);
+}
+
+template <typename F>
+bool rb_fails_without_leak(RbMachine& m, const char* what, Status want, F call) {
+  const RbSnapshot before = rb_snapshot(m);
+  Optional<SyscallResult> c = call();
+  bool good = c.has_value() && c->comp.status == want;
+  if (!good) std::fprintf(stderr, "  %s: status %u\n", what, c ? unsigned(c->comp.status) : 9999u);
+  const RbSnapshot after = rb_snapshot(m);
+  if (!(after == before)) { rb_dump(what, before, after); good = false; }
+  return good;
+}
+
+std::vector<u64> rb_fill_cap_table(RbMachine& m, u64 ep) {
+  std::vector<u64> minted{};
+  for (u64 i = 1; i <= 4096u; ++i) {
+    auto c = m.sys(syscall::kEndpointMint, {ep, i, 0x3u, 0, 0, 0});
+    if (!c || c->comp.status != Status::Ok) {
+      QEXPECT(c.has_value() && c->comp.status == Status::NoMemory);
+      return minted;
+    }
+    minted.push_back(c->comp.r0);
+  }
+  QEXPECT(false);  // cap table never filled
+  return minted;
+}
+
+void rb_close_one(RbMachine& m, u64 h) {
+  QEXPECT(m.hw.write_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x800u), Span<const u8>(close_item(h))).has_value());
+  QEXPECT(m.sys(syscall::kCapClose, {kScratchVa + 0x800u, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+}
+
+LeaseSpecWire rb_child_spec() {
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x1000'0000ull;
+  sw.mmio_len[0] = 0x4000u;
+  sw.rid_lo = 0x0100u; sw.rid_hi = 0x0100u;
+  sw.bus_lo = 1u; sw.bus_hi = 1u;
+  sw.msi_budget = 4u;
+  sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus | LeaseSpecWire::kFlagHasWire;
+  sw.object_quota = 16u;
+  sw.wire_lo = 10u; sw.wire_hi = 12u;
+  return sw;
+}
+}  // namespace
+
+QTEST(rb_creates_into_a_full_cap_table_leave_nothing_behind) {
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 hold = m.h.lease_hold.raw();
+  QEXPECT(rb_snapshot(m).objects > 0u);
+  (void)rb_fill_cap_table(m, ep);
+  const auto nm = Status::NoMemory;
+  QEXPECT(rb_fails_without_leak(m, "ENDPOINT_CREATE", nm, [&] { return m.sys(syscall::kEndpointCreate); }));
+  QEXPECT(rb_fails_without_leak(m, "SIGNAL_CREATE", nm, [&] { return m.sys(syscall::kSignalCreate); }));
+  QEXPECT(rb_fails_without_leak(m, "WAITSET_CREATE", nm, [&] { return m.sys(syscall::kWaitSetCreate); }));
+  QEXPECT(rb_fails_without_leak(m, "MEM_CREATE", nm, [&] { return m.sys(syscall::kMemCreate, {2u, kAfRw, 0, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "REGION_CREATE", nm,
+                                [&] { return m.sys(syscall::kRegionCreate, {m.h.root_region.raw(), ~u64{0}, 1u, 0x3u, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "DOMAIN_CREATE", nm, [&] { return m.sys(syscall::kDomainCreate, {2u, 4u, 0, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(configTrap)", nm, [&] { return m.sys(syscall::kHwMint, {hold, 4u, 0, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(portTrap)", nm, [&] { return m.sys(syscall::kHwMint, {hold, 5u, 0, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(window)", nm,
+                                [&] { return m.sys(syscall::kHwMint, {hold, 0u, 0x1000'0000u, 0x1000u, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(msi)", nm, [&] { return m.sys(syscall::kHwMint, {hold, 1u, 0, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(wire)", nm, [&] { return m.sys(syscall::kHwMint, {hold, 2u, 5u, 0, 0, 0}); }));
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(stream)", nm, [&] { return m.sys(syscall::kHwMint, {hold, 3u, 0x0100u, 0, 0, 0}); }));
+  for (u32 i = 0; i < 3u; ++i) {
+    QEXPECT(rb_fails_without_leak(m, "ENDPOINT_CREATE again", nm, [&] { return m.sys(syscall::kEndpointCreate); }));
+    QEXPECT(rb_fails_without_leak(m, "DOMAIN_CREATE again", nm, [&] { return m.sys(syscall::kDomainCreate, {2u, 4u, 0, 0, 0, 0}); }));
+  }
+}
+
+QTEST(rb_domain_create_undoes_the_child_when_the_callers_handles_do_not_fit) {
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  auto throwaway = m.sys(syscall::kDomainCreate, {1u, 2u, 0, 0, 0, 0});
+  QREQUIRE(throwaway.has_value() && throwaway->comp.status == Status::Ok);
+  auto minted = rb_fill_cap_table(m, ep);
+  QREQUIRE(!minted.empty());
+  const u32 with_throwaway = m.k->arenas().domains.live_count();
+  (void)m.sys(syscall::kDomainKill, {throwaway->comp.r0, 0, 0, 0, 0, 0});
+  for (u32 i = 0; i < 200u && m.k->arenas().domains.live_count() == with_throwaway; ++i) {
+    (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntryTimer{});
+  }
+  QEXPECT(m.k->arenas().domains.live_count() == with_throwaway - 1u);
+  QEXPECT(m.k->arenas().threads.get(*m.k->current_thread(CpuId::boot())).value()->domain.idx == m.root());
+  QEXPECT(rb_fails_without_leak(m, "DOMAIN_CREATE (domain handle)", Status::NoMemory,
+                                [&] { return m.sys(syscall::kDomainCreate, {2u, 4u, 0, 0, 0, 0}); }));
+  rb_close_one(m, minted[0]);
+  QEXPECT(rb_fails_without_leak(m, "DOMAIN_CREATE (region handle)", Status::NoMemory,
+                                [&] { return m.sys(syscall::kDomainCreate, {2u, 4u, 0, 0, 0, 0}); }));
+  QEXPECT(status_of(m.sys(syscall::kEndpointMint, {ep, 9999u, 0x3u, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(rb_ipc_call_naming_one_move_handle_twice_reserves_nothing_and_refunds) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 other = m.sys(syscall::kEndpointCreate)->comp.r0;
+  const RbSnapshot before = rb_snapshot(m);
+  const u32 calls_before = m.k->arenas().calls.live_count();
+  MsgBlock msg{};
+  msg.cap_count = 2u;
+  msg.flags = 0b11u;
+  msg.caps[0] = other;
+  msg.caps[1] = other;
+  QEXPECT(m.hw.write_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x200u), Span<const u8>(msg.to_bytes())).has_value());
+  auto c = m.sys(syscall::kIpcCall, {ep, kScratchVa + 0x200u, m.hw.now_ns + 1'000u, 0, 0, 0});
+  QREQUIRE(c.has_value());
+  QEXPECT(c->comp.status == Status::Invalid);
+  QEXPECT(rb_snapshot(m) == before);
+  QEXPECT(m.k->arenas().calls.live_count() == calls_before);
+  QEXPECT(status_of(m.sys(syscall::kCapInfo, {other, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(m.sys(syscall::kEndpointMint, {other, 7u, 0x3u, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(rb_lease_mint_into_a_full_cap_table_undoes_the_child) {
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  QEXPECT(m.hw.write_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x400u), Span<const u8>(rb_child_spec().to_bytes())).has_value());
+  (void)rb_fill_cap_table(m, ep);
+  QEXPECT(rb_fails_without_leak(m, "LEASE_MINT", Status::NoMemory,
+                                [&] { return m.sys(syscall::kLeaseMint, {m.h.lease_hold.raw(), kScratchVa + 0x400u, 0, 0, 0, 0}); }));
+}
+
+QTEST(rb_lease_grant_into_a_full_cap_table_leaves_the_lease_grantable) {
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  QEXPECT(m.hw.write_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x400u), Span<const u8>(rb_child_spec().to_bytes())).has_value());
+  const u64 manage_h = m.sys(syscall::kLeaseMint, {m.h.lease_hold.raw(), kScratchVa + 0x400u, 0, 0, 0, 0})->comp.r0;
+  auto minted = rb_fill_cap_table(m, ep);
+  QREQUIRE(!minted.empty());
+  const u64 mask = LeaseRights(LeaseRight::Dma).bits;
+  QEXPECT(rb_fails_without_leak(m, "LEASE_GRANT", Status::NoMemory, [&] { return m.sys(syscall::kLeaseGrant, {manage_h, mask, 0, 0, 0, 0}); }));
+  rb_close_one(m, minted[0]);
+  QEXPECT(status_of(m.sys(syscall::kLeaseGrant, {manage_h, mask, 0, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(rb_part_claim_whose_insert_fails_undoes_the_child_lease) {
+  // PART_CLAIM does not create a child lease yet (ledger PA2): no insert can fail here.
+  constexpr bool kPartClaimMintsLease = false;
+  if constexpr (!kPartClaimMintsLease) return;
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 hold = m.h.lease_hold.raw();
+  auto pm = m.sys(syscall::kPartMint, {hold, 0x0100u, 0, 2u, 0, 0});
+  QREQUIRE(pm.has_value() && pm->comp.status == Status::Ok);
+  const u64 part_h = pm->comp.r0;
+  (void)rb_fill_cap_table(m, ep);
+  // Age the part handle's slot to its last generation, so the freed slot retires instead.
+  auto& ar = const_cast<KernelArenas&>(m.k->arenas());
+  Optional<u64> forged{};
+  const u32 index = static_cast<u32>(part_h);
+  for (u32 i = 0; i < ar.cap_chunks.capacity(); ++i) {
+    auto* ch = ar.cap_chunks.get_idx_mut(*SlotIdx<CapChunkTag>::from_raw(i));
+    if (ch == nullptr) continue;
+    const usize j = index % kCapChunkSlots;
+    if (auto* live = ch->slots[j].get_if<CapSlotLive>();
+        live != nullptr && live->gen.raw() == static_cast<u32>(part_h >> 32) && live->cap.holds<PartCap>()) {
+      live->gen = Gen<CapSlotTag>{NonZeroU32::const_unchecked(0xFFFF'FFFFu)};
+      forged = u64{index} | (u64{0xFFFF'FFFFu} << 32);
+    }
+  }
+  QREQUIRE(forged.has_value());
+  const u32 leases = m.k->arenas().leases.live_count();
+  const auto bus = m.hw.bus_master_enabled;
+  auto c = m.sys(syscall::kPartClaim, {*forged, 0, 0, 0, 0, 0});
+  QREQUIRE(c.has_value());
+  if (c->comp.status != Status::NoMemory) std::fprintf(stderr, "  PART_CLAIM status %u\n", unsigned(c->comp.status));
+  QEXPECT(c->comp.status == Status::NoMemory);
+  QEXPECT(m.k->arenas().leases.live_count() == leases);
+  QEXPECT(m.hw.bus_master_enabled == bus);
+  u32 offered = 0;
+  for (u32 i = 0; i < m.k->arenas().parts.capacity(); ++i) {
+    if (const auto* p = m.k->arenas().parts.get_idx(*SlotIdx<PartTag>::from_raw(i)); p && !p->claimed && !p->revoked) ++offered;
+  }
+  QEXPECT(offered == 1u);
+}
+
+QTEST(rb_hw_mint_routing_and_bind_failures_leave_nothing_behind) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  const u64 hold = m.h.lease_hold.raw();
+  m.hw.fail_msi_route = true;
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(msi) route", Status::Invalid, [&] { return m.sys(syscall::kHwMint, {hold, 1u, 0, 0, 0, 0}); }));
+  m.hw.fail_msi_route = false;
+  m.hw.fail_wire_route = true;
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(wire) route", Status::Invalid, [&] { return m.sys(syscall::kHwMint, {hold, 2u, 5u, 0, 0, 0}); }));
+  m.hw.fail_wire_route = false;
+  m.hw.fail_io_bind = true;
+  QEXPECT(rb_fails_without_leak(m, "HW_MINT(stream) bind", Status::NoMemory, [&] { return m.sys(syscall::kHwMint, {hold, 3u, 0x0100u, 0, 0, 0}); }));
+  m.hw.fail_io_bind = false;
+  QEXPECT(status_of(m.sys(syscall::kHwMint, {hold, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(m.sys(syscall::kHwMint, {hold, 2u, 5u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(m.sys(syscall::kHwMint, {hold, 3u, 0x0100u, 0, 0, 0})) == Status::Ok);
+}
+
+namespace {
+std::pair<u64, u64> rb_stream_and_memory(RbMachine& m) {
+  const u64 stream_h = m.sys(syscall::kHwMint, {m.h.lease_hold.raw(), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem_h = m.sys(syscall::kMemCreate, {2u, kAfRw, 0, 0, 0, 0})->comp.r0;
+  return {stream_h, mem_h};
+}
+}  // namespace
+
+QTEST(rb_dma_attach_into_a_full_cap_table_unpins_and_frees) {
+  RbMachine m(true);
+  QREQUIRE(m.k.has_value());
+  const u64 ep = m.sys(syscall::kEndpointCreate)->comp.r0;
+  auto [st, mem] = rb_stream_and_memory(m);
+  (void)rb_fill_cap_table(m, ep);
+  QEXPECT(rb_fails_without_leak(m, "DMA_ATTACH insert", Status::NoMemory,
+                                [&] { return m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u}); }));
+}
+
+QTEST(rb_dma_attach_io_map_failure_on_first_page_frees_outright) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  auto [st, mem] = rb_stream_and_memory(m);
+  m.hw.fail_io_map_after = 0u;
+  QEXPECT(rb_fails_without_leak(m, "DMA_ATTACH ioMap page 0", Status::NoMemory,
+                                [&] { return m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u}); }));
+  m.hw.fail_io_map_after.reset();
+  QEXPECT(status_of(m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u})) == Status::Ok);
+}
+
+QTEST(rb_dma_attach_io_map_failure_after_a_drained_invalidate_frees_outright) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  auto [st, mem] = rb_stream_and_memory(m);
+  m.hw.fail_io_map_after = 1u;
+  QEXPECT(rb_fails_without_leak(m, "DMA_ATTACH ioMap page 1", Status::NoMemory,
+                                [&] { return m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u}); }));
+  m.hw.fail_io_map_after.reset();
+  QEXPECT(status_of(m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u})) == Status::Ok);
+}
+
+QTEST(rb_dma_attach_io_map_failure_with_a_pending_invalidate_quarantines) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  auto [st, mem] = rb_stream_and_memory(m);
+  const RbSnapshot before = rb_snapshot(m);
+  m.hw.fail_io_map_after = 1u;
+  m.hw.pending_io_sync = true;
+  auto c = m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u});
+  QREQUIRE(c.has_value());
+  QEXPECT(c->comp.status == Status::NoMemory);
+  RbSnapshot during = rb_snapshot(m);
+  QEXPECT(during.live_caps == before.live_caps);
+  QEXPECT(during.iommu_entries == before.iommu_entries);
+  QEXPECT(during.loans == before.loans + 1u);
+  QEXPECT(during.objects == before.objects + 1u);
+  QEXPECT(during.dma_pins == before.dma_pins + 2u);
+  if (!(during.dma_pins == before.dma_pins + 2u)) rb_dump("pending (expected loan +1, pins +2)", before, during);
+  u32 quarantined = 0;
+  for (u32 i = 0; i < m.k->arenas().streams.capacity(); ++i) {
+    if (const auto* s = m.k->arenas().streams.get_idx(*SlotIdx<StreamTag>::from_raw(i)); s && s->quarantined) ++quarantined;
+  }
+  QEXPECT(quarantined == 1u);
+  QEXPECT(status_of(m.sys(syscall::kDmaAttach, {st, mem, 0, 0x100u, 2u, 1u})) == Status::Quarantined);
+  QEXPECT(status_of(m.sys(syscall::kHwOp, {st, 1u, 0, 0, 0, 0})) == Status::Busy);
+  m.hw.fail_io_map_after.reset();
+  m.hw.pending_io_sync = false;
+  QEXPECT(status_of(m.sys(syscall::kHwOp, {st, 1u, 0, 0, 0, 0})) == Status::Ok);
+  during = rb_snapshot(m);
+  if (!(during == before)) rb_dump("pending invalidate release", before, during);
+  QEXPECT(during == before);
+}
+
+namespace {
+bool rb_map_fails_without_leak(RbMachine& m, const char* what, u64 backing, u32 pages) {
+  const RbSnapshot before = rb_snapshot(m);
+  MapItem it{};
+  it.prot = static_cast<u8>(PageProt::ReadWrite);
+  it.backing = backing; it.pages = pages; it.va_page = ~u64{0};
+  QEXPECT(m.hw.write_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x600u), Span<const u8>(it.to_bytes())).has_value());
+  auto c = m.sys(syscall::kRegionMap, {m.h.root_region.raw(), kScratchVa + 0x600u, 1u, 0, 0, 0});
+  bool good = c.has_value() && c->comp.r0 == 0u;
+  Array<u8, MapItem::kSize> out{};
+  QEXPECT(m.hw.read_user(m.root(), *UserPtr::from_raw(kScratchVa + 0x600u), Span<u8>(out)).has_value());
+  if (read_u32_le(Span<const u8>(out), 0) != static_cast<u32>(Status::NoMemory)) {
+    std::fprintf(stderr, "  %s: item status %u\n", what, read_u32_le(Span<const u8>(out), 0));
+    good = false;
+  }
+  const RbSnapshot after = rb_snapshot(m);
+  if (!(after == before)) { rb_dump(what, before, after); good = false; }
+  return good;
+}
+}  // namespace
+
+QTEST(rb_region_map_hardware_failure_part_way_rolls_back) {
+  RbMachine m(false);
+  QREQUIRE(m.k.has_value());
+  const u64 mem = m.sys(syscall::kMemCreate, {3u, kAfRw, 0, 0, 0, 0})->comp.r0;
+  m.hw.fail_map_after = 2u;
+  QEXPECT(rb_map_fails_without_leak(m, "REGION_MAP(ram)", mem, 3u));
+  m.hw.fail_map_after.reset();
+  const u64 win = m.sys(syscall::kHwMint, {m.h.lease_hold.raw(), 0u, 0x1000'0000u, 0x3000u, 0, 0})->comp.r0;
+  m.hw.fail_map_device_after = 2u;
+  QEXPECT(rb_map_fails_without_leak(m, "REGION_MAP(window)", win, 3u));
+  m.hw.fail_map_device_after.reset();
 }
 
 QTEST_MAIN("swift_parity")

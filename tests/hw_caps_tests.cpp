@@ -1416,12 +1416,16 @@ QTEST(dma_attach_partial_rollback_waits_for_io_sync) {
       k, hw, syscall::kDmaAttach,
       {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 2u, static_cast<u64>(DeviceAccess::ReadOnly)});
   QREQUIRE(res.has_value() && res->comp.status == Status::NoMemory);
-  // Page 0 must remain pinned in a draining loan until IO sync completes!
+  // The loan stays pinned and the stream quarantined (Swift b123e03) until ReleaseQuarantine
+  // finds the invalidation drained; completing the sync alone frees nothing.
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {sm->comp.r0, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
 
   hw.pending_io_sync = false;
   QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {sm->comp.r0, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
   QEXPECT(k.arenas().loans.live_count() == 0u);
   QREQUIRE(k.check_invariants().has_value());
 }

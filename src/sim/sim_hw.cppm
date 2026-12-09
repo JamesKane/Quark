@@ -259,6 +259,12 @@ class SimHw {
   bool fail_flushes{false};               // flush() epochs issued while set report Failed
   std::set<u64> failed_flush_epochs{};
   qstd::Optional<u32> fail_map_after{};
+  // Swift `failMapDeviceAfter`, `failMsiRoute`, `failWireRoute`, `failIoBind`: failure injection
+  // for the create-path rollback tests.
+  qstd::Optional<u32> fail_map_device_after{};
+  bool fail_msi_route{false};
+  bool fail_wire_route{false};
+  bool fail_io_bind{false};
   std::vector<qstd::Optional<Instant>> timers{};
   std::map<std::pair<u32, u8>, std::vector<u8>> frames{};
   std::deque<IoFault> io_faults{};
@@ -346,6 +352,10 @@ class SimHw {
 
   qstd::Expected<void, ResourceError> map_device(
       SlotIdx<DomainTag> space, Va va, PhysFrame frame, DeviceAccess access) {
+    if (fail_map_device_after) {
+      if (*fail_map_device_after == 0u) return qstd::Unexpected{ResourceError::ArenaExhausted};
+      --(*fail_map_device_after);
+    }
     if (spaces.find(space.raw()) == spaces.end()) {
       record_violation("map_device on uncreated or retired address space", space.raw(), va.raw);
       return qstd::Unexpected{ResourceError::ArenaExhausted};
@@ -511,10 +521,12 @@ class SimHw {
   // -------------------------------------------------------------------------
   qstd::Expected<MsiMessage, ValidationError> msi_route(
       SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
+    if (fail_msi_route) return qstd::Unexpected{ValidationError::InvalidRange};
     return MsiMessage{PhysAddr{0xFEE0'0000ull}, 0u};
   }
   qstd::Expected<void, ValidationError> wire_route(
       SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+    if (fail_wire_route) return qstd::Unexpected{ValidationError::InvalidRange};
     return {};
   }
   void line_mask(SlotIdx<LineTag>) noexcept {}
@@ -527,6 +539,7 @@ class SimHw {
   IoCaps io_caps() const noexcept { return IoCaps{io_confines, 48u, true}; }
 
   qstd::Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> context, Rid) {
+    if (fail_io_bind) return qstd::Unexpected{ResourceError::ArenaExhausted};
     iommu_maps.try_emplace(context.raw());
     iommu_blocked[context.raw()] = false;
     return {};
