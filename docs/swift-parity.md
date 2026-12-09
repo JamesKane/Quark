@@ -49,7 +49,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | done |
 | CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | done |
 | CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | done |
-| CA6 | Caps | Closing the last handle destroys nothing except memory reap, loan, lease, reply, fault and suspend tokens; endpoints, signals, waitsets, windows, lines, streams, traps and parts persist until `CAP_DESTROY` or domain death (`CapOps.swift:522-532`) | M | todo |
+| CA6 | Caps | Closing the last handle destroys nothing except memory reap, loan, lease, reply, fault and suspend tokens; endpoints, signals, waitsets, windows, lines, streams, traps and parts persist until `CAP_DESTROY` or domain death (`CapOps.swift:522-532`) | M | deviation |
 | CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | done (no syscall-level test: a Dying domain\'s threads are reaped before they can trap) |
 | DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | done (untested: needs a domain that stays Dying across entries) |
 | TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | done |
@@ -59,7 +59,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | deviation |
 | IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | done |
 | IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | deviation |
-| IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | done |
+| IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | done (restamp tested; dropping later events is untestable: a dead source raises nothing) |
 | IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | deviation |
 | AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | done |
 | RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | todo |
@@ -119,6 +119,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | `bad_handle = Kill` enforced | Parsed and stored only | C++ follows the ABI spec (`1a12bfd`) |
 | No ELF loader in `arch/` | `ElfLoader.swift` compiled but never called | Not functional (no caller) |
 | BA6: one TLB flush per `REGION_UNMAP`/`REGION_PROTECT` item | One flush per batch | Each item's frames record that item's flush epoch before they can be reused; deferring the flush would mean releasing frames before their shootdown. Not visible on the wire |
+| CA6: closing the last handle of an endpoint, signal, WaitSet, window, line, stream or trap destroys it; closing a part (affine, one holder) destroys it | The object persists until `CAP_DESTROY` or owner teardown | With no handles left nobody can `CAP_DESTROY` it, so Swift keeps an unreachable object charged until the owner dies. C++'s refcounted teardown is a deliberate design (57235f1), pinned by `ipc::reproduced_bugs_regression` ("Bug 2"). On last close a blocked caller gets `PEER_DEAD`, watchers get a source-dead event, a blocked WaitSet waiter gets `REVOKED`, and the quota is refunded. No kernel path holds one of these objects without a handle (signals are raised only through `SIGNAL_RAISE`, and a handle-less fault endpoint has no receiver), and no Swift test relies on persistence |
 | IP1: `r1 = 1` (replied_prior) also when a `REPLY_RECV` receive fails asynchronously (timeout, endpoint destroyed) | `r1 = 1` only on the synchronous failure path | Doc 02 §IPC says `r1 = 1` whenever receive fails post-reply; it tells the server its reply was delivered |
 | IP3: `WAITSET_WATCH` also sets initial bits for an Ending/Ended lease and a quarantined stream | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
 | IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |
