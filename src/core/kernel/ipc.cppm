@@ -301,8 +301,9 @@ class KernelIpcBase : protected KernelMemBase {
       }
       endpoint_link_serving(ep_id.idx, call_idx);
     } else {
-      // Kernel fault call record is consumed once delivered; FaultRecord tracks disposition
-      arenas_.calls.release(call_idx);
+      // A kernel fault call is consumed once delivered (FaultRecord tracks the disposition);
+      // its slot stays the faulting thread's preallocated fault-call slot (Swift parity).
+      arenas_.calls.revoke_handles(call_idx);
     }
     return DeliveredCall{*token_h, static_cast<u64>(msg.data_len), static_cast<u64>(msg.cap_count)};
   }

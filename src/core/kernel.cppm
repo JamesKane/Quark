@@ -336,7 +336,9 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
     return qstd::Unexpected{cl.error()};
   }
 
-  // 5. Create and start root init thread on CPU 0
+  // 5. Create and start root init thread on CPU 0 (with its preallocated fault slots)
+  auto root_slots = k.alloc_thread_fault_slots(root_dom);
+  if (!root_slots) return qstd::Unexpected{SyscallError{root_slots.error()}};
   auto thr_res = k.arenas_.threads.alloc(ThreadRecord{
       .domain = root_dom,
       .placement = PlacementFloating{CpuId::boot()},
@@ -347,6 +349,8 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       },
       .rq = RqLink::none(),
       .last_completion = Completion{},
+      .fault_slot = root_slots->fault,
+      .fault_call_slot = root_slots->call,
   });
   if (!thr_res) return qstd::Unexpected{SyscallError{thr_res.error()}};
   if (auto* d = k.arenas_.domains.get_idx_mut(root_dom.idx)) {

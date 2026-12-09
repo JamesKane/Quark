@@ -485,6 +485,36 @@ class KernelStateBase {
     return RegionRights(RegionRight::MapRo);
   }
 
+  /// Objects charged per thread: the thread plus its preallocated fault and fault-call records.
+  static constexpr u32 kThreadObjects = 3;
+
+  struct ThreadFaultSlots {
+    SlotIdx<FaultTag> fault;
+    SlotIdx<CallTag> call;
+  };
+
+  /// Allocates a thread's placeholder fault and fault-call records (both left unnamed).
+  qstd::Expected<ThreadFaultSlots, ResourceError> alloc_thread_fault_slots(
+      GenId<DomainTag> owner) noexcept {
+    const GenId<ThreadTag> no_thread{*SlotIdx<ThreadTag>::from_raw(0u), Gen<ThreadTag>::initial()};
+    const GenId<EndpointTag> no_ep{*SlotIdx<EndpointTag>::from_raw(0u), Gen<EndpointTag>::initial()};
+    auto f = arenas_.faults.alloc(FaultRecord{.thread = no_thread});
+    if (!f) return qstd::Unexpected{f.error()};
+    arenas_.faults.revoke_handles(f->idx);
+    auto c = arenas_.calls.alloc(CallRecord{
+        .endpoint = no_ep,
+        .caller_thread = no_thread,
+        .caller_domain = owner,
+        .origin = CallOriginKernelFault{*f},
+    });
+    if (!c) {
+      arenas_.faults.release(f->idx);
+      return qstd::Unexpected{c.error()};
+    }
+    arenas_.calls.revoke_handles(c->idx);
+    return ThreadFaultSlots{f->idx, c->idx};
+  }
+
   /// True when `p` lies below the end of the configured user range (Swift `belowUserHi`).
   constexpr bool below_user_hi(UserPtr p) const noexcept { return p.raw() < config_.user.end().raw; }
 

@@ -101,7 +101,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(j));
         if (const auto* t = arenas_.threads.get_idx(tidx); t != nullptr && t->domain.idx == didx) {
           ++actual_threads;
-          ++actual_objects;
+          actual_objects += kThreadObjects;  // thread + preallocated fault and call records
         }
       }
       if (actual_threads != dom->live_threads) {

@@ -31,7 +31,7 @@ struct BareMetalArenaBacking {
       cap_dirs{};
   qstd::Array<quark::core::Slot<quark::core::EndpointRecord, quark::core::EndpointTag>, 8>
       endpoints{};
-  qstd::Array<quark::core::Slot<quark::core::CallRecord, quark::core::CallTag>, 8> calls{};
+  qstd::Array<quark::core::Slot<quark::core::CallRecord, quark::core::CallTag>, 2 * MaxThreads> calls{};  // one fault-call slot per thread + IPC
   qstd::Array<quark::core::Slot<quark::core::SignalRecord, quark::core::SignalTag>, 8> signals{};
   qstd::Array<quark::core::Slot<quark::core::WaitSetRecord, quark::core::WaitSetTag>, 4>
       waitsets{};
@@ -39,7 +39,7 @@ struct BareMetalArenaBacking {
   qstd::Array<quark::core::Slot<quark::core::AddrRec, quark::core::AddrRecTag>, 8> addr_recs{};
   qstd::Array<quark::core::Slot<quark::core::SuspendRecord, quark::core::SuspendTag>, 8>
       suspends{};
-  qstd::Array<quark::core::Slot<quark::core::FaultRecord, quark::core::FaultTag>, 8> faults{};
+  qstd::Array<quark::core::Slot<quark::core::FaultRecord, quark::core::FaultTag>, MaxThreads> faults{};  // one per thread (preallocated)
   qstd::Array<quark::core::Slot<quark::core::LeaseRecord, quark::core::LeaseTag>, 4> leases{};
   qstd::Array<quark::core::Slot<quark::core::WindowRecord, quark::core::WindowTag>, 4> windows{};
   qstd::Array<quark::core::Slot<quark::core::LineRecord, quark::core::LineTag>, 4> lines{};

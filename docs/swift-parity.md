@@ -16,7 +16,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | Q6 | Boot | Root region and root sched handles lack `Destroy` (`Kernel.swift:273-291`) | S | done |
 | Q7 | Boot | Boot lease: manage handle (copy\|manage\|watch) + hold handle (all but manage); ports 0x100-0x3FF, wires 0-63, msi 32, quota 64 (`LeaseOps.swift:1729-1772`) | S | todo |
 | Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | todo |
-| Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | todo |
+| Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | done |
 | A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | todo |
 | B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | todo |
 | C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | todo |
@@ -53,7 +53,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | todo |
 | DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | todo |
 | TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | todo |
-| TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | todo |
+| TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | done |
 | TH3 | Threads | `THREAD_START` checks the pinned-CPU range before `AlreadyStarted`; floating home is the boot CPU (`ThreadOps.swift:165-185`) | S | todo |
 | TH4 | Threads | Killing a thread keeps SuspendRecords until their token is closed (C++ frees them, leaving dangling SuspendCaps) | S | todo |
 | IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | todo |

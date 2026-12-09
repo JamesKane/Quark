@@ -306,6 +306,11 @@ struct ThreadRecord {
   MsgBlock msg_slot{};
   qstd::Optional<UserPtr> out_va{};
   Completion last_completion{};
+  // Fault and kernel-fault call slots preallocated at creation (Swift parity): fault delivery
+  // reuses them and never allocates, so it cannot fail for lack of arena space. Each holds a
+  // placeholder (unnamed) record between faults and is freed when the thread is reaped.
+  qstd::Optional<SlotIdx<FaultTag>> fault_slot{};
+  qstd::Optional<SlotIdx<CallTag>> fault_call_slot{};
 
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
 };

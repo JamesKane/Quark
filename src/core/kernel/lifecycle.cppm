@@ -19,6 +19,25 @@ class KernelLifecycleBase : protected KernelHwBase {
  protected:
   using KernelHwBase::KernelHwBase;
 
+  /// Withdraws a thread's kernel-fault call if it is still queued on an endpoint (Swift
+  /// `ThreadOps.swift:452-459`): a live (named) fault call in phase Queued is linked there.
+  void withdraw_queued_fault_call(const ThreadRecord& t) noexcept {
+    if (!t.fault_call_slot) return;
+    if (!arenas_.calls.gen_id(*t.fault_call_slot)) return;  // placeholder or consumed
+    const auto* c = arenas_.calls.get_idx(*t.fault_call_slot);
+    if (c == nullptr || c->phase != CallPhaseKind::Queued) return;
+    endpoint_unlink_queued_call(c->endpoint.idx, *t.fault_call_slot);
+    arenas_.calls.revoke_handles(*t.fault_call_slot);
+  }
+
+  /// Frees a reaped thread's fault and fault-call slots (withdrawing a queued fault call first).
+  void release_thread_fault_slots(const ThreadRecord& t) noexcept {
+    withdraw_queued_fault_call(t);
+    if (t.fault_call_slot) arenas_.calls.release(*t.fault_call_slot);
+    if (t.fault_slot) arenas_.faults.release(*t.fault_slot);
+  }
+
+
   static constexpr usize kStateImageMax = 704;
 
   template <HwDevice H>
@@ -70,7 +89,11 @@ class KernelLifecycleBase : protected KernelHwBase {
       const auto cthr = c->caller_thread;
       const auto caps = c->caps;
       const auto origin = c->origin;
-      arenas_.calls.release(cidx);
+      if (origin.holds<CallOriginKernelFault>()) {
+        arenas_.calls.revoke_handles(cidx);  // a thread's fault-call slot: keep it
+      } else {
+        arenas_.calls.release(cidx);
+      }
       if (const auto* kf = origin.get_if<CallOriginKernelFault>()) {
         apply_fault_disposition(hw, kf->fault, FaultTryNext{});
       } else {
@@ -222,8 +245,6 @@ class KernelLifecycleBase : protected KernelHwBase {
             }
           }
         }
-      } else if (const auto* inf = act->exec.get_if<ExecInFault>()) {
-        arenas_.faults.release(inf->token.idx);
       }
     }
 
@@ -244,8 +265,9 @@ class KernelLifecycleBase : protected KernelHwBase {
       if (d->live_threads > 0) --d->live_threads;
     }
     hw.thread_discard(tidx);
+    if (const auto* tr = arenas_.threads.get_idx(tidx)) release_thread_fault_slots(*tr);
     arenas_.threads.release(tidx);
-    refund_objects(owner_idx, 1u);
+    refund_objects(owner_idx, kThreadObjects);
   }
 
   static constexpr u32 kTeardownBudgetPerEntry = 64u;
@@ -553,7 +575,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     auto rec_res = arenas_.faults.get(fid);
     if (!rec_res) return;
     const FaultRecord rec = **rec_res;
-    arenas_.faults.release(fid.idx);
+    arenas_.faults.revoke_handles(fid.idx);  // the slot stays the thread's (Swift parity)
 
     auto t_res = arenas_.threads.get(rec.thread);
     if (!t_res) return;
@@ -624,6 +646,16 @@ class KernelLifecycleBase : protected KernelHwBase {
       return;
     }
 
+    // Reuse the thread's preallocated slots: releasing then allocating takes the same slot
+    // back off the LIFO free list under a new generation (Swift `deliverFaultStage`).
+    const auto* tslots = arenas_.threads.get_idx(tid.idx);
+    if (tslots == nullptr || !tslots->fault_slot || !tslots->fault_call_slot) {
+      begin_domain_teardown(hw, owner.idx);
+      return;
+    }
+    const SlotIdx<FaultTag> fault_slot = *tslots->fault_slot;
+    const SlotIdx<CallTag> call_slot = *tslots->fault_call_slot;
+    arenas_.faults.release(fault_slot);
     auto fid = arenas_.faults.alloc(FaultRecord{
         .thread = tid,
         .info = info,
@@ -632,9 +664,11 @@ class KernelLifecycleBase : protected KernelHwBase {
         .disposition = FaultTryNext{},
     });
     if (!fid) {
+      if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) tm->fault_slot.reset();
       begin_domain_teardown(hw, owner.idx);
       return;
     }
+    arenas_.calls.release(call_slot);
 
     qstd::Array<qstd::Optional<CallCap>, kMaxMsgCaps> fcaps{};
     fcaps[0] = CallCap{CallCapCopied{
@@ -653,12 +687,18 @@ class KernelLifecycleBase : protected KernelHwBase {
         .server_thread = qstd::nullopt,
     });
     if (!cid) {
-      arenas_.faults.release(fid->idx);
+      arenas_.faults.revoke_handles(fid->idx);
+      if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+        tm->fault_slot = fid->idx;
+        tm->fault_call_slot.reset();
+      }
       begin_domain_teardown(hw, owner.idx);
       return;
     }
 
     if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) {
+      tm->fault_slot = fid->idx;
+      tm->fault_call_slot = cid->idx;
       MsgBlock m{};
       m.data_len = static_cast<u16>(FaultInfoWire::kSize);
       m.cap_count = 1u;
@@ -758,9 +798,10 @@ class KernelLifecycleBase : protected KernelHwBase {
       }
     }
     hw.thread_discard(tid.idx);
+    if (const auto* tr = arenas_.threads.get_idx(tid.idx)) release_thread_fault_slots(*tr);
     arenas_.threads.release(tid.idx);
     if (owner_idx) {
-      refund_objects(*owner_idx, 1u);
+      refund_objects(*owner_idx, kThreadObjects);
     }
     current_[cpu.index()].reset();
   }
@@ -1238,15 +1279,27 @@ class KernelLifecycleBase : protected KernelHwBase {
               }
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Thread));
               if (!dres) { err(dres.error()); return; }
-              if (auto c = charge_objects(dres->id.idx, 1u); !c) { err(c.error()); return; }
+              // A thread costs 3 objects: itself plus its preallocated fault and fault-call
+              // records (Swift `createThreadInDomain`).
+              if (auto c = charge_objects(dres->id.idx, kThreadObjects); !c) { err(c.error()); return; }
+              auto slots = alloc_thread_fault_slots(dres->id);
+              if (!slots) { refund_objects(dres->id.idx, kThreadObjects); err(slots.error()); return; }
               auto new_tid = arenas_.threads.alloc(ThreadRecord{
                   .domain = dres->id,
                   .placement = PlacementFloating{cpu},
                   .lifecycle = ThreadCreated{r.pc, r.sp, r.arg},
                   .rq = RqLink::none(),
                   .last_completion = Completion{},
+                  .fault_slot = slots->fault,
+                  .fault_call_slot = slots->call,
               });
-              if (!new_tid) { refund_objects(dres->id.idx, 1u); err(new_tid.error()); return; }
+              if (!new_tid) {
+                arenas_.calls.release(slots->call);
+                arenas_.faults.release(slots->fault);
+                refund_objects(dres->id.idx, kThreadObjects);
+                err(new_tid.error());
+                return;
+              }
               if (auto* target_d = arenas_.domains.get_idx_mut(dres->id.idx)) {
                 ++target_d->live_threads;
               }
@@ -1256,7 +1309,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                   if (target_d->live_threads > 0) --target_d->live_threads;
                 }
                 arenas_.threads.release(new_tid->idx);
-                refund_objects(dres->id.idx, 1u);
+                arenas_.calls.release(slots->call);
+                arenas_.faults.release(slots->fault);
+                refund_objects(dres->id.idx, kThreadObjects);
                 err(h.error());
                 return;
               }
@@ -1436,7 +1491,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                   }
                 }
               } else if (const auto* inf = act0->exec.get_if<ExecInFault>()) {
-                arenas_.faults.release(inf->token.idx);
+                // Withdraw a still-queued fault call so no server receives a stale fault.
+                arenas_.faults.revoke_handles(inf->token.idx);
+                if (const auto* tr = arenas_.threads.get_idx(tres->id.idx)) withdraw_queued_fault_call(*tr);
                 if (auto tm = arenas_.threads.get_mut(tres->id)) {
                   const Priority prio = (*tm)->prio.effective();
                   if (auto* act = (*tm)->lifecycle.get_if<ThreadActive>()) {

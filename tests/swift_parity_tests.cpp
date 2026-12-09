@@ -220,4 +220,80 @@ QTEST(sched_bind_requires_a_started_thread) {
           Status::Invalid);
 }
 
+// ---------------------------------------------------------------------------
+// THREAD_CREATE costs 3 objects: the thread plus preallocated fault and fault-call records
+// (Swift `createThreadInDomain`), so fault delivery never allocates.
+// ---------------------------------------------------------------------------
+QTEST(thread_create_charges_three_objects) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto dc = b.sys(syscall::kDomainCreate, {4u, 7u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child = dc->comp.r0;
+  auto info0 = b.sys(syscall::kDomainInfo, {child, 0, 0, 0, 0, 0});
+  QREQUIRE(info0.has_value() && info0->comp.status == Status::Ok);
+  const u64 used0 = info0->comp.r1;
+  const u64 base = b.cfg.user.base.raw;
+  const u64 me_pc = base + 0x2'0000u, me_sp = base + 0x3'0000u;
+  QEXPECT(status_of(b.sys(syscall::kThreadCreate, {child, me_pc, me_sp, 0u, 0, 0})) == Status::Ok);
+  auto info1 = b.sys(syscall::kDomainInfo, {child, 0, 0, 0, 0, 0});
+  QREQUIRE(info1.has_value());
+  QEXPECT(info1->comp.r1 == used0 + 3u);
+  QEXPECT(info1->comp.r2 == 1u);
+  // 7 objects hold two threads (6) but not a third.
+  QEXPECT(status_of(b.sys(syscall::kThreadCreate, {child, me_pc, me_sp, 0u, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadCreate, {child, me_pc, me_sp, 0u, 0, 0})) ==
+          Status::BudgetExceeded);
+}
+
+QTEST(fault_delivery_reuses_preallocated_records_and_interrupt_withdraws_queued_fault) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  Kernel& k = *b.k;
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  auto sc = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {sc->comp.r0, 0u, 70u, 0, 0, 0})) == Status::Ok);
+
+  const u32 calls0 = k.arenas().calls.live_count();
+  const u32 faults0 = k.arenas().faults.live_count();
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  QEXPECT(k.arenas().calls.live_count() == calls0 + 1u);
+  QEXPECT(k.arenas().faults.live_count() == faults0 + 1u);
+
+  const u64 thr = tc->comp.r0;
+  QREQUIRE(status_of(b.sys(syscall::kFaultBind, {thr, ep->comp.r0, 0, 0, 0, 0})) == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {thr, sc->comp.r0, 0u, 0, 0, 0})) == Status::Ok);
+  QREQUIRE(k.current_thread(CpuId::boot()) != b.h.root_thread);
+
+  // The worker faults: delivery reuses its slots (no allocation), the root thread runs.
+  const FaultInfo finfo{FaultClass::MemoryAccess, 1u, 0xDEAD'0000u, base + 0x2'0000u, 0u};
+  (void)sim_entry(k, b.hw, CpuId::boot(), EntryFault{finfo});
+  QREQUIRE(k.current_thread(CpuId::boot()) == b.h.root_thread);
+  QEXPECT(k.arenas().calls.live_count() == calls0 + 1u);
+  QEXPECT(k.arenas().faults.live_count() == faults0 + 1u);
+  QEXPECT(k.check_invariants().has_value());
+
+  // Interrupting the faulting thread before any server receives withdraws the queued fault
+  // call (Swift `ThreadOps.swift:452-459`): no endpoint queue still holds it.
+  auto queued_calls = [&]() {
+    usize n = 0;
+    for (usize i = 0; i < k.arenas().endpoints.high_water(); ++i) {
+      const auto* e = k.arenas().endpoints.get_idx(*SlotIdx<EndpointTag>::from_raw(static_cast<u32>(i)));
+      if (e != nullptr && e->queue_head.has_value()) ++n;
+    }
+    return n;
+  };
+  QEXPECT(queued_calls() == 1u);
+  QEXPECT(status_of(b.sys(syscall::kThreadInterrupt, {thr, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(queued_calls() == 0u);
+  QEXPECT(k.arenas().calls.live_count() == calls0 + 1u);
+  QEXPECT(k.arenas().faults.live_count() == faults0 + 1u);
+  QEXPECT(k.check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")
