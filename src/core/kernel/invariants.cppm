@@ -16,8 +16,72 @@ import :kernel_lifecycle;
 
 export namespace quark::core {
 
+/// One page the kernel expects a CPU page table to hold (Swift `Translation`).
+struct Translation {
+  SlotIdx<DomainTag> space;
+  Va va;
+  qstd::Optional<PhysFrame> frame;
+  PageProt prot{PageProt::None};
+  bool device{false};
+};
+
+/// One page the kernel expects an IOMMU context to hold (Swift `IoTranslation`).
+struct IoTranslation {
+  SlotIdx<DeviceCtxTag> context;
+  IoPage iova;
+  qstd::Optional<PhysFrame> frame;
+  DeviceAccess access{DeviceAccess::ReadOnly};
+  bool active{false};
+};
+
 class KernelInvariantsBase : protected KernelLifecycleBase {
  public:
+  // -------------------------------------------------------------------------
+  // Hardware views (Swift `HwView`): what the page tables and IOMMU should hold
+  // -------------------------------------------------------------------------
+  template <typename F>
+  void for_each_translation(F&& body) const noexcept {
+    const u64 gran = granule_bytes(config_.granule);
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      const auto* m = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i)));
+      if (m == nullptr) continue;
+      const auto* region = arenas_.regions.get_idx(m->region);
+      if (region == nullptr) continue;
+      const u64 pages = m->va_range.len() / gran;
+      for (u64 p = 0; p < pages; ++p) {
+        Translation t{region->owner.idx, Va{m->va_range.base.raw + p * gran}, qstd::nullopt, m->prot, false};
+        if (const auto* ram = m->backing.get_if<MapBackingMemory>()) {
+          if (auto f = mem_get_frame(ram->memory, ram->page_offset.raw + static_cast<u32>(p))) {
+            t.frame = arenas_.frames.phys_of(*f);
+          }
+        } else if (const auto* win = m->backing.get_if<MapBackingWindow>()) {
+          t.device = true;
+          t.prot = page_prot_is_writable(m->prot) ? PageProt::ReadWrite : PageProt::ReadOnly;
+          if (const auto* w = arenas_.windows.get_idx(win->window)) {
+            t.frame = PhysFrame{PhysAddr{w->range.base.raw + win->byte_offset + p * gran}};
+          }
+        }
+        body(t);
+      }
+    }
+  }
+
+  template <typename F>
+  void for_each_io_translation(F&& body) const noexcept {
+    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+      const auto* loan = arenas_.loans.get_idx(*SlotIdx<LoanTag>::from_raw(static_cast<u32>(i)));
+      if (loan == nullptr) continue;
+      const auto* stream = arenas_.streams.get_idx(loan->stream.idx);
+      if (stream == nullptr) continue;
+      for (u32 p = 0; p < loan->pages.raw(); ++p) {
+        IoTranslation t{stream->device_ctx, IoPage{loan->iova_page.raw + p}, qstd::nullopt, loan->access,
+                        !loan->pending_sync.has_value() && !loan->sync_failed};
+        if (auto f = mem_get_frame(loan->memory, loan->mem_page.raw + p)) t.frame = arenas_.frames.phys_of(*f);
+        body(t);
+      }
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Continuous Invariant Verification
   // -------------------------------------------------------------------------

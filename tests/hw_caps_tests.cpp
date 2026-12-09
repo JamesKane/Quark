@@ -20,9 +20,9 @@ constexpr u64 kScratchVa2 = 0x0002'0000'1000ull;
 constexpr u64 kDeadlinePoll = 0ull;
 
 void install_scratch_pages(SimHw& hw, SlotIdx<DomainTag> dom) {
-  (void)hw.map(dom, Va{kScratchVa}, PhysFrame{PhysAddr{0x7000'0000ull + dom.raw() * 0x4000ull}},
+  (void)hw.map_direct(dom, Va{kScratchVa}, PhysFrame{PhysAddr{0x7000'0000ull + dom.raw() * 0x4000ull}},
                PageProt::ReadWrite, CoherenceClass::Cached);
-  (void)hw.map(dom, Va{kScratchVa2}, PhysFrame{PhysAddr{0x7000'1000ull + dom.raw() * 0x4000ull}},
+  (void)hw.map_direct(dom, Va{kScratchVa2}, PhysFrame{PhysAddr{0x7000'1000ull + dom.raw() * 0x4000ull}},
                PageProt::ReadWrite, CoherenceClass::Cached);
 }
 
@@ -40,6 +40,10 @@ Optional<CallResult> invoke_syscall(
   if (!inv.has_value()) {
     std::fprintf(stderr, "  invariant failed after sc 0x%x: %s\n",
                  num, invariant_error_name(inv.error()));
+    return nullopt;
+  }
+  if (auto bad = hw_disagreement(k, hw)) {
+    std::fprintf(stderr, "  invariant failed after sc 0x%x: hardware disagrees (%u)\n", num, unsigned(*bad));
     return nullopt;
   }
   auto comp = k.last_completion(*cur);

@@ -237,6 +237,8 @@ class SimHw {
   u64 now_ns{1'000};
   u64 next_epoch{1};
   std::map<u32, std::map<u64, MappedPage>> spaces{};
+  // Pages a test mapped straight into a space, outside any kernel mapping (Swift `direct`).
+  std::set<std::pair<u32, u64>> direct{};
   std::map<u64, std::vector<u8>> ram{};
   std::vector<DebugMark> marks{};
   u64 sync_icache_count{0};
@@ -329,6 +331,14 @@ class SimHw {
     }
     spaces[space.raw()][va.raw] = MappedPage{frame, prot, false};
     return {};
+  }
+
+  /// Maps a page outside the kernel's mappings (test scratch); the agreement check skips it.
+  qstd::Expected<void, ResourceError> map_direct(
+      SlotIdx<DomainTag> space, Va va, PhysFrame frame, PageProt prot, CoherenceClass coh) {
+    auto r = map(space, va, frame, prot, coh);
+    if (r) direct.emplace(space.raw(), va.raw);
+    return r;
   }
 
   qstd::Expected<void, ResourceError> map_device(
@@ -718,5 +728,47 @@ qstd::Expected<Kernel::BootResult, SyscallError> sim_boot(
     SimHw& hw, BootConfig config, KernelArenas&& arenas) noexcept;
 
 Exit sim_entry(Kernel& k, SimHw& hw, CpuId cpu, Entry event) noexcept;
+
+/// Swift `checkHwAgreement`: the first way `hw` disagrees with the kernel's translations, or
+/// none. 1 a page no mapping covers; 2 a different frame; 3 device and ordinary mappings
+/// disagree; 4 wider permission than the mapping; 5 an active loan page missing from the
+/// IOMMU or different there; 6 an IOMMU page no loan accounts for.
+inline qstd::Optional<u8> hw_disagreement(const Kernel& k, const SimHw& hw) {
+  std::map<std::pair<u32, u64>, Translation> expected{};
+  k.for_each_translation([&](const Translation& t) { expected.emplace(std::pair{t.space.raw(), t.va.raw}, t); });
+  for (const auto& [space, pages] : hw.spaces) {
+    for (const auto& [va, page] : pages) {
+      const std::pair<u32, u64> key{space, va};
+      if (hw.direct.contains(key)) continue;
+      auto it = expected.find(key);
+      if (it == expected.end()) return u8{1};
+      const Translation& t = it->second;
+      if (!t.frame || *t.frame != page.frame) return u8{2};
+      if (page.device != t.device) return u8{3};
+      const bool narrower = page.prot == t.prot || page.prot == PageProt::None ||
+                            (page.prot == PageProt::ReadOnly &&
+                             (t.prot == PageProt::ReadWrite || t.prot == PageProt::ReadExec));
+      if (!narrower) return u8{4};
+    }
+  }
+  std::map<std::pair<u32, u64>, IoTranslation> io{};
+  k.for_each_io_translation([&](const IoTranslation& t) { io.emplace(std::pair{t.context.raw(), t.iova.raw}, t); });
+  for (const auto& [key, t] : io) {
+    if (!t.active) continue;
+    auto cit = hw.iommu_maps.find(key.first);
+    if (cit == hw.iommu_maps.end()) return u8{5};
+    auto pit = cit->second.find(key.second);
+    if (pit == cit->second.end() || !t.frame || pit->second.frame != *t.frame || pit->second.access != t.access) {
+      return u8{5};
+    }
+  }
+  for (const auto& [ctx, pages] : hw.iommu_maps) {
+    for (const auto& [iova, entry] : pages) {
+      (void)entry;
+      if (!io.contains(std::pair{ctx, iova})) return u8{6};
+    }
+  }
+  return qstd::nullopt;
+}
 
 }  // namespace quark::sim

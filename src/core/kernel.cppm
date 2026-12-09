@@ -14,7 +14,7 @@ export import :kernel_state;
 import :kernel_mem;
 import :kernel_ipc;
 import :kernel_lifecycle;
-import :kernel_invariants;
+export import :kernel_invariants;
 
 export namespace quark::core {
 
@@ -30,6 +30,8 @@ class Kernel : protected KernelInvariantsBase {
   using KernelStateBase::current_thread;
   using KernelStateBase::last_completion;
   using KernelInvariantsBase::check_invariants;
+  using KernelInvariantsBase::for_each_io_translation;
+  using KernelInvariantsBase::for_each_translation;
 
   Kernel(const Kernel&) = delete("Kernel owns live arenas and cannot be copied");
   Kernel& operator=(const Kernel&) = delete("Kernel owns live arenas and cannot be copied");

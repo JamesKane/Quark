@@ -47,6 +47,10 @@ Optional<SyscallResult> invoke_syscall(Kernel& k, SimHw& hw, u32 num,
                  invariant_error_name(inv.error()));
     return nullopt;
   }
+  if (auto bad = hw_disagreement(k, hw)) {
+    std::fprintf(stderr, "  invoke_syscall(0x%x): invariant failed: hardware disagrees (%u)\n", num, unsigned(*bad));
+    return nullopt;
+  }
   return SyscallResult{ex, *comp};
 }
 
@@ -306,7 +310,7 @@ namespace {
 constexpr u64 kScratchVa = 0x0002'0000'0000ull;
 
 void map_scratch(Booted& b) {
-  QEXPECT(b.hw.map(SlotIdx<DomainTag>::from_raw(0).value(), Va{kScratchVa},
+  QEXPECT(b.hw.map_direct(SlotIdx<DomainTag>::from_raw(0).value(), Va{kScratchVa},
                    PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
               .has_value());
 }
@@ -1503,7 +1507,7 @@ Optional<KmWorld> km_world(Booted& b) {
     if (const auto* d = ds.get_idx(idx); d != nullptr && d->parent.has_value()) child = idx;
   }
   if (!child) return nullopt;
-  QEXPECT(b.hw.map(*child, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'1000ull}}, PageProt::ReadWrite,
+  QEXPECT(b.hw.map_direct(*child, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'1000ull}}, PageProt::ReadWrite,
                    CoherenceClass::Cached)
               .has_value());
   const u64 child_ep = km_copy(b, kRootDom, dom_h, ep, 0b110u);
@@ -1845,7 +1849,7 @@ QTEST(memory_mapped_by_a_bounded_parent_survives_the_child_and_stays_charged_to_
   QREQUIRE(sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>());
   const u64 a_own_region = km_copy(b, kRootDom, a_h, a_region, static_cast<u16>(RegionRights::all().bits & ~u16(RegionRight::Destroy)));
   const auto a_dom = b.k->arenas().threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
-  QEXPECT(b.hw.map(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
+  QEXPECT(b.hw.map_direct(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
               .has_value());
 
   auto cb = sys_on(b, c1, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
@@ -2132,6 +2136,58 @@ QTEST(invariant_budget_violation_time_constraint) {
   QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
   *rec->tc = saved;
   QEXPECT(b.k->check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Hardware agreement (Swift `HwAgreementTests`)
+// ---------------------------------------------------------------------------
+namespace {
+std::pair<u32, u64> boot_ro_page(Booted& b) {
+  for (const auto& [va, page] : b.hw.spaces.at(0u)) {
+    if (page.prot == PageProt::ReadOnly && !b.hw.direct.contains(std::pair<u32, u64>{0u, va})) return {0u, va};
+  }
+  return {~0u, 0u};
+}
+}  // namespace
+
+QTEST(a_fresh_machine_agrees_with_its_hardware) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+}
+
+QTEST(a_page_hardware_holds_that_no_mapping_covers_is_caught) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const PhysFrame f = b.hw.spaces.at(0u).begin()->second.frame;
+  b.hw.spaces[0u][0x7777'0000'0000ull] = MappedPage{f, PageProt::ReadWrite, false};
+  QEXPECT(hw_disagreement(*b.k, b.hw) == Optional<u8>{1u});
+}
+
+QTEST(a_different_frame_is_caught) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto [space, va] = boot_ro_page(b);
+  QREQUIRE(space != ~0u);
+  b.hw.spaces[space][va].frame = PhysFrame{PhysAddr{b.hw.spaces[space][va].frame.addr.raw + 0x1000u}};
+  QEXPECT(hw_disagreement(*b.k, b.hw) == Optional<u8>{2u});
+}
+
+QTEST(wider_permission_than_the_mapping_is_caught) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto [space, va] = boot_ro_page(b);
+  QREQUIRE(space != ~0u);
+  b.hw.spaces[space][va].prot = PageProt::ReadWrite;
+  QEXPECT(hw_disagreement(*b.k, b.hw) == Optional<u8>{4u});
+}
+
+QTEST(an_iommu_entry_no_loan_accounts_for_is_caught) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const PhysFrame f = b.hw.spaces.begin()->second.begin()->second.frame;
+  b.hw.iommu_maps[0u][0x40u] = IoMapEntry{f, DeviceAccess::ReadWrite};
+  QEXPECT(hw_disagreement(*b.k, b.hw) == Optional<u8>{6u});
 }
 
 QTEST_MAIN("swift_parity")

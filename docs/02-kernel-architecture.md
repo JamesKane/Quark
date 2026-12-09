@@ -137,3 +137,13 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - Scheduling: a ready thread queued at its effective priority (`SchedulingInversion`); a `Stopping` thread running on a kicked CPU (`StoppingWithoutKick`); no CPU that needs an entry left unkicked (`CpuNotKicked`, or `SchedulingInversion` when it is running something)
 - A blocked thread's reason names a live call it made (not abandoned), endpoint, wait set or address record (`DanglingBlockReason`)
 - No arena holds a record above its high-water mark (`LiveAboveHighWater`)
+
+The host simulator adds a hardware-agreement check, `quark::sim::hw_disagreement(kernel, hw)`, matching Swift's `checkHwAgreement`. It compares every page in `SimHw`'s page tables, except pages a test mapped with `map_direct`, against the kernel's `for_each_translation` view. It compares every IOMMU entry against `for_each_io_translation`. The result codes are:
+- 1: a page no mapping covers.
+- 2: a different frame.
+- 3: device and ordinary mappings disagree.
+- 4: wider permission than the mapping.
+- 5: an active loan page is missing or different.
+- 6: an IOMMU page no loan accounts for.
+
+`swift_parity` and `hw_caps` run the check after every syscall.

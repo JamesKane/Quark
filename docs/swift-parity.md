@@ -29,7 +29,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | L3 | Hardware | Hardware object charging to lease quota only; `LEASE_MINT` charges parent `quota+1`, not the domain | S | todo |
 | L4 | Hardware | IOMMU fault entry: at most 4 faults per entry, direction recorded, all matching streams, `hw.notify` to continue | S-M | todo |
 | G | Tooling | BFS model checker over cloneable, hashable kernel states | M-L | todo |
-| H | Tooling | HW-agreement check: core translation views vs SimHw page tables | M | todo |
+| H | Tooling | HW-agreement check: core translation views vs SimHw page tables | M | done (`sim::hw_disagreement`; checked after every syscall in `swift_parity` and `hw_caps`) |
 | I | Tooling | `quark_bench` with a counting HW wrapper, JSON percentiles | M | todo |
 | J | Invariants | cpuNotKicked, schedulingInversion, stoppingWithoutKick, budgetViolation, liveAboveHighWater, mappingExceedsCeiling, danglingBlockReason, recomputed objectQuotaMismatch | M | done (`swift_parity::invariant_*`; the recomputed quota check already existed as `QuotaMismatch`) |
 
@@ -89,7 +89,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BootInfoTests (2) | | todo (Q8) |
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | done (`swift_parity`) |
-| HwAgreementTests (5) | | todo (H) |
+| HwAgreementTests (5) | | done (`swift_parity`) |
 | HwAndAddrTests (6) | | todo (D, L1) |
 | IoFaultsTests (3) | | todo (L4) |
 | IpcValidationTests (4) | | done (`swift_parity`: three ports; the lease-handle-count case waits on Q7) |
