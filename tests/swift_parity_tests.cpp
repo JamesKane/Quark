@@ -3538,6 +3538,75 @@ QTEST(destroying_an_endpoint_releases_an_endpoint_only_its_queued_call_carried) 
   QEXPECT(c.has_value() && c->status == Status::PeerDead);
 }
 
+// Checked against the Swift kernel (a1f3ae4): a copy queued by a child's thread outlives the
+// child's kill entry (teardown discards the call after that entry's reap) and goes on the next.
+QTEST(a_killed_callers_queued_copy_is_released_on_the_next_entry) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto root = af_dom(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 sig = b.sys(syscall::kSignalCreate)->comp.r0;
+  const u64 child = b.sys(syscall::kDomainCreate, {16u, 16u, 0, 0, 0, 0})->comp.r0;
+  CopyItem c0{}; c0.mask = EndpointRights::all().bits; c0.h = ep;
+  CopyItem c1{}; c1.mask = SignalRights::all().bits; c1.h = sig;
+  put_in(b, root, kScratchVa, Span<const u8>(c0.to_bytes()));
+  put_in(b, root, kScratchVa + CopyItem::kSize, Span<const u8>(c1.to_bytes()));
+  QREQUIRE(b.sys(syscall::kCapCopy, {child, kScratchVa, 2u, 0, 0, 0})->comp.r0 == 2u);
+  Array<u8, 48> raw{};
+  QREQUIRE(b.hw.read_user(root, *UserPtr::from_raw(kScratchVa), Span<u8>(raw)).has_value());
+  const u64 cep = read_u64_le(Span<const u8>(raw), 16);
+  const u64 csig = read_u64_le(Span<const u8>(raw), 24 + 16);
+  const u64 base = b.cfg.user.base.raw;
+  const u64 th = b.sys(syscall::kThreadCreate, {child, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 0, 0, 0, 0});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  const auto cdom = af_dom(b);
+  QREQUIRE(cdom != root);
+  QEXPECT(b.hw.map_direct(cdom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite,
+                          CoherenceClass::Cached).has_value());
+  MsgBlock msg{};
+  msg.cap_count = 1u; msg.caps[0] = csig; msg.rights[0] = SignalRights(SignalRight::Raise).bits;
+  put_in(b, cdom, kScratchVa + 0x200u, Span<const u8>(msg.to_bytes()));
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {cep, kScratchVa + 0x200u, ~u64{0}, 0, 0, 0}});
+  QREQUIRE(af_dom(b) == root);
+  const u32 sigs = af_live_signals(b);
+  af_close(b, sig);
+  QEXPECT(af_live_signals(b) == sigs);
+  QEXPECT(status_of(b.sys(syscall::kDomainKill, {child, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_signals(b) == sigs);
+  (void)af_tick(b, 1u);
+  QEXPECT(af_live_signals(b) == sigs - 1u);
+}
+
+// A cap moved by a queued call sits in a reserved slot and still counts as a handle: the reap an
+// unrelated close starts leaves it alone, and it arrives live.
+QTEST(a_cap_moved_by_a_queued_call_survives_an_unrelated_reap) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  const u64 moved = b.sys(syscall::kSignalCreate)->comp.r0;
+  const u64 unrelated = b.sys(syscall::kSignalCreate)->comp.r0;
+  const u32 sigs = af_live_signals(b);
+  const auto t0 = *b.k->current_thread(CpuId::boot());
+  auto t1 = af_second_thread(b);
+  QREQUIRE(t1.has_value() && *t1 != t0);
+  MsgBlock msg{};
+  msg.cap_count = 1u; msg.flags = 0b1u; msg.caps[0] = moved; msg.rights[0] = SignalRights::all().bits;
+  put_in(b, af_dom(b), kScratchVa + 0x200u, Span<const u8>(msg.to_bytes()));
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {ep, kScratchVa + 0x200u, ~u64{0}, 0, 0, 0}}), t0));
+  af_close(b, unrelated);
+  QEXPECT(af_live_signals(b) == sigs - 1u);
+  auto c = b.sys(syscall::kIpcRecv, {ep, kScratchVa + 0x500u, 0, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  Array<u8, MsgBlock::kSize> raw{};
+  QEXPECT(b.hw.read_user(af_dom(b), *UserPtr::from_raw(kScratchVa + 0x500u), Span<u8>(raw)).has_value());
+  const u64 got = MsgBlock::from_bytes(Span<const u8>(raw)).caps[0];
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {got, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_signals(b) == sigs - 1u);
+}
+
 QTEST(af_frames_wait_for_an_incomplete_shootdown_before_reuse) {
   Booted b;
   QREQUIRE(b.k.has_value());

@@ -1155,7 +1155,8 @@ class KernelStateBase {
   bool bad_handle_seen_{false};
   // Set when an endpoint, signal or WaitSet may have lost its last reference this entry (a
   // handle closed, or a queued call carrying a copy discarded); `reap_unreachable_waitables`
-  // runs before the entry ends (Swift `unreachableCheck`). Always false between entries.
+  // runs before dying-domain teardown advances (Swift `unreachableCheck`). Teardown can raise it
+  // after that, so it may carry into the next entry, as in Swift.
   bool unreachable_check_{false};
   u32 draining_loans_{0};
   u32 failed_loans_{0};
