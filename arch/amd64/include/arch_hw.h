@@ -31,7 +31,7 @@ typedef struct __attribute__((aligned(16))) Amd64TrapFrame {
   uint64_t rsp;      // 128
   uint64_t rflags;   // 136
   uint64_t fs_base;  // 144
-  uint64_t pad;      // 152 (keeps fp 16-byte aligned at 160!)
+  uint64_t gs_base;  // 152 (tls1; also keeps fp 16-byte aligned at 160)
   Amd64FpState fp;   // 160..671 (size 512)
 } Amd64TrapFrame;
 

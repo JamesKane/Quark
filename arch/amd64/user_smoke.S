@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Position-independent Ring 3 userspace test suite for QEMU amd64:
-//   1. BootInfo + TimeNow + MemCreate + RegionMap + Ring 3 4-level RW (MARK 0x1337/0xCAFE)
+//   1. BootInfo + TimeNow + MemCreate + RegionMap + ThreadSetTls(tls1 -> GS base) + Ring 3 4-level RW (MARK 0x1337/0xCAFE)
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain CR3 isolation (same VA 0x1_0005_0000) + FXSAVE SSE isolation (MARK ASID+FP)
 //   4. Real Ring 3 Write #PF + FaultBind + demand-map + FaultResolve(Resume), then an untagged
@@ -71,6 +71,22 @@ amd64_user_smoke_start:
     movabsq $0xCAFEBABE12345678, %rax
     movq %rax, (%rbx)
     cmpq %rax, (%rbx)
+    jne  .Lfail_step1
+
+    // ThreadSetTls (0x11): tls0 = 0 (unchanged), tls1 = 0x0001_0005_0000 -> GS base.
+    // %gs:0 must then read the sentinel just stored there.
+    movl $0x51000011, %eax
+    xorl %edi, %edi
+    movabsq $0x000100050000, %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    movabsq $0xCAFEBABE12345678, %rax
+    cmpq %gs:0, %rax
     jne  .Lfail_step1
 
     // MARK 0: 0x1337 / 0xCAFE
@@ -324,6 +340,8 @@ amd64_user_smoke_start:
     movabsq $0x000100050000, %rbx
     movabsq $0x1111222233334444, %rax
     cmpq %rax, (%rbx)
+    jne  .Lfail_step3
+    cmpq %gs:0, %rax                  // GS base (tls1) restored after the child domain ran
     jne  .Lfail_step3
 
     movq %xmm0, %rax

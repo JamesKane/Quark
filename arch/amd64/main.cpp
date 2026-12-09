@@ -29,6 +29,7 @@ static_assert(offsetof(Amd64TrapFrame, rip) == 120);
 static_assert(offsetof(Amd64TrapFrame, rsp) == 128);
 static_assert(offsetof(Amd64TrapFrame, rflags) == 136);
 static_assert(offsetof(Amd64TrapFrame, fs_base) == 144);
+static_assert(offsetof(Amd64TrapFrame, gs_base) == 152);
 static_assert(offsetof(Amd64TrapFrame, fp) == 160);
 static_assert(sizeof(Amd64FpState) == 512);
 static_assert(offsetof(Amd64TrapResult, kind) == 0);
@@ -601,9 +602,10 @@ struct Amd64Hw {
     completion_pending[thr.index()] = false;
   }
 
-  void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr>) noexcept {
+  void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr> t1) noexcept {
     if (thr.index() >= kMaxThreads) return;
-    if (t0) trap_frames[thr.index()].fs_base = t0->raw();
+    if (t0) trap_frames[thr.index()].fs_base = t0->raw();  // tls0 -> FS base
+    if (t1) trap_frames[thr.index()].gs_base = t1->raw();  // tls1 -> GS base
   }
 
   // EmulateReturn: rax = r0, rdx = r1, RFLAGS.CF = carry (BSD-style error flag).
@@ -658,7 +660,9 @@ struct Amd64Hw {
     Amd64TrapFrame tmp = trap_frames[thr.index()];
     auto* dst = reinterpret_cast<u8*>(&tmp);
     for (usize i = 0; i < need; ++i) dst[i] = src[i];
-    if (tmp.rip >= kAmd64VaLimit || tmp.rsp >= kAmd64VaLimit || tmp.fs_base >= kAmd64VaLimit) {
+    // fs_base/gs_base are loaded with WRMSR: a non-canonical value would #GP in Ring 0.
+    if (tmp.rip >= kAmd64VaLimit || tmp.rsp >= kAmd64VaLimit || tmp.fs_base >= kAmd64VaLimit ||
+        tmp.gs_base >= kAmd64VaLimit) {
       return Unexpected{ValidationError::InvalidRange};
     }
     tmp.rflags = (tmp.rflags & kUserRflagsMask) | kUserRflagsBase;

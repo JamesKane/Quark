@@ -1,6 +1,6 @@
 # 03. Wire ABI v1, Codegen & Benchmarking
 
-Quark C++26 defines **wire compatibility** with Quark ABI v1 (`abi/v1.abi`) across all three target architectures. The decoder, wire structs, generated headers and bare-metal trap decoding implement it (§1.1 lists the one remaining deviation, amd64 `tls1`).
+Quark C++26 defines **wire compatibility** with Quark ABI v1 (`abi/v1.abi`) across all three target architectures. The decoder, wire structs, generated headers and bare-metal trap decoding implement it (§1.1).
 
 ---
 
@@ -29,11 +29,12 @@ The table above is normative. The generated `include/quark/syscall.h` wrappers (
 | Trap instruction check | `svc #0x510` only (arm64) | — | Conforms | — |
 | Foreign traps → `FaultClass::ForeignTrap` | Required | Conforms (`code = rax`)\* | Conforms (`code = ESR`)\* | Conforms (`code = a7`)\* |
 | Return status / results | As table | Conforms (`rax`; `rdi`, `rsi`, `rdx`) | Conforms (`x0`; `x1`–`x3`) | Conforms (`a0`; `a1`–`a3`) |
-| Thread pointers (`THREAD_SET_TLS`) | `tls0`/`tls1` per table | `fs_base` only; `tls1` (`gs_base`) ignored | Conforms (`TPIDR_EL0`, `TPIDRRO_EL0`) | `tp` only (`tls1` ignored, as rv64-abi.md specifies) |
+| Thread pointers (`THREAD_SET_TLS`) | `tls0`/`tls1` per table | Conforms (`fs_base`, `gs_base`; General image words 18/19)\* | Conforms (`TPIDR_EL0`, `TPIDRRO_EL0`) | `tp` only (`tls1` ignored, as rv64-abi.md specifies) |
 
 \* Implementation choices where §1 is silent:
 - **arm64 out-of-range `x16`:** `svc #0x510` with `x16` above 32 bits is still treated as a syscall and decodes to `UNSUPPORTED`. On amd64/rv64, set upper bits fail the tag check and become a `ForeignTrap`.
 - **`ForeignTrap` code and pc:** `code` is the raw number register (the ESR on arm64), and `pc` is the address of the trap instruction itself. The trap frame's resume address stays past the instruction, so `FAULT_RESOLVE(Resume)` continues after it with the registers untouched (no syscall completion is written).
+- **AMD64 `gs_base`:** `amd64_enter_ring3` loads `IA32_FS_BASE` and `IA32_GS_BASE` from the trap frame with `WRMSR`. The kernel touches `%gs` only inside its `swapgs`-bracketed trap stubs, because `cpu_local` lives in `IA32_KERNEL_GS_BASE`. `CR4.FSGSBASE` is off, so Ring 3 cannot change either base; the frame is authoritative. `THREAD_WRITE_STATE` rejects a `gs_base` or `fs_base` at or above the user limit, because a non-canonical value would make `WRMSR` raise `#GP` in Ring 0.
 - **AMD64 and ARM64 `code`:** rv64-abi.md specifies `code = a7` for RV64. No arch-specific document fixes `code` for AMD64 or ARM64.
 
 The QEMU smoke tests exercise this: the child domain issues a legacy untagged trap (`svc #0` with `x8` on arm64, untagged `rax`/`a7` on amd64/rv64), and the root checks the delivered `ForeignTrap` fault and resolves it with `EmulateReturn(0xE0E0, 0x5A5A, carry = 1)`; the child checks that the trap did not run `TIME_NOW` and that it sees exactly the emulated return values and flag. An untagged trap from a thread with no fault binding now escalates through the normal fault stages (ultimately domain teardown) instead of returning `UNSUPPORTED`.

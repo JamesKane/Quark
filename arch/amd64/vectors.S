@@ -190,7 +190,7 @@ amd64_init_cpu_tables:
     shrq $32, %rdx
     wrmsr
 
-    //   IA32_GS_BASE (0xC0000101): 0 (user GS base)
+    //   IA32_GS_BASE (0xC0000101): 0 here; amd64_enter_ring3 loads each thread's tf->gs_base
     movl $0xC0000101, %ecx
     xorl %eax, %eax
     xorl %edx, %edx
@@ -353,7 +353,7 @@ amd64_wait_idle_irq:
 // ---------------------------------------------------------------------------
 // void amd64_enter_ring3(Amd64TrapFrame* tf, uint64_t cr3_val, Amd64TrapResult* out)
 // Saves Ring 0 callee-saved regs on kernel RSP, records kernel RSP in TSS.rsp0
-// and cpu_local.kernel_rsp, loads FS_BASE + FXRSTOR + user CR3 + GPRs, and
+// and cpu_local.kernel_rsp, loads FS_BASE + GS_BASE + FXRSTOR + user CR3 + GPRs, and
 // transitions to Ring 3 via iretq (immune to non-canonical SYSRET bugs).
 // ---------------------------------------------------------------------------
     .global amd64_enter_ring3
@@ -379,6 +379,15 @@ amd64_enter_ring3:
     movq %rax, %rdx
     shrq $32, %rdx
     movl $0xC0000100, %ecx              // IA32_FS_BASE
+    wrmsr
+
+    // Load user GS_BASE (tls1) from tf->gs_base (offset 152). The kernel never uses %gs outside
+    // the swapgs-bracketed trap stubs (cpu_local lives in IA32_KERNEL_GS_BASE), so IA32_GS_BASE
+    // is the user's GS base whenever Ring 3 runs. CR4.FSGSBASE is off: Ring 3 cannot change it.
+    movq 152(%rdi), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xC0000101, %ecx              // IA32_GS_BASE
     wrmsr
 
     // Restore 512-byte FXSAVE SSE/x87 state from tf + 160
