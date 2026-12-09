@@ -644,6 +644,116 @@ struct PageChunkRecord {
   constexpr bool operator==(const PageChunkRecord&) const noexcept = default;
 };
 
+// ---------------------------------------------------------------------------
+// K-bounded step machines (Swift `StepOps.swift`): library API, no syscall starts one.
+// ---------------------------------------------------------------------------
+inline constexpr u32 kWorkK = 4;  // Swift `workK`
+
+/// Swift `TouchedSpaces`: at most four address spaces between TLB flushes.
+struct TouchedSpaces {
+  qstd::Array<qstd::Optional<SlotIdx<DomainTag>>, 4> doms{};
+  constexpr bool empty() const noexcept {
+    for (const auto& d : doms) {
+      if (d) return false;
+    }
+    return true;
+  }
+  /// The set with `dom` added, or none when it is full.
+  constexpr qstd::Optional<TouchedSpaces> inserting(SlotIdx<DomainTag> dom) const noexcept {
+    for (const auto& d : doms) {
+      if (d == dom) return *this;
+    }
+    TouchedSpaces out = *this;
+    for (auto& d : out.doms) {
+      if (!d) {
+        d = dom;
+        return out;
+      }
+    }
+    return qstd::nullopt;
+  }
+  constexpr bool operator==(const TouchedSpaces&) const noexcept = default;
+};
+
+// A mapping cursor is the next mapping-arena index to examine for the memory (Swift walks the
+// memory's mapping list); none once every mapping has been seen.
+struct CloneShare {
+  MemPage page{0};
+  qstd::Optional<u32> cursor{};
+  TouchedSpaces touched{};
+  constexpr bool operator==(const CloneShare&) const noexcept = default;
+};
+struct CloneFlush {
+  TouchedSpaces touched{};
+  qstd::Optional<u64> epoch{};
+  bool then_copy{false};  // else resume sharing at `then_page` / `then_cursor`
+  MemPage then_page{0};
+  qstd::Optional<u32> then_cursor{};
+  constexpr bool operator==(const CloneFlush&) const noexcept = default;
+};
+struct CloneCopy {
+  MemPage page{0};
+  constexpr bool operator==(const CloneCopy&) const noexcept = default;
+};
+using ClonePhase = qstd::Variant<CloneShare, CloneFlush, CloneCopy>;
+
+struct BreakUnmap {
+  qstd::Optional<u32> cursor{};
+  TouchedSpaces touched{};
+  constexpr bool operator==(const BreakUnmap&) const noexcept = default;
+};
+struct BreakFlush {
+  TouchedSpaces touched{};
+  qstd::Optional<u64> epoch{};
+  bool then_copy{false};  // else resume unmapping at `then_cursor`
+  qstd::Optional<u32> then_cursor{};
+  constexpr bool operator==(const BreakFlush&) const noexcept = default;
+};
+struct BreakCopy {
+  constexpr bool operator==(const BreakCopy&) const noexcept = default;
+};
+using BreakPhase = qstd::Variant<BreakUnmap, BreakFlush, BreakCopy>;
+
+struct MemOpClone {
+  SlotIdx<MemoryTag> dst;
+  ClonePhase phase;
+  constexpr bool operator==(const MemOpClone&) const noexcept = default;
+};
+struct MemOpBreak {
+  MemPage page{0};
+  BreakPhase phase;
+  constexpr bool operator==(const MemOpBreak&) const noexcept = default;
+};
+using MemOp = qstd::Variant<MemOpClone, MemOpBreak>;
+
+struct RegionInstall {
+  SlotIdx<MapRecTag> mapping;
+  u32 next_page{0};
+  constexpr bool operator==(const RegionInstall&) const noexcept = default;
+};
+struct RegionRollBack {
+  SlotIdx<MapRecTag> mapping;
+  u32 next_page{0};
+  Status status{Status::Ok};
+  constexpr bool operator==(const RegionRollBack&) const noexcept = default;
+};
+using RegionOpKind = qstd::Variant<RegionInstall, RegionRollBack>;
+
+struct RegionOp {
+  GenId<ThreadTag> initiator;
+  RegionOpKind kind;
+  constexpr bool operator==(const RegionOp&) const noexcept = default;
+};
+
+/// Swift `StepResult`: the machine yielded (budget spent), waits on hardware, or finished.
+enum class StepKind : u8 { Yield, PendingHw, Done };
+template <typename T, typename R>
+struct StepResult {
+  StepKind kind{StepKind::Done};
+  qstd::Optional<T> state{};
+  qstd::Optional<R> result{};
+};
+
 struct MemoryRecord {
   SlotIdx<DomainTag> owner;
   NonZeroU32 page_count;
@@ -653,6 +763,8 @@ struct MemoryRecord {
   u32 handle_refs{0};
   u32 map_refs{0};
   u32 dma_loans{0};
+  qstd::Optional<MemOp> op{};  // a step machine running on this memory (Swift lifecycle `op`)
+  bool building{false};        // Swift `.building`: a clone op is filling it
   constexpr bool operator==(const MemoryRecord&) const noexcept = default;
 };
 
@@ -664,6 +776,7 @@ struct RegionRecord {
   qstd::Optional<RangeEntry> entries{};
   RangeLink link{RangeLink::empty()};
   u8 depth{0};
+  qstd::Optional<RegionOp> op{};  // Swift phase `.editing(op)`; none is `.live`
   constexpr bool operator==(const RegionRecord&) const noexcept = default;
 };
 

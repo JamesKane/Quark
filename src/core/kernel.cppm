@@ -32,6 +32,16 @@ class Kernel : protected KernelInvariantsBase {
   using KernelInvariantsBase::check_invariants;
   using KernelInvariantsBase::for_each_io_translation;
   using KernelInvariantsBase::for_each_translation;
+  using KernelMemBase::MemStep;
+  using KernelMemBase::RegionStep;
+  using KernelMemBase::RegionStepDone;
+  using KernelMemBase::help_mem_op;
+  using KernelMemBase::help_region_op;
+  using KernelMemBase::start_mem_break_op;
+  using KernelMemBase::start_mem_clone_op;
+  using KernelMemBase::start_region_install_op;
+  using KernelMemBase::step_mem_op;
+  using KernelMemBase::step_region_op;
 
   Kernel(const Kernel&) = delete("Kernel owns live arenas and cannot be copied");
   Kernel& operator=(const Kernel&) = delete("Kernel owns live arenas and cannot be copied");

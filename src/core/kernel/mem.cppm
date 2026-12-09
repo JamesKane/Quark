@@ -1149,6 +1149,387 @@ class KernelMemBase : protected KernelStateBase {
         decoded);
     return handled;
   }
+
+  // -------------------------------------------------------------------------
+  // K-bounded step machines (Swift `StepOps.swift`). Library API: no syscall starts one, so the
+  // thread restarts Swift steps on timer entries are unreachable and not modelled.
+  // -------------------------------------------------------------------------
+ public:
+  using MemStep = StepResult<MemOp, qstd::Expected<void, SyscallError>>;
+  struct RegionStepDone {
+    Status status{Status::Ok};
+    u64 out{0};
+    qstd::Optional<FlushEpoch> epoch{};
+  };
+  using RegionStep = StepResult<RegionOpKind, RegionStepDone>;
+
+  void start_mem_clone_op(SlotIdx<MemoryTag> src_idx, SlotIdx<MemoryTag> dst_idx) noexcept {
+    const auto* s = arenas_.memories.get_idx(src_idx);
+    const auto* d = arenas_.memories.get_idx(dst_idx);
+    const bool minting_exec =
+        s && d && d->max_prot == PageProt::ReadExec && s->max_prot != PageProt::ReadExec;
+    if (auto* dm = arenas_.memories.get_idx_mut(dst_idx)) dm->building = true;
+    ClonePhase phase = minting_exec ? ClonePhase{CloneCopy{MemPage{0}}}
+                                    : ClonePhase{CloneShare{MemPage{0}, next_mapping_of(src_idx, 0), {}}};
+    if (auto* sm = arenas_.memories.get_idx_mut(src_idx)) sm->op = MemOp{MemOpClone{dst_idx, phase}};
+  }
+
+  void start_mem_break_op(SlotIdx<MemoryTag> mem_idx, MemPage page) noexcept {
+    if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) {
+      m->op = MemOp{MemOpBreak{page, BreakPhase{BreakUnmap{next_mapping_of(mem_idx, 0), {}}}}};
+    }
+  }
+
+  template <HwDevice H>
+  MemStep step_mem_op(H& hw, SlotIdx<MemoryTag> mem_idx, u32 budget) noexcept {
+    auto set_op = [&](qstd::Optional<MemOp> op) noexcept {
+      if (auto* m = arenas_.memories.get_idx_mut(mem_idx)) m->op = op;
+    };
+    while (budget > 0) {
+      const auto* m = arenas_.memories.get_idx(mem_idx);
+      if (m == nullptr || !m->op) return MemStep{StepKind::Done, qstd::nullopt, qstd::Expected<void, SyscallError>{}};
+      const MemOp op = *m->op;
+      if (const auto* c = op.get_if<MemOpClone>()) {
+        auto r = step_clone_unit(hw, mem_idx, c->dst, c->phase);
+        if (r.kind == StepKind::Done) {
+          set_op(qstd::nullopt);
+          if (r.result->has_value()) {
+            if (auto* dm = arenas_.memories.get_idx_mut(c->dst)) dm->building = false;
+          }
+          return MemStep{StepKind::Done, qstd::nullopt, *r.result};
+        }
+        const MemOp next{MemOpClone{c->dst, *r.state}};
+        set_op(next);
+        if (r.kind == StepKind::PendingHw) return MemStep{StepKind::PendingHw, next, qstd::nullopt};
+        --budget;
+      } else {
+        const auto& bk = op.get<MemOpBreak>();
+        auto r = step_break_unit(hw, mem_idx, bk.page, bk.phase);
+        if (r.kind == StepKind::Done) {
+          set_op(qstd::nullopt);
+          return MemStep{StepKind::Done, qstd::nullopt, *r.result};
+        }
+        const MemOp next{MemOpBreak{bk.page, *r.state}};
+        set_op(next);
+        if (r.kind == StepKind::PendingHw) return MemStep{StepKind::PendingHw, next, qstd::nullopt};
+        --budget;
+      }
+    }
+    if (const auto* m = arenas_.memories.get_idx(mem_idx); m && m->op) {
+      return MemStep{StepKind::Yield, *m->op, qstd::nullopt};
+    }
+    return MemStep{StepKind::Done, qstd::nullopt, qstd::Expected<void, SyscallError>{}};
+  }
+
+  template <HwDevice H>
+  MemStep help_mem_op(H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
+    return step_mem_op(hw, mem_idx, kWorkK);
+  }
+
+  void start_region_install_op(SlotIdx<RegionTag> reg_idx, GenId<ThreadTag> initiator,
+                               SlotIdx<MapRecTag> mapping) noexcept {
+    if (auto* r = arenas_.regions.get_idx_mut(reg_idx)) {
+      r->op = RegionOp{initiator, RegionOpKind{RegionInstall{mapping, 0}}};
+    }
+  }
+
+  template <HwDevice H>
+  RegionStep step_region_op(H& hw, SlotIdx<RegionTag> reg_idx, u32 budget) noexcept {
+    const u64 gran = granule_bytes(config_.granule);
+    auto set_kind = [&](GenId<ThreadTag> init, RegionOpKind k) noexcept {
+      if (auto* r = arenas_.regions.get_idx_mut(reg_idx)) r->op = RegionOp{init, k};
+    };
+    auto set_live = [&]() noexcept {
+      if (auto* r = arenas_.regions.get_idx_mut(reg_idx)) r->op.reset();
+    };
+    auto done = [](Status st, u64 out, qstd::Optional<FlushEpoch> ep) noexcept {
+      return RegionStep{StepKind::Done, qstd::nullopt, RegionStepDone{st, out, ep}};
+    };
+    while (budget > 0) {
+      const auto* r = arenas_.regions.get_idx(reg_idx);
+      if (r == nullptr) return done(Status::Revoked, 0, qstd::nullopt);
+      if (!r->op) return done(Status::Ok, 0, qstd::nullopt);
+      const RegionOp op = *r->op;
+      const SlotIdx<DomainTag> owner = r->owner.idx;
+      if (const auto* in = op.kind.get_if<RegionInstall>()) {
+        const auto* m = arenas_.mappings.get_idx(in->mapping);
+        if (m == nullptr) {
+          set_live();
+          return done(Status::Invalid, 0, qstd::nullopt);
+        }
+        const u32 total = static_cast<u32>(m->va_range.len() / gran);
+        if (in->next_page >= total) {
+          set_live();
+          return done(Status::Ok, m->va_range.base.raw, qstd::nullopt);
+        }
+        const Va va{m->va_range.base.raw + static_cast<u64>(in->next_page) * gran};
+        qstd::Optional<ResourceError> map_err{};
+        if (const auto* mb = m->backing.get_if<MapBackingMemory>()) {
+          if (m->prot != PageProt::None) {
+            const auto* mem = arenas_.memories.get_idx(mb->memory);
+            auto e = mem_get_entry(mb->memory, mb->page_offset.raw + in->next_page);
+            if (mem != nullptr && e && e->frame) {
+              const PageProt hw_prot = (e->cow && m->prot == PageProt::ReadWrite) ? PageProt::ReadOnly : m->prot;
+              if (auto mr = hw.map(owner, va, arenas_.frames.phys_of(*e->frame), hw_prot, mem->coherence); !mr) {
+                map_err = mr.error();
+              }
+            } else {
+              map_err = ResourceError::ArenaExhausted;
+            }
+          }
+        } else if (const auto* wb = m->backing.get_if<MapBackingWindow>()) {
+          if (const auto* w = arenas_.windows.get_idx(wb->window)) {
+            const PhysFrame pf{PhysAddr{w->range.base.raw + wb->byte_offset + static_cast<u64>(in->next_page) * gran}};
+            if (auto mr = hw.map_device(owner, va, pf, wb->max_access); !mr) map_err = mr.error();
+          } else {
+            map_err = ResourceError::ArenaExhausted;
+          }
+        }
+        if (map_err) {
+          set_kind(op.initiator, RegionOpKind{RegionRollBack{in->mapping, in->next_page, SyscallError{*map_err}.status()}});
+          --budget;
+          continue;
+        }
+        const u32 next = in->next_page + 1u;
+        if (next >= total) {
+          set_live();
+          return done(Status::Ok, m->va_range.base.raw, qstd::nullopt);
+        }
+        set_kind(op.initiator, RegionOpKind{RegionInstall{in->mapping, next}});
+        --budget;
+      } else {
+        const auto& rb = op.kind.get<RegionRollBack>();
+        if (rb.next_page == 0) {
+          KernelRangeStore rstore{&arenas_, config_.granule};
+          range_remove_entry(rstore, reg_idx, RangeEntryMapping{rb.mapping});
+          unmap_and_free_mapping(hw, owner, rb.mapping);
+          const FlushEpoch ep = hw.flush(owner);
+          set_live();
+          return done(rb.status, 0, ep);
+        }
+        const u32 prev = rb.next_page - 1u;
+        if (const auto* m = arenas_.mappings.get_idx(rb.mapping)) {
+          hw.unmap(owner, Va{m->va_range.base.raw + static_cast<u64>(prev) * gran});
+        }
+        set_kind(op.initiator, RegionOpKind{RegionRollBack{rb.mapping, prev, rb.status}});
+        --budget;
+      }
+    }
+    if (const auto* r = arenas_.regions.get_idx(reg_idx); r && r->op) {
+      return RegionStep{StepKind::Yield, r->op->kind, qstd::nullopt};
+    }
+    return done(Status::Ok, 0, qstd::nullopt);
+  }
+
+  template <HwDevice H>
+  RegionStep help_region_op(H& hw, SlotIdx<RegionTag> reg_idx) noexcept {
+    return step_region_op(hw, reg_idx, kWorkK);
+  }
+
+ protected:
+  using CloneStep = StepResult<ClonePhase, qstd::Expected<void, SyscallError>>;
+  using BreakStep = StepResult<BreakPhase, qstd::Expected<void, SyscallError>>;
+
+  qstd::Optional<u32> next_mapping_of(SlotIdx<MemoryTag> mem_idx, u32 from) const noexcept {
+    for (usize i = from; i < arenas_.mappings.high_water(); ++i) {
+      const auto* mr = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i)));
+      if (mr == nullptr) continue;
+      if (const auto* mb = mr->backing.get_if<MapBackingMemory>(); mb && mb->memory == mem_idx) {
+        return static_cast<u32>(i);
+      }
+    }
+    return qstd::nullopt;
+  }
+
+  template <HwDevice H>
+  FlushEpoch flush_touched(H& hw, const TouchedSpaces& t) noexcept {
+    FlushEpoch last{0};
+    for (const auto& d : t.doms) {
+      if (d) last = hw.flush(*d);
+    }
+    return last;
+  }
+
+  template <HwDevice H>
+  CloneStep step_clone_unit(H& hw, SlotIdx<MemoryTag> src_idx, SlotIdx<MemoryTag> dst_idx,
+                            const ClonePhase& phase) noexcept {
+    using R = qstd::Expected<void, SyscallError>;
+    auto yield = [](ClonePhase p) noexcept { return CloneStep{StepKind::Yield, p, qstd::nullopt}; };
+    auto fin = [](R r) noexcept { return CloneStep{StepKind::Done, qstd::nullopt, r}; };
+    const auto* src = arenas_.memories.get_idx(src_idx);
+    const auto* dst = arenas_.memories.get_idx(dst_idx);
+    if (src == nullptr || dst == nullptr) return fin(qstd::Unexpected{SyscallError{StateError::PeerDead}});
+    const u32 total = src->page_count.raw();
+    const u64 gran = granule_bytes(config_.granule);
+
+    if (const auto* sh = phase.get_if<CloneShare>()) {
+      TouchedSpaces touched = sh->touched;
+      const u32 page = sh->page.raw;
+      if (page >= total) {
+        if (!touched.empty()) return yield(CloneFlush{touched, qstd::nullopt, true, MemPage{0}, qstd::nullopt});
+        return yield(CloneCopy{MemPage{0}});
+      }
+      bool loaned = false;
+      if (auto e = mem_get_entry(src_idx, page); e && e->frame) {
+        if (auto view = arenas_.frames.get(*e->frame)) {
+          if (const auto* fa = view->template get_if<FrameAllocated>()) loaned = fa->dma_loans > 0;
+        }
+      }
+      if (loaned) return yield(CloneShare{MemPage{page + 1u}, next_mapping_of(src_idx, 0), touched});
+      if (sh->cursor) {
+        if (const auto* m = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(*sh->cursor))) {
+          const auto* mb = m->backing.template get_if<MapBackingMemory>();
+          const u32 n = static_cast<u32>(m->va_range.len() / gran);
+          if (mb && m->prot == PageProt::ReadWrite && page >= mb->page_offset.raw && page < mb->page_offset.raw + n) {
+            if (const auto* reg = arenas_.regions.get_idx(m->region)) {
+              const SlotIdx<DomainTag> space = reg->owner.idx;
+              if (auto t2 = touched.inserting(space)) {
+                touched = *t2;
+                hw.protect(space, Va{m->va_range.base.raw + static_cast<u64>(page - mb->page_offset.raw) * gran},
+                           PageProt::ReadOnly);
+              } else {
+                return yield(CloneFlush{touched, qstd::nullopt, false, MemPage{page}, sh->cursor});
+              }
+            }
+          }
+        }
+        return yield(CloneShare{MemPage{page}, next_mapping_of(src_idx, *sh->cursor + 1u), touched});
+      }
+      if (auto* se = mem_entry_mut(src_idx, page); se && se->frame) {
+        (void)arenas_.frames.inc_sharer(*se->frame);
+        se->cow = true;
+        const PageEntry shared = *se;
+        if (auto* de = mem_entry_mut(dst_idx, page)) *de = shared;
+      }
+      return yield(CloneShare{MemPage{page + 1u}, next_mapping_of(src_idx, 0), touched});
+    }
+    if (const auto* fl = phase.get_if<CloneFlush>()) {
+      const FlushEpoch ep = fl->epoch ? FlushEpoch{*fl->epoch} : flush_touched(hw, fl->touched);
+      switch (hw.flush_status(ep)) {
+        case SyncStatus::Pending:
+          return CloneStep{StepKind::PendingHw,
+                           ClonePhase{CloneFlush{fl->touched, ep.raw, fl->then_copy, fl->then_page, fl->then_cursor}},
+                           qstd::nullopt};
+        case SyncStatus::Failed:
+          return fin(qstd::Unexpected{SyscallError{StateError::Busy}});
+        case SyncStatus::Done:
+          if (fl->then_copy) return yield(CloneCopy{MemPage{0}});
+          return yield(CloneShare{fl->then_page, fl->then_cursor, {}});
+      }
+    }
+    const u32 page = phase.get<CloneCopy>().page.raw;
+    if (page >= total) return fin(R{});
+    if (auto de = mem_get_entry(dst_idx, page); !de || !de->frame) {
+      auto se = mem_get_entry(src_idx, page);
+      if (!se || !se->frame) return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
+      auto df = arenas_.frames.alloc();
+      if (!df) return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
+      hw.copy(arenas_.frames.phys_of(*se->frame), arenas_.frames.phys_of(*df));
+      if (dst->max_prot == PageProt::ReadExec) hw.sync_instructions(arenas_.frames.phys_of(*df));
+      if (auto* dme = mem_entry_mut(dst_idx, page)) *dme = PageEntry{*df, false};
+    }
+    return yield(CloneCopy{MemPage{page + 1u}});
+  }
+
+  // Re-installs the page's PTEs in every mapping of the memory from its current entry.
+  template <HwDevice H>
+  void reinstall_page(H& hw, SlotIdx<MemoryTag> mem_idx, u32 page) noexcept {
+    const auto* mem = arenas_.memories.get_idx(mem_idx);
+    auto e = mem_get_entry(mem_idx, page);
+    if (mem == nullptr || !e || !e->frame) return;
+    const u64 gran = granule_bytes(config_.granule);
+    for (auto c = next_mapping_of(mem_idx, 0); c; c = next_mapping_of(mem_idx, *c + 1u)) {
+      const auto* m = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(*c));
+      const auto& mb = m->backing.template get<MapBackingMemory>();
+      const u32 n = static_cast<u32>(m->va_range.len() / gran);
+      if (m->prot == PageProt::None || page < mb.page_offset.raw || page >= mb.page_offset.raw + n) continue;
+      const auto* reg = arenas_.regions.get_idx(m->region);
+      if (reg == nullptr) continue;
+      const PageProt hw_prot = (e->cow && m->prot == PageProt::ReadWrite) ? PageProt::ReadOnly : m->prot;
+      (void)hw.map(reg->owner.idx, Va{m->va_range.base.raw + static_cast<u64>(page - mb.page_offset.raw) * gran},
+                   arenas_.frames.phys_of(*e->frame), hw_prot, mem->coherence);
+    }
+  }
+
+  template <HwDevice H>
+  BreakStep step_break_unit(H& hw, SlotIdx<MemoryTag> mem_idx, MemPage mpage, const BreakPhase& phase) noexcept {
+    using R = qstd::Expected<void, SyscallError>;
+    auto yield = [](BreakPhase p) noexcept { return BreakStep{StepKind::Yield, p, qstd::nullopt}; };
+    auto fin = [](R r) noexcept { return BreakStep{StepKind::Done, qstd::nullopt, r}; };
+    const auto* mem = arenas_.memories.get_idx(mem_idx);
+    if (mem == nullptr) return fin(qstd::Unexpected{SyscallError{StateError::PeerDead}});
+    const u32 page = mpage.raw;
+    const u64 gran = granule_bytes(config_.granule);
+    if (const auto* um = phase.get_if<BreakUnmap>()) {
+      TouchedSpaces touched = um->touched;
+      if (um->cursor) {
+        if (const auto* m = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(*um->cursor))) {
+          const auto& mb = m->backing.template get<MapBackingMemory>();
+          const u32 n = static_cast<u32>(m->va_range.len() / gran);
+          if (page >= mb.page_offset.raw && page < mb.page_offset.raw + n) {
+            if (const auto* reg = arenas_.regions.get_idx(m->region)) {
+              const SlotIdx<DomainTag> space = reg->owner.idx;
+              if (auto t2 = touched.inserting(space)) {
+                touched = *t2;
+                hw.unmap(space, Va{m->va_range.base.raw + static_cast<u64>(page - mb.page_offset.raw) * gran});
+              } else {
+                return yield(BreakFlush{touched, qstd::nullopt, false, um->cursor});
+              }
+            }
+          }
+        }
+        return yield(BreakUnmap{next_mapping_of(mem_idx, *um->cursor + 1u), touched});
+      }
+      if (!touched.empty()) return yield(BreakFlush{touched, qstd::nullopt, true, qstd::nullopt});
+      return yield(BreakCopy{});
+    }
+    if (const auto* fl = phase.get_if<BreakFlush>()) {
+      const FlushEpoch ep = fl->epoch ? FlushEpoch{*fl->epoch} : flush_touched(hw, fl->touched);
+      switch (hw.flush_status(ep)) {
+        case SyncStatus::Pending:
+          return BreakStep{StepKind::PendingHw, BreakPhase{BreakFlush{fl->touched, ep.raw, fl->then_copy, fl->then_cursor}},
+                           qstd::nullopt};
+        case SyncStatus::Failed:
+          // C++ deviation: the unmapped PTEs come back (Swift leaves the page unmapped).
+          reinstall_page(hw, mem_idx, page);
+          return fin(qstd::Unexpected{SyscallError{StateError::Busy}});
+        case SyncStatus::Done:
+          if (fl->then_copy) return yield(BreakCopy{});
+          return yield(BreakUnmap{fl->then_cursor, {}});
+      }
+    }
+    // Copy: the page's PTEs are unmapped and flushed.
+    auto* entry = mem_entry_mut(mem_idx, page);
+    if (entry == nullptr) return fin(R{});
+    if (!entry->cow || !entry->frame) {
+      // C++ deviation: the unmapped PTEs come back (Swift leaves the page unmapped, so its
+      // mappings fault for good).
+      const bool had_frame = entry->frame.has_value();
+      reinstall_page(hw, mem_idx, page);
+      if (!had_frame) return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
+      return fin(R{});
+    }
+    const SlotIdx<FrameTag> old_frame = *entry->frame;
+    auto new_frame = arenas_.frames.alloc();
+    if (!new_frame) {
+      reinstall_page(hw, mem_idx, page);  // C++ deviation, as above
+      return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
+    }
+    hw.copy(arenas_.frames.phys_of(old_frame), arenas_.frames.phys_of(*new_frame));
+    *entry = PageEntry{*new_frame, false};
+    // Each mapping page's map count moves to the copy (C++ bookkeeping), then the PTEs return.
+    for (auto c = next_mapping_of(mem_idx, 0); c; c = next_mapping_of(mem_idx, *c + 1u)) {
+      const auto* m = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(*c));
+      const auto& mb = m->backing.template get<MapBackingMemory>();
+      const u32 n = static_cast<u32>(m->va_range.len() / gran);
+      if (page < mb.page_offset.raw || page >= mb.page_offset.raw + n) continue;
+      arenas_.frames.dec_map_ref(old_frame, flush_done_fn(hw));
+      (void)arenas_.frames.inc_map_ref(*new_frame);
+    }
+    arenas_.frames.dec_sharer(old_frame, flush_done_fn(hw));
+    reinstall_page(hw, mem_idx, page);
+    return fin(R{});
+  }
 };
 
 }  // namespace quark::core

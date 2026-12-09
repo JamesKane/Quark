@@ -5032,4 +5032,218 @@ QTEST(ipc_badges_caps_signals_and_waitsets) {
   QEXPECT(ev3.key == 100u && ev3.flags == kEventFlagSourceDead);
 }
 
+// ---------------------------------------------------------------------------
+// StepMachinesTests (Swift a1f3ae4): the K-bounded step machines (ledger E).
+// ---------------------------------------------------------------------------
+namespace {
+KernelArenas& sm_arenas(Booted& b) { return const_cast<KernelArenas&>(b.k->arenas()); }
+SlotIdx<MemoryTag> sm_first_user_memory(Booted& b) {
+  for (u32 i = 0; i < b.k->arenas().memories.capacity(); ++i) {
+    const auto* m = b.k->arenas().memories.get_idx(*SlotIdx<MemoryTag>::from_raw(i));
+    if (m != nullptr && m->handle_refs > 0) return *SlotIdx<MemoryTag>::from_raw(i);
+  }
+  QEXPECT(false);
+  return *SlotIdx<MemoryTag>::from_raw(0);
+}
+// Swift's hand-built clone target: an empty page chunk and a record with no handle.
+SlotIdx<MemoryTag> sm_empty_memory(Booted& b, u32 pages) {
+  auto& a = sm_arenas(b);
+  auto chunk = a.page_chunks.alloc(PageChunkRecord{});
+  QEXPECT(chunk.has_value());
+  auto id = a.memories.alloc(MemoryRecord{
+      .owner = af_dom(b),
+      .page_count = *NonZeroU32::from_raw(pages),
+      .max_prot = PageProt::ReadWrite,
+      .coherence = CoherenceClass::Cached,
+      .pages_head = chunk->idx,
+  });
+  QEXPECT(id.has_value());
+  return id->idx;
+}
+u64 sm_map_rw(Booted& b, u64 mem, u32 pages) {
+  MapItem mi{};
+  mi.prot = u8(PageProt::ReadWrite); mi.backing = mem; mi.pages = pages; mi.va_page = ~u64{0};
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(mi.to_bytes()));
+  QEXPECT(b.sys(syscall::kRegionMap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> out{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(out));
+  return read_u64_le(Span<const u8>(out), 0x20);
+}
+template <usize N>
+Array<u8, N> sm_text(const char (&t)[N + 1]) {
+  Array<u8, N> out{};
+  for (usize i = 0; i < N; ++i) out[i] = u8(t[i]);
+  return out;
+}
+}  // namespace
+
+QTEST(mem_clone_cow_k_bounded_yield_and_pending_hw) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 src_h = b.sys(syscall::kMemCreate, {8u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 va_src = sm_map_rw(b, src_h, 8u);
+  const auto data = sm_text<10>("PAGE0-DATA");
+  QREQUIRE(b.hw.write_user(kRootDom, *UserPtr::from_raw(va_src), Span<const u8>(data)).has_value());
+  const auto src = sm_first_user_memory(b);
+  const auto dst = sm_empty_memory(b, 8u);
+  b.hw.enable_async_flushes();
+  b.k->start_mem_clone_op(src, dst);
+
+  u32 yields = 0;
+  bool saw_pending = false;
+  for (u32 guard = 0; guard < 1000u; ++guard) {
+    auto r = b.k->step_mem_op(b.hw, src, kWorkK);
+    if (r.kind == StepKind::Yield) {
+      ++yields;
+      QEXPECT(b.k->check_invariants().has_value());
+    } else if (r.kind == StepKind::PendingHw) {
+      const auto* c = r.state->get_if<MemOpClone>();
+      QREQUIRE(c != nullptr && c->phase.holds<CloneFlush>());
+      saw_pending = true;
+      QEXPECT(b.k->check_invariants().has_value());
+      b.hw.complete_flushes();
+    } else {
+      QREQUIRE(r.result->has_value());
+    }
+    if (!b.k->arenas().memories.get_idx(src)->op) break;
+  }
+  QEXPECT(yields >= 3u);
+  QEXPECT(saw_pending);
+  QEXPECT(!b.k->arenas().memories.get_idx(dst)->building);
+  QEXPECT(b.hw.lookup_mapping(kRootDom, va_src)->prot == PageProt::ReadOnly);
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+}
+
+QTEST(mem_break_cow_k_bounded_step_machine) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 src_h = b.sys(syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 va_src = sm_map_rw(b, src_h, 1u);
+  const auto before = sm_text<12>("BEFORE-BREAK");
+  QREQUIRE(b.hw.write_user(kRootDom, *UserPtr::from_raw(va_src), Span<const u8>(before)).has_value());
+  (void)b.sys(syscall::kMemCloneCow, {src_h, 0xFFu, 0, 0, 0, 0});
+  const auto src = sm_first_user_memory(b);
+  b.hw.enable_async_flushes();
+  b.k->start_mem_break_op(src, MemPage{0});
+  bool saw_pending = false;
+  for (u32 guard = 0; guard < 1000u; ++guard) {
+    auto r = b.k->step_mem_op(b.hw, src, 2u);
+    if (r.kind == StepKind::Yield) {
+      QEXPECT(b.k->check_invariants().has_value());
+    } else if (r.kind == StepKind::PendingHw) {
+      const auto* bk = r.state->get_if<MemOpBreak>();
+      QREQUIRE(bk != nullptr && bk->phase.holds<BreakFlush>());
+      saw_pending = true;
+      QEXPECT(b.k->check_invariants().has_value());
+      b.hw.complete_flushes();
+    } else {
+      QREQUIRE(r.result->has_value());
+      break;
+    }
+  }
+  QEXPECT(saw_pending);
+  QEXPECT(b.hw.lookup_mapping(kRootDom, va_src)->prot == PageProt::ReadWrite);
+  Array<u8, 12> got{};
+  QEXPECT(b.hw.read_user(kRootDom, *UserPtr::from_raw(va_src), Span<u8>(got)).has_value() && got == before);
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+}
+
+QTEST(region_install_and_rollback_k_bounded_step_machine) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  (void)b.sys(syscall::kMemCreate, {6u, u64(PageProt::ReadWrite), 0, 0, 0, 0});
+  const auto mem = sm_first_user_memory(b);
+  const auto root_reg = *SlotIdx<RegionTag>::from_raw(0);
+  const u64 va_base = b.cfg.user.base.raw + 0x10'0000u;
+  auto& a = sm_arenas(b);
+  // Swift builds the mapping by hand; C++ also counts it on the memory and its frames.
+  auto map_id = a.mappings.alloc(MappingRecord{
+      .region = root_reg,
+      .va_range = *VaRange::create(Va{va_base}, 6u * 4096u),
+      .link = RangeLink::empty(),
+      .backing = MapBackingMemory{mem, MemPage{0}},
+      .prot = PageProt::ReadWrite,
+      .max_ceiling = ProtSet::all(),
+  });
+  QREQUIRE(map_id.has_value());
+  a.memories.get_idx_mut(mem)->map_refs = 1u;
+  for (u32 p = 0; p < 6u; ++p) {
+    PageEntry e{};
+    const auto* mr = a.memories.get_idx(mem);
+    const auto* ch = a.page_chunks.get_idx(*mr->pages_head);
+    e = ch->entries[p];
+    (void)a.frames.inc_map_ref(*e.frame);
+  }
+  KernelRangeStore rstore{&a, b.cfg.granule};
+  range_insert_entry(rstore, root_reg, RangeEntryMapping{map_id->idx});
+  QREQUIRE(b.k->check_invariants().has_value());
+
+  b.k->start_region_install_op(root_reg, *b.k->current_thread(CpuId::boot()), map_id->idx);
+  b.hw.fail_map_after = 3u;
+  bool saw_rollback = false;
+  Status final_status = Status::Ok;
+  for (u32 guard = 0; guard < 1000u; ++guard) {
+    auto r = b.k->step_region_op(b.hw, root_reg, 2u);
+    if (r.kind == StepKind::Yield) {
+      if (r.state->holds<RegionRollBack>()) saw_rollback = true;
+      QEXPECT(b.k->check_invariants().has_value());
+    } else if (r.kind == StepKind::Done) {
+      final_status = r.result->status;
+      break;
+    }
+  }
+  QEXPECT(saw_rollback);
+  QEXPECT(final_status == Status::NoMemory);
+  QEXPECT(!b.k->arenas().regions.get_idx(root_reg)->op.has_value());
+  for (u64 p = 0; p < 6u; ++p) QEXPECT(!b.hw.lookup_mapping(kRootDom, va_base + p * 4096u).has_value());
+  QEXPECT(b.k->arenas().memories.get_idx(mem)->map_refs == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// Swift `stepCloneUnit`: a loaned page is skipped while sharing and copied in the copy phase.
+QTEST(a_clone_op_copies_a_loaned_page) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 h = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 st = b.sys(syscall::kHwMint, {b.h.lease_hold.raw(), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  QREQUIRE(status_of(b.sys(syscall::kDmaAttach, {st, h, 0u, 0x100u, 1u, 0u})) == Status::Ok);
+  const auto src = sm_first_user_memory(b);
+  const auto dst = sm_empty_memory(b, 2u);
+  b.k->start_mem_clone_op(src, dst);
+  for (u32 guard = 0; guard < 100u; ++guard) {
+    auto r = b.k->step_mem_op(b.hw, src, kWorkK);
+    if (r.kind == StepKind::Done) { QEXPECT(r.result->has_value()); break; }
+  }
+  const auto& a = b.k->arenas();
+  const auto* sch = a.page_chunks.get_idx(*a.memories.get_idx(src)->pages_head);
+  const auto* dch = a.page_chunks.get_idx(*a.memories.get_idx(dst)->pages_head);
+  QEXPECT(!sch->entries[0].cow && !dch->entries[0].cow && sch->entries[0].frame != dch->entries[0].frame);
+  QEXPECT(sch->entries[1].cow && dch->entries[1].cow && sch->entries[1].frame == dch->entries[1].frame);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): a break that finds the page not CoW (or no
+// free frame) re-installs the PTEs its unmap phase removed. Swift leaves the page unmapped, so
+// every mapping of it faults for good.
+QTEST(a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 h = b.sys(syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 va = sm_map_rw(b, h, 1u);
+  const auto mem = sm_first_user_memory(b);
+  b.k->start_mem_break_op(mem, MemPage{0});
+  for (u32 guard = 0; guard < 20u; ++guard) {
+    if (b.k->step_mem_op(b.hw, mem, kWorkK).kind == StepKind::Done) break;
+  }
+  QEXPECT(b.hw.lookup_mapping(kRootDom, va).has_value() &&
+          b.hw.lookup_mapping(kRootDom, va)->prot == PageProt::ReadWrite);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")
