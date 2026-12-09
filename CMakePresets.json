@@ -60,12 +60,17 @@
     {
       "name": "arm64",
       "inherits": "bare-metal-base",
-      "cacheVariables": { "QUARK_ARCH": "arm64" }
+      "cacheVariables": { "QUARK_ARCH": "arm64", "QUARK_OPT_PROFILE": "size" }
     },
     {
       "name": "arm64-release",
       "inherits": "arm64",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "arm64-speed",
+      "inherits": "arm64",
+      "cacheVariables": { "QUARK_OPT_PROFILE": "speed" }
     },
     {
       "name": "rv64",
@@ -86,6 +91,7 @@
     { "name": "amd64-release", "configurePreset": "amd64-release" },
     { "name": "arm64", "configurePreset": "arm64" },
     { "name": "arm64-release", "configurePreset": "arm64-release" },
+    { "name": "arm64-speed", "configurePreset": "arm64-speed" },
     { "name": "rv64", "configurePreset": "rv64" },
     { "name": "rv64-release", "configurePreset": "rv64-release" }
   ],
@@ -97,6 +103,7 @@
     { "name": "amd64-release", "configurePreset": "amd64-release", "output": { "outputOnFailure": true } },
     { "name": "arm64", "configurePreset": "arm64", "output": { "outputOnFailure": true } },
     { "name": "arm64-release", "configurePreset": "arm64-release", "output": { "outputOnFailure": true } },
+    { "name": "arm64-speed", "configurePreset": "arm64-speed", "output": { "outputOnFailure": true } },
     { "name": "rv64", "configurePreset": "rv64", "output": { "outputOnFailure": true } },
     { "name": "rv64-release", "configurePreset": "rv64-release", "output": { "outputOnFailure": true } }
   ]
