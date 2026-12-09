@@ -94,8 +94,39 @@ class Kernel : protected KernelInvariantsBase {
   // -------------------------------------------------------------------------
   // Syscall Dispatcher
   // -------------------------------------------------------------------------
+  // DomainPolicy enforcement around one syscall: `DenyAndKill` rules (flagged by policy_denies)
+  // and `bad_handle == Kill` (any BAD_HANDLE syscall or batch-item status) tear down the
+  // calling domain once the call has completed. `bad_handle` uses the policy in force when the
+  // call started.
   template <HwDevice H>
   void handle_syscall(H& hw, CpuId cpu, u32 number, const qstd::Array<u64, 6>& args) noexcept {
+    policy_kill_.reset();
+    bad_handle_seen_ = false;
+    qstd::Optional<SlotIdx<DomainTag>> caller{};
+    bool kill_on_bad_handle = false;
+    if (auto cur = current_[cpu.index()]) {
+      if (auto t = arenas_.threads.get(*cur)) {
+        caller = (*t)->domain.idx;
+        if (const auto* d = arenas_.domains.get_idx((*t)->domain.idx)) {
+          kill_on_bad_handle = d->policy.bad_handle == BadHandleAction::Kill;
+        }
+      }
+    }
+
+    dispatch_syscall(hw, cpu, number, args);
+
+    if (caller && bad_handle_seen_ && kill_on_bad_handle) {
+      begin_domain_teardown(hw, *caller);
+    }
+    if (policy_kill_) {
+      begin_domain_teardown(hw, *policy_kill_);
+    }
+    policy_kill_.reset();
+    bad_handle_seen_ = false;
+  }
+
+  template <HwDevice H>
+  void dispatch_syscall(H& hw, CpuId cpu, u32 number, const qstd::Array<u64, 6>& args) noexcept {
     auto cur_opt = current_[cpu.index()];
     if (!cur_opt) return;
     const GenId<ThreadTag> tid = *cur_opt;
@@ -104,6 +135,7 @@ class Kernel : protected KernelInvariantsBase {
     const GenId<DomainTag> dom = (*t_res)->domain;
 
     auto set_comp = [&](Completion c) noexcept {
+      note_status(c.status);
       if (auto* t = arenas_.threads.get_idx_mut(tid.idx)) {
         t->last_completion = c;
       }

@@ -503,6 +503,150 @@ QTEST(fault_resolve_emulate_return_writes_registers) {
 }
 
 // ---------------------------------------------------------------------------
+// 4c. DomainPolicy enforcement: DenyAndKill and bad_handle = Kill tear down the *calling*
+//     domain after the syscall; Deny / ReturnError / REVOKED handles do not.
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr u64 kForgedHandle = (7ull << 32u) | 500u;  // never allocated -> BAD_HANDLE
+
+struct PolicyChild {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  Optional<Kernel> k{};
+  BootHandles h{};
+  SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  Optional<SlotIdx<DomainTag>> child{};
+  u64 child_dom_h{0};
+
+  // Boots, creates a child domain with `pol`, and leaves a high-priority child thread running.
+  bool start(DomainPolicyWire pol) {
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!booted.has_value()) return false;
+    k = Optional<Kernel>{move(booted->kernel)};
+    h = booted->handles;
+    install_scratch_pages(hw, root_dom);
+    if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes())) return false;
+    auto dc = invoke_syscall(*k, hw, syscall::kDomainCreate, {4u, 16u, kScratchVa, 0, 0, 0});
+    if (!dc || dc->comp.status != Status::Ok) return false;
+    child_dom_h = dc->comp.r0;
+    auto sc = make_sched_with_prio(*k, hw, h.root_sched, 70u);
+    if (!sc) return false;
+    const u64 pc = cfg.user.base.raw + 0x20000u;
+    const u64 sp = cfg.user.base.raw + 0x30000u;
+    auto tc = invoke_syscall(*k, hw, syscall::kThreadCreate, {child_dom_h, pc, sp, 0u, 0, 0});
+    if (!tc || tc->comp.status != Status::Ok) return false;
+    auto ts = invoke_syscall(*k, hw, syscall::kThreadStart, {tc->comp.r0, *sc, 0u, 0, 0, 0});
+    if (!ts || ts->comp.status != Status::Ok) return false;
+    auto cur = k->current_thread(CpuId::boot());
+    if (!cur || *cur == h.root_thread) return false;
+    auto t = k->arenas().threads.get(*cur);
+    if (!t) return false;
+    child = (*t)->domain.idx;
+    install_scratch_pages(hw, *child);
+    return true;
+  }
+  // Issues a syscall from the running child thread without requiring it to survive.
+  void child_syscall(u32 num, Array<u64, 6> args) {
+    (void)sim_entry(*k, hw, CpuId::boot(), EntrySyscall{num, args});
+  }
+  bool child_alive() const {
+    const auto* d = k->arenas().domains.get_idx(*child);
+    return d != nullptr && d->phase == DomainPhase::Alive;
+  }
+  bool root_alive() const {
+    const auto* d = k->arenas().domains.get_idx(root_dom);
+    return d != nullptr && d->phase == DomainPhase::Alive;
+  }
+  bool running_child() const {
+    auto cur = k->current_thread(CpuId::boot());
+    return cur.has_value() && *cur != h.root_thread;
+  }
+};
+
+DomainPolicyWire policy_with(PolicyRule spawn, BadHandleAction bad) {
+  DomainPolicyWire p{};
+  p.spawn_domain = static_cast<u8>(spawn);
+  p.bad_handle = static_cast<u8>(bad);
+  return p;
+}
+
+}  // namespace
+
+QTEST(policy_deny_and_kill_tears_down_caller) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::DenyAndKill, BadHandleAction::ReturnError)));
+  c.child_syscall(syscall::kDomainCreate, {1u, 1u, 0u, 0, 0, 0});
+  QEXPECT(!c.child_alive());
+  QEXPECT(c.root_alive());
+  QEXPECT(!c.running_child());
+  QREQUIRE(c.k->check_invariants().has_value());
+  // Teardown completes and the root keeps running
+  QREQUIRE(invoke_syscall(*c.k, c.hw, syscall::kTimeNow).has_value());
+  QEXPECT(c.k->current_thread(CpuId::boot()) == c.h.root_thread);
+}
+
+QTEST(policy_deny_only_returns_policy_denied) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Deny, BadHandleAction::ReturnError)));
+  auto r = invoke_syscall(*c.k, c.hw, syscall::kDomainCreate, {1u, 1u, 0u, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::PolicyDenied);
+  QEXPECT(c.child_alive());
+  QEXPECT(c.running_child());
+}
+
+QTEST(bad_handle_kill_on_forged_handle) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::Kill)));
+  // A valid call first: Kill must not fire on success
+  auto ok = invoke_syscall(*c.k, c.hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ok.has_value() && ok->comp.status == Status::Ok);
+  QEXPECT(c.child_alive());
+  c.child_syscall(syscall::kCapInfo, {kForgedHandle, 0, 0, 0, 0, 0});
+  QEXPECT(!c.child_alive());
+  QEXPECT(c.root_alive());
+  QREQUIRE(c.k->check_invariants().has_value());
+}
+
+QTEST(bad_handle_kill_on_batch_item) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::Kill)));
+  CloseItem item{};
+  item.h = kForgedHandle;
+  QREQUIRE(c.hw.write_user(*c.child, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+  c.child_syscall(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});  // syscall Ok, item BAD_HANDLE
+  QEXPECT(!c.child_alive());
+  QREQUIRE(c.k->check_invariants().has_value());
+}
+
+QTEST(bad_handle_kill_ignores_revoked_and_return_error_survives) {
+  {
+    PolicyChild c{};
+    QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::Kill)));
+    auto ep = invoke_syscall(*c.k, c.hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+    QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+    CloseItem item{};
+    item.h = ep->comp.r0;
+    QREQUIRE(c.hw.write_user(*c.child, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+    QREQUIRE(invoke_syscall(*c.k, c.hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+    auto stale = invoke_syscall(*c.k, c.hw, syscall::kCapInfo, {ep->comp.r0, 0, 0, 0, 0, 0});
+    QREQUIRE(stale.has_value());
+    QEXPECT(stale->comp.status == Status::Revoked);  // stale, not forged
+    QEXPECT(c.child_alive());
+  }
+  {
+    PolicyChild c{};
+    QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+    auto r = invoke_syscall(*c.k, c.hw, syscall::kCapInfo, {kForgedHandle, 0, 0, 0, 0, 0});
+    QREQUIRE(r.has_value());
+    QEXPECT(r->comp.status == Status::BadHandle);
+    QEXPECT(c.child_alive());
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 5. Rights matrix for Slice 5 syscalls
 // ---------------------------------------------------------------------------
 QTEST(lifecycle_rights_matrix) {

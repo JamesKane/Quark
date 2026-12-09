@@ -207,7 +207,7 @@ class KernelMemBase : protected KernelStateBase {
         return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
       }
       const auto* d = arenas_.domains.get_idx(dom.idx);
-      if (d == nullptr || d->policy.exec_mint != PolicyRule::Allow) {
+      if (d == nullptr || policy_denies(dom.idx, d->policy.exec_mint)) {
         return qstd::Unexpected{SyscallError{PolicyError::Denied}};
       }
     }
@@ -778,7 +778,7 @@ class KernelMemBase : protected KernelStateBase {
                     ++done;
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 write_u64_le(buf, 0x20, mapped_va);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st != Status::Ok) break;
@@ -802,7 +802,7 @@ class KernelMemBase : protected KernelStateBase {
                   auto ures = sys_region_unmap_one(hw, dom, r.region, ui.va, ui.pages);
                   st = ures ? Status::Ok : ures.error().status();
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }
@@ -825,7 +825,7 @@ class KernelMemBase : protected KernelStateBase {
                   auto pres = sys_region_protect_one(hw, dom, r.region, pi.va, pi.pages, pi.prot);
                   st = pres ? Status::Ok : pres.error().status();
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }

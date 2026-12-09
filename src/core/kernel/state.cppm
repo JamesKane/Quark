@@ -485,6 +485,28 @@ class KernelStateBase {
     return RegionRights(RegionRight::MapRo);
   }
 
+  /// Evaluates a `DomainPolicy` rule of the caller's own domain. Returns true when the operation
+  /// is denied. `DenyAndKill` also schedules that domain for teardown once the syscall completes
+  /// (the caller still observes `POLICY_DENIED`). Every call site passes the *caller's* domain,
+  /// so a rule can never be used to kill a different domain.
+  bool policy_denies(SlotIdx<DomainTag> caller, PolicyRule rule) noexcept {
+    if (rule == PolicyRule::Allow) return false;
+    if (rule == PolicyRule::DenyAndKill) policy_kill_ = caller;
+    return true;
+  }
+
+  /// Records a syscall or batch-item status for `DomainPolicy.bad_handle` enforcement. Only
+  /// `BAD_HANDLE` (a handle that was never valid) counts; `REVOKED` (stale) does not.
+  void note_status(Status st) noexcept {
+    if (st == Status::BadHandle) bad_handle_seen_ = true;
+  }
+
+  /// Writes a batch item's status word and records it for `bad_handle` enforcement.
+  void write_item_status(qstd::Span<u8> buf, usize off, Status st) noexcept {
+    write_u32_le(buf, off, static_cast<u32>(st));
+    note_status(st);
+  }
+
   /// Flush-completion predicate for `FrameTable::dec_*`: only a `Done` epoch lets a frame
   /// with a recorded `pending_flush` go straight back to the free list.
   template <HwDevice H>
@@ -707,6 +729,9 @@ class KernelStateBase {
   Instant now_{Instant::zero()};
   qstd::Optional<u8> halted_{};
   u32 dying_domains_{0};
+  // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
+  qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};
+  bool bad_handle_seen_{false};
   u32 draining_loans_{0};
   u32 failed_loans_{0};
   usize failed_loan_cursor_{0};

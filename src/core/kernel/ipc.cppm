@@ -1026,7 +1026,7 @@ class KernelIpcBase : protected KernelMemBase {
                   auto rr = sys_ipc_reply_one(hw, dom, ri.token, ri.msg);
                   st = rr ? Status::Ok : rr.error().status();
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }
@@ -1111,7 +1111,7 @@ class KernelIpcBase : protected KernelMemBase {
                     notify_source_event(hw, WaitSourceSignal{sres->id}, ri.bits);
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }
@@ -1241,7 +1241,7 @@ class KernelIpcBase : protected KernelMemBase {
                     }
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }
@@ -1269,7 +1269,7 @@ class KernelIpcBase : protected KernelMemBase {
                     st = Status::Invalid;
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }

@@ -515,7 +515,7 @@ class KernelHwBase : protected KernelIpcBase {
         qstd::Overloaded{
             [&](const req::LeaseMint& r) noexcept {
               const auto* d = arenas_.domains.get_idx(dom.idx);
-              if (d == nullptr || d->policy.hardware_lease != PolicyRule::Allow) {
+              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease)) {
                 err(PolicyError::Denied); return;
               }
               auto pres = resolve_lease(dom.idx, r.parent, LeaseRights(LeaseRight::MintChild));
@@ -758,7 +758,7 @@ class KernelHwBase : protected KernelIpcBase {
 
             [&](const req::PartMint& r) noexcept {
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
-              if (dom_rec == nullptr || dom_rec->policy.hardware_lease != PolicyRule::Allow) {
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
                 err(PolicyError::Denied); return;
               }
               auto lres = resolve_lease(
@@ -854,7 +854,7 @@ class KernelHwBase : protected KernelIpcBase {
 
             [&](const req::HwMintReq& r) noexcept {
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
-              if (dom_rec == nullptr || dom_rec->policy.hardware_lease != PolicyRule::Allow) {
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
                 err(PolicyError::Denied); return;
               }
               const u64 gran = granule_bytes(config_.granule);
@@ -1364,7 +1364,7 @@ class KernelHwBase : protected KernelIpcBase {
                     }
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }

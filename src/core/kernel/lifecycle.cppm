@@ -789,7 +789,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   auto cr = sys_cap_close_one(hw, dom.idx, item->get<ItemClose>().h);
                   st = cr ? Status::Ok : cr.error().status();
                 }
-                write_u32_le(buf, 0, static_cast<u32>(st));
+                write_item_status(buf, 0, st);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st == Status::Ok) ++done;
               }
@@ -826,7 +826,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                     ++done;
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 write_u64_le(buf, 0x10, new_h);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st != Status::Ok) break;
@@ -865,7 +865,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                     ++done;
                   }
                 }
-                write_u32_le(buf, 0x00, static_cast<u32>(st));
+                write_item_status(buf, 0x00, st);
                 write_u64_le(buf, 0x10, new_h);
                 (void)hw.write_user(dom.idx, *ptr, buf);
                 if (st != Status::Ok) break;
@@ -914,7 +914,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::DomainCreate& r) noexcept {
               const auto* parent = arenas_.domains.get_idx(dom.idx);
               if (parent == nullptr) { err(StateError::PeerDead); return; }
-              if (parent->policy.spawn_domain != PolicyRule::Allow) {
+              if (policy_denies(dom.idx, parent->policy.spawn_domain)) {
                 err(PolicyError::Denied); return;
               }
               DomainPolicy child_pol = parent->policy;
