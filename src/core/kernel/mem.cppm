@@ -123,8 +123,18 @@ class KernelMemBase : protected KernelStateBase {
   template <HwDevice H>
   void release_memory_if_unreferenced(
       const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
-    auto* m = arenas_.memories.get_idx_mut(mem_idx);
+    const auto* m = arenas_.memories.get_idx(mem_idx);
     if (m == nullptr || m->handle_refs > 0 || m->map_refs > 0 || m->dma_loans > 0) return;
+    free_memory_record(hw, mem_idx);
+  }
+
+  /// Frees a memory's frames, chunks and record and refunds its owner (Swift `freeMemoryFrames`
+  /// + release + refunds). The caller has checked it is unreferenced, or that its remaining
+  /// handles are revoked (domain teardown).
+  template <HwDevice H>
+  void free_memory_record(const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
+    auto* m = arenas_.memories.get_idx_mut(mem_idx);
+    if (m == nullptr) return;
     const SlotIdx<DomainTag> owner = m->owner;
     const u32 pages = m->page_count.raw();
     auto cur = m->pages_head;
@@ -142,6 +152,7 @@ class KernelMemBase : protected KernelStateBase {
       arenas_.page_chunks.release(cid);
       cur = next;
     }
+    unlink_owned(arenas_.memories, &OwnedHeads::memories, owner, mem_idx);
     arenas_.memories.release(mem_idx);
     refund_frames(owner, pages);
     refund_objects(owner, 1u);
@@ -260,8 +271,10 @@ class KernelMemBase : protected KernelStateBase {
       rollback_chunks();
       return qstd::Unexpected{SyscallError{mid.error()}};
     }
+    link_owned(arenas_.memories, &OwnedHeads::memories, owner_dom.idx, mid->idx);
     auto h = cap_insert(dom.idx, MemoryCap{*mid, memory_rights_for(prot)});
     if (!h) {
+      unlink_owned(arenas_.memories, &OwnedHeads::memories, owner_dom.idx, mid->idx);
       arenas_.memories.release(mid->idx);
       rollback_chunks();
       return qstd::Unexpected{h.error()};
@@ -357,8 +370,10 @@ class KernelMemBase : protected KernelStateBase {
         .dma_loans = 0,
     });
     if (!dst) { free_chunks(); return fail(SyscallError{dst.error()}); }
+    link_owned(arenas_.memories, &OwnedHeads::memories, owner_dom.idx, dst->idx);
     auto undo = [&]() noexcept -> qstd::Expected<HandleId, SyscallError> {
       free_chunks();
+      unlink_owned(arenas_.memories, &OwnedHeads::memories, owner_dom.idx, dst->idx);
       arenas_.memories.release(dst->idx);
       return fail(SyscallError{ResourceError::ArenaExhausted});
     };

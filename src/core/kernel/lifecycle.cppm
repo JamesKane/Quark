@@ -78,6 +78,7 @@ class KernelLifecycleBase : protected KernelHwBase {
       }
     }
     auto cur = arenas_.endpoints.get_idx(ep_idx)->queue_head;
+    unlink_owned(arenas_.endpoints, &OwnedHeads::endpoints, owner, ep_idx);
     arenas_.endpoints.release(ep_idx);
     refund_objects(owner, 1u);
     while (cur) {
@@ -121,6 +122,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (auto sid = arenas_.signals.gen_id(sig_idx)) {
       notify_source_dead(hw, WaitSource{WaitSourceSignal{*sid}});
     }
+    unlink_owned(arenas_.signals, &OwnedHeads::signals, owner, sig_idx);
     arenas_.signals.release(sig_idx);
     refund_objects(owner, 1u);
   }
@@ -151,6 +153,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                            : qstd::nullopt) {
       remove_registration(ws_idx, *head);
     }
+    unlink_owned(arenas_.waitsets, &OwnedHeads::waitsets, owner, ws_idx);
     arenas_.waitsets.release(ws_idx);
     refund_objects(owner, 1u);
   }
@@ -185,6 +188,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     const auto* s = arenas_.scheds.get_idx(sched_idx);
     if (s == nullptr || s->retired) return;
     const SlotIdx<DomainTag> owner = s->owner.idx;
+    unlink_owned(arenas_.scheds, &OwnedHeads::scheds, owner, sched_idx);
     arenas_.scheds.revoke_handles(sched_idx);
     // Throttled threads are released to run (they are unbound below, so they park).
     release_throttled_unconditionally(sched_idx);
@@ -310,214 +314,225 @@ class KernelLifecycleBase : protected KernelHwBase {
     }
     hw.thread_discard(tidx);
     if (const auto* tr = arenas_.threads.get_idx(tidx)) release_thread_fault_slots(*tr);
+    unlink_owned(arenas_.threads, &OwnedHeads::threads, owner_idx, tidx);
     arenas_.threads.release(tidx);
     refund_objects(owner_idx, kThreadObjects);
   }
 
-  static constexpr u32 kTeardownBudgetPerEntry = 64u;
+  static constexpr u32 kTeardownK = 8u;  // Swift `teardownK`: units per dying domain per entry
 
   template <HwDevice H>
   void begin_domain_teardown(H& hw, SlotIdx<DomainTag> dom_idx) noexcept {
     auto* d_ptr = arenas_.domains.get_idx_mut(dom_idx);
     if (d_ptr == nullptr || d_ptr->phase != DomainPhase::Alive) return;
     d_ptr->phase = DomainPhase::Dying;
+    d_ptr->teardown = TeardownStep{};
     ++dying_domains_;
+    dy_push(dom_idx);
     if (auto did = arenas_.domains.gen_id(dom_idx)) {
       notify_source_dead(hw, WaitSource{WaitSourceDomain{*did}});
     }
     arenas_.domains.revoke_handles(dom_idx);
   }
 
+  /// Swift `orphanOrReapOwnedMemory`: a memory with no mappings and no live loans goes with the
+  /// domain (handles to it were revoked); otherwise it moves to the immediate parent, and the
+  /// dying domain sheds its charge.
   template <HwDevice H>
   void orphan_or_reap_owned_memory(
       const H& hw, SlotIdx<DomainTag> dying_dom, SlotIdx<MemoryTag> mid) noexcept {
     const auto* m = arenas_.memories.get_idx(mid);
     if (m == nullptr) return;
     arenas_.memories.revoke_handles(mid);
-    if (m->handle_refs == 0 && m->map_refs == 0 && m->dma_loans == 0) {
-      release_memory_if_unreferenced(hw, mid);
+    if (m->map_refs == 0 && m->dma_loans == 0) {
+      free_memory_record(hw, mid);
       return;
     }
-    // Another domain or DMA loan still holds a reference: hand ownership up the ancestor chain
-    // (walking through any already-Dead parents) and shed quota.
     const u32 pages = m->page_count.raw();
-    SlotIdx<DomainTag> cur_dom = dying_dom;
-    while (true) {
-      qstd::Optional<SlotIdx<DomainTag>> parent_idx{};
-      if (const auto* d = arenas_.domains.get_idx(cur_dom)) parent_idx = d->parent;
-      if (!parent_idx) break;
-      const auto* parent_dom = arenas_.domains.get_idx(*parent_idx);
-      if (parent_dom == nullptr) break;
-      if (auto* mm = arenas_.memories.get_idx_mut(mid)) {
-        mm->owner = *parent_idx;
-      }
-      if (auto* dm = arenas_.domains.get_idx_mut(cur_dom)) {
-        if (auto qf = dm->budget.frames.shed(FrameCount{pages})) dm->budget.frames = *qf;
-        if (auto qo = dm->budget.objects.shed(ObjectCount{1u})) dm->budget.objects = *qo;
-      }
-      if (parent_dom->phase != DomainPhase::Dead) break;
-      cur_dom = *parent_idx;
+    unlink_owned(arenas_.memories, &OwnedHeads::memories, dying_dom, mid);
+    qstd::Optional<SlotIdx<DomainTag>> parent{};
+    if (const auto* d = arenas_.domains.get_idx(dying_dom)) parent = d->parent;
+    if (!parent) return;
+    if (auto* mm = arenas_.memories.get_idx_mut(mid)) mm->owner = *parent;
+    link_owned(arenas_.memories, &OwnedHeads::memories, *parent, mid);
+    if (auto* dm = arenas_.domains.get_idx_mut(dying_dom)) {
+      if (auto qf = dm->budget.frames.shed(FrameCount{pages})) dm->budget.frames = *qf;
+      if (auto qo = dm->budget.objects.shed(ObjectCount{1u})) dm->budget.objects = *qo;
     }
   }
 
+  /// Swift `advanceDyingDomains`: each dying domain, newest first, takes `teardownK` units.
   template <HwDevice H>
   void advance_dying_domains(H& hw) noexcept {
-    if (dying_domains_ == 0) return;
-    u32 budget = kTeardownBudgetPerEntry;
-    while (budget > 0 && dying_domains_ > 0) {
-      bool progress = false;
-      for (usize i = 0; i < arenas_.domains.high_water() && budget > 0; ++i) {
-        auto didx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(i));
-        if (const auto* d = arenas_.domains.get_idx(didx);
-            d != nullptr && d->phase == DomainPhase::Dying) {
-          step_domain_teardown(hw, didx, budget);
-          progress = true;
-        }
+    auto cur = dy_head_;
+    usize seen = 0;
+    while (cur) {
+      const SlotIdx<DomainTag> idx = *cur;
+      qstd::Optional<SlotIdx<DomainTag>> next{};
+      bool dying = false;
+      if (const auto* d = arenas_.domains.get_idx(idx)) {
+        next = d->dy_link.next;
+        dying = d->phase == DomainPhase::Dying;
       }
-      if (!progress) break;
+      if (dying) {
+        step_domain_teardown(hw, idx, kTeardownK);
+      } else {
+        dy_unlink(idx);
+      }
+      ++seen;
+      if (seen > arenas_.domains.high_water()) break;
+      cur.reset();
+      if (next) {
+        if (const auto* n = arenas_.domains.get_idx(*next); n != nullptr && n->dy_on) cur = next;
+      }
     }
   }
 
+  /// Swift `stepDomainTeardown`: up to `budget` units of a dying domain's teardown, resuming at
+  /// its recorded step. Threads, endpoints, signals, waitsets, contexts and memories go newest
+  /// first from the domain's owned lists; the cap table drains one capability per unit.
   template <HwDevice H>
-  void step_domain_teardown(H& hw, SlotIdx<DomainTag> dom_idx, u32& budget) noexcept {
-    auto* d_ptr = arenas_.domains.get_idx_mut(dom_idx);
-    if (d_ptr == nullptr || d_ptr->phase != DomainPhase::Dying || budget == 0) return;
-
-    // 1. Reap threads owned by this domain (bounded by budget)
-    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
-      if (budget == 0) return;
-      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
-      if (const auto* t = arenas_.threads.get_idx(tidx); t != nullptr && t->domain.idx == dom_idx) {
-        kill_and_reap_thread(hw, tidx);
-        --budget;
-      }
-    }
-
-    // 2. Drain and release cap table chunks & dirs (generation-checked close actions, bounded)
+  void step_domain_teardown(H& hw, SlotIdx<DomainTag> dom_idx, u32 budget) noexcept {
+    const auto* d0 = arenas_.domains.get_idx(dom_idx);
+    if (d0 == nullptr || d0->phase != DomainPhase::Dying) return;
+    TeardownStep step = d0->teardown;
+    auto owned = [&]() noexcept -> OwnedHeads {
+      const auto* d = arenas_.domains.get_idx(dom_idx);
+      return d ? d->owned : OwnedHeads{};
+    };
     while (budget > 0) {
-      qstd::Optional<SlotIdx<CapChunkTag>> ch{};
-      if (const auto* d = arenas_.domains.get_idx(dom_idx)) ch = d->cap_table.head;
-      if (!ch) break;
-      const SlotIdx<CapChunkTag> cid = *ch;
-      qstd::Optional<SlotIdx<CapChunkTag>> next{};
-      qstd::Array<qstd::Optional<Capability>, kCapChunkSlots> caps_to_close{};
-      u32 closed_in_chunk = 0;
-      if (auto* chunk = arenas_.cap_chunks.get_idx_mut(cid)) {
-        next = chunk->next;
-        for (usize s = 0; s < kCapChunkSlots; ++s) {
-          if (const auto* lv = chunk->slots[s].get_if<CapSlotLive>()) {
-            caps_to_close[s] = lv->cap;
-            chunk->slots[s] = CapSlotRetired{};
-            ++closed_in_chunk;
-          } else if (const auto* rs = chunk->slots[s].get_if<CapSlotReserved>()) {
-            caps_to_close[s] = rs->cap;
-            chunk->slots[s] = CapSlotRetired{};
-            ++closed_in_chunk;
+      switch (step.kind) {
+        case TeardownStepKind::StopThreads:
+          if (auto t = owned().threads) {
+            kill_and_reap_thread(hw, *t);
+            --budget;
+          } else {
+            step = TeardownStep{TeardownStepKind::CloseEndpoints};
           }
+          break;
+        case TeardownStepKind::CloseEndpoints:
+          if (auto e = owned().endpoints) {
+            destroy_endpoint(hw, *e);
+            --budget;
+          } else {
+            qstd::Optional<SlotIdx<CapChunkTag>> head{};
+            if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
+              head = d->cap_table.head;
+              d->cap_table.free.reset();  // slots are retired from here on, never reused
+            }
+            step = TeardownStep{TeardownStepKind::DrainCapTable, head, 0u};
+          }
+          break;
+        case TeardownStepKind::DrainCapTable: {
+          if (!step.chunk) {
+            qstd::Optional<SlotIdx<CapDirTag>> dir{};
+            if (const auto* d = arenas_.domains.get_idx(dom_idx)) dir = d->cap_table.dirs;
+            if (dir) {
+              const auto* dr = arenas_.cap_dirs.get_idx(*dir);
+              const auto next = dr ? dr->next : qstd::nullopt;
+              arenas_.cap_dirs.release(*dir);
+              if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
+                d->cap_table.dirs = next;
+                d->cap_table.root.reset();
+              }
+              --budget;
+              break;
+            }
+            step = TeardownStep{TeardownStepKind::DestroyWaitables};
+            break;
+          }
+          const SlotIdx<CapChunkTag> cid = *step.chunk;
+          if (step.slot >= kCapChunkSlots) {
+            const auto* c = arenas_.cap_chunks.get_idx(cid);
+            const auto next = c ? c->next : qstd::nullopt;
+            arenas_.cap_chunks.release(cid);
+            if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
+              d->cap_table.head = next;
+              if (!next) d->cap_table.tail.reset();
+              if (d->cap_table.chunks > 0) --d->cap_table.chunks;
+            }
+            step = TeardownStep{TeardownStepKind::DrainCapTable, next, 0u};
+            break;
+          }
+          usize next_slot = step.slot;
+          qstd::Optional<Capability> found{};
+          if (auto* c = arenas_.cap_chunks.get_idx_mut(cid)) {
+            while (next_slot < kCapChunkSlots && !found) {
+              auto& sl = c->slots[next_slot];
+              ++next_slot;
+              if (const auto* lv = sl.get_if<CapSlotLive>()) {
+                found = lv->cap;
+                sl = CapSlotRetired{};
+              } else if (const auto* rs = sl.get_if<CapSlotReserved>()) {
+                found = rs->cap;
+                sl = CapSlotRetired{};
+              }
+            }
+          } else {
+            next_slot = kCapChunkSlots;
+          }
+          if (found) {
+            if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->live_caps > 0) --d->live_caps;
+            dec_cap_handle_ref(*found);
+            on_capability_closed(hw, *found);
+            --budget;
+          }
+          step = TeardownStep{TeardownStepKind::DrainCapTable, cid, static_cast<u16>(next_slot)};
+          break;
         }
-      }
-      if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
-        d->cap_table.head = next;
-        if (!next) d->cap_table.tail.reset();
-        d->cap_table.free.reset();
-        if (d->cap_table.chunks > 0) --d->cap_table.chunks;
-        d->live_caps = (d->live_caps >= closed_in_chunk) ? (d->live_caps - closed_in_chunk) : 0u;
-      }
-      arenas_.cap_chunks.release(cid);
-      for (usize s = 0; s < kCapChunkSlots; ++s) {
-        if (!caps_to_close[s]) continue;
-        const Capability cap = *caps_to_close[s];
-        dec_cap_handle_ref(cap);
-        on_capability_closed(hw, cap);
-      }
-      --budget;
-    }
-    if (budget == 0) return;
-
-    while (budget > 0) {
-      qstd::Optional<SlotIdx<CapDirTag>> dr{};
-      if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
-        d->cap_table.root.reset();
-        dr = d->cap_table.dirs;
-        if (dr) {
-          const auto next = arenas_.cap_dirs.get_idx(*dr)
-                                ? arenas_.cap_dirs.get_idx(*dr)->next
-                                : qstd::nullopt;
-          d->cap_table.dirs = next;
-        }
-      }
-      if (!dr) break;
-      arenas_.cap_dirs.release(*dr);
-      --budget;
-    }
-    if (budget == 0) return;
-
-    // 3. Destroy any remaining owned endpoints, signals, waitsets, scheds
-    for (usize i = 0; i < arenas_.endpoints.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ep = arenas_.endpoints.get_idx(idx); ep != nullptr && ep->owner.idx == dom_idx) {
-        destroy_endpoint(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.signals.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<SignalTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sg = arenas_.signals.get_idx(idx); sg != nullptr && sg->owner.idx == dom_idx) {
-        destroy_signal(hw, idx);
-        --budget;
+        case TeardownStepKind::DestroyWaitables:
+          if (auto sg = owned().signals) {
+            destroy_signal(hw, *sg);
+            --budget;
+          } else if (auto ws = owned().waitsets) {
+            destroy_waitset(hw, *ws);
+            --budget;
+          } else {
+            step = TeardownStep{TeardownStepKind::ReleaseSched};
+          }
+          break;
+        case TeardownStepKind::ReleaseSched:
+          if (auto sc = owned().scheds) {
+            destroy_sched(*sc);
+            --budget;
+          } else {
+            step = TeardownStep{TeardownStepKind::UnmapAddressSpace};
+          }
+          break;
+        case TeardownStepKind::UnmapAddressSpace:
+          if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->root_region) {
+            const SlotIdx<RegionTag> root_r = *d->root_region;
+            d->root_region.reset();
+            destroy_region_contents(hw, root_r);
+            arenas_.regions.release(root_r);
+          }
+          step = TeardownStep{TeardownStepKind::ReleaseMemory};
+          --budget;
+          break;
+        case TeardownStepKind::ReleaseMemory:
+          if (auto m = owned().memories) {
+            orphan_or_reap_owned_memory(hw, dom_idx, *m);
+            --budget;
+          } else {
+            step = TeardownStep{TeardownStepKind::RetireSpace};
+          }
+          break;
+        case TeardownStepKind::RetireSpace:
+          (void)hw.space_retire(dom_idx);
+          step = TeardownStep{TeardownStepKind::Finalize};
+          --budget;
+          break;
+        case TeardownStepKind::Finalize:
+          if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
+            d->phase = DomainPhase::Dead;
+            d->teardown = step;
+            if (dying_domains_ > 0) --dying_domains_;
+          }
+          try_reap_dead_domain(dom_idx);
+          return;
       }
     }
-    for (usize i = 0; i < arenas_.waitsets.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<WaitSetTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ws = arenas_.waitsets.get_idx(idx); ws != nullptr && ws->owner.idx == dom_idx) {
-        destroy_waitset(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sc = arenas_.scheds.get_idx(idx);
-          sc != nullptr && !sc->retired && sc->owner.idx == dom_idx) {
-        destroy_sched(idx);
-        --budget;
-      }
-    }
-    // A lease's objects (windows, lines, streams, traps, parts, loans) and the leases this
-    // domain minted are not torn down by owner: they go with their handles or their lease (Swift).
-
-    // 4. Unmap address space & release root region
-    if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->root_region) {
-      if (budget == 0) return;
-      const SlotIdx<RegionTag> root_r = *d->root_region;
-      destroy_region_contents(hw, root_r);
-      arenas_.regions.release(root_r);
-      d->root_region.reset();
-      --budget;
-    }
-
-    // 5. Reap or orphan owned memories to parent
-    for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
-      if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner == dom_idx) {
-        orphan_or_reap_owned_memory(hw, dom_idx, idx);
-        --budget;
-      }
-    }
-
-    // 6. Retire HW address space & mark Dead
-    if (budget == 0) return;
-    (void)hw.space_retire(dom_idx);
-    if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
-      d->phase = DomainPhase::Dead;
-      if (dying_domains_ > 0) --dying_domains_;
-    }
-    --budget;
-    try_reap_dead_domain(dom_idx);
+    if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->phase == DomainPhase::Dying) d->teardown = step;
   }
 
   void close_suspend_token(GenId<SuspendTag> id) noexcept {
@@ -858,6 +873,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     }
     hw.thread_discard(tid.idx);
     if (const auto* tr = arenas_.threads.get_idx(tid.idx)) release_thread_fault_slots(*tr);
+    if (owner_idx) unlink_owned(arenas_.threads, &OwnedHeads::threads, *owner_idx, tid.idx);
     arenas_.threads.release(tid.idx);
     if (owner_idx) {
       refund_objects(*owner_idx, kThreadObjects);
@@ -1260,11 +1276,13 @@ class KernelLifecycleBase : protected KernelHwBase {
                                                    : qstd::nullopt,
               });
               if (!sid) { refund_objects(dom.idx, 1u); err(sid.error()); return; }
+              link_owned(arenas_.scheds, &OwnedHeads::scheds, dom.idx, sid->idx);
               if (r.charge_parent) {
                 if (auto* pm = arenas_.scheds.get_idx_mut(sres->id.idx)) ++pm->charged_children;
               }
               auto h = cap_insert(dom.idx, SchedCap{*sid, SchedRights::all()});
               if (!h) {
+                unlink_owned(arenas_.scheds, &OwnedHeads::scheds, dom.idx, sid->idx);
                 free_sched_record(sid->idx);
                 refund_objects(dom.idx, 1u);
                 err(h.error());
@@ -1434,11 +1452,13 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (auto* target_d = arenas_.domains.get_idx_mut(dres->id.idx)) {
                 ++target_d->live_threads;
               }
+              link_owned(arenas_.threads, &OwnedHeads::threads, dres->id.idx, new_tid->idx);
               auto h = cap_insert(dom.idx, ThreadCap{*new_tid, ThreadRights::all()});
               if (!h) {
                 if (auto* target_d = arenas_.domains.get_idx_mut(dres->id.idx)) {
                   if (target_d->live_threads > 0) --target_d->live_threads;
                 }
+                unlink_owned(arenas_.threads, &OwnedHeads::threads, dres->id.idx, new_tid->idx);
                 arenas_.threads.release(new_tid->idx);
                 release_call(slots->call);
                 arenas_.faults.release(slots->fault);
@@ -1543,8 +1563,8 @@ class KernelLifecycleBase : protected KernelHwBase {
                   }
                 }
               }
-              KernelThreadStore ts{&arenas_};
-              rq_sync(rq_, ts, tres->id.idx);
+              // Swift leaves a parked target's run-queue entry for `bestReadyFor` / `rqSync` to
+              // drop lazily; the run queue is part of the checked state, so neither re-syncs.
               if (stopping) {
                 // The target is running on another CPU: wait until it has stopped; the token
                 // is the completion then (Swift).

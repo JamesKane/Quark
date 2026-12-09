@@ -534,24 +534,19 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       }
     }
     // Recompute handle_refs for Memory, Endpoint, Signal, WaitSet across all live & reserved caps
+    // Swift `countHandles`: every live or reserved slot of every cap chunk, a dying domain's
+    // table included while teardown drains it.
     auto count_cap_refs = [&](auto pred) noexcept -> u32 {
       u32 count = 0;
-      for (usize di = 0; di < arenas_.domains.high_water(); ++di) {
-        auto didx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(di));
-        const auto* d = arenas_.domains.get_idx(didx);
-        if (d == nullptr || d->phase != DomainPhase::Alive) continue;
-        auto cur = d->cap_table.head;
-        while (cur) {
-          const auto* ch = arenas_.cap_chunks.get_idx(*cur);
-          if (ch == nullptr) break;
-          for (usize s = 0; s < kCapChunkSlots; ++s) {
-            if (const auto* lv = ch->slots[s].get_if<CapSlotLive>()) {
-              if (pred(lv->cap)) ++count;
-            } else if (const auto* rs = ch->slots[s].get_if<CapSlotReserved>()) {
-              if (pred(rs->cap)) ++count;
-            }
+      for (usize ci = 0; ci < arenas_.cap_chunks.high_water(); ++ci) {
+        const auto* ch = arenas_.cap_chunks.get_idx(*SlotIdx<CapChunkTag>::from_raw(static_cast<u32>(ci)));
+        if (ch == nullptr) continue;
+        for (usize s = 0; s < kCapChunkSlots; ++s) {
+          if (const auto* lv = ch->slots[s].get_if<CapSlotLive>()) {
+            if (pred(lv->cap)) ++count;
+          } else if (const auto* rs = ch->slots[s].get_if<CapSlotReserved>()) {
+            if (pred(rs->cap)) ++count;
           }
-          cur = ch->next;
         }
       }
       return count;

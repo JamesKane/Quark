@@ -136,6 +136,45 @@ struct FaultBinding {
   constexpr bool operator==(const FaultBinding&) const noexcept = default;
 };
 
+/// Swift `ownerLink`: an object's place in its owner domain's list (newest first).
+template <typename Tag>
+struct OwnerLink {
+  qstd::Optional<SlotIdx<Tag>> prev{};
+  qstd::Optional<SlotIdx<Tag>> next{};
+  constexpr bool operator==(const OwnerLink&) const noexcept = default;
+};
+
+/// Swift `DomainRecord.owned`: the heads of the domain's owned-object lists, which teardown
+/// walks newest first.
+struct OwnedHeads {
+  qstd::Optional<SlotIdx<ThreadTag>> threads{};
+  qstd::Optional<SlotIdx<SchedTag>> scheds{};
+  qstd::Optional<SlotIdx<MemoryTag>> memories{};
+  qstd::Optional<SlotIdx<EndpointTag>> endpoints{};
+  qstd::Optional<SlotIdx<SignalTag>> signals{};
+  qstd::Optional<SlotIdx<WaitSetTag>> waitsets{};
+  constexpr bool operator==(const OwnedHeads&) const noexcept = default;
+};
+
+/// Swift `TeardownStep`: where a dying domain's bounded teardown resumes.
+enum class TeardownStepKind : u8 {
+  StopThreads,
+  CloseEndpoints,
+  DrainCapTable,
+  DestroyWaitables,
+  ReleaseSched,
+  UnmapAddressSpace,
+  ReleaseMemory,
+  RetireSpace,
+  Finalize,
+};
+struct TeardownStep {
+  TeardownStepKind kind{TeardownStepKind::StopThreads};
+  qstd::Optional<SlotIdx<CapChunkTag>> chunk{};  // DrainCapTable
+  u16 slot{0};                                   // DrainCapTable
+  constexpr bool operator==(const TeardownStep&) const noexcept = default;
+};
+
 struct DomainRecord {
   qstd::Optional<SlotIdx<DomainTag>> parent{};
   u32 children{0};
@@ -147,6 +186,10 @@ struct DomainRecord {
   u32 live_caps{0};
   u32 live_threads{0};
   DomainPhase phase{DomainPhase::Alive};
+  OwnedHeads owned{};
+  TeardownStep teardown{};       // meaningful while Dying
+  bool dy_on{false};             // on the dying list (Swift `dy` membership)
+  OwnerLink<DomainTag> dy_link{};
 
   constexpr bool operator==(const DomainRecord&) const noexcept = default;
 };
@@ -295,6 +338,7 @@ struct SchedRecord {
     if (replenish) return replenish->remaining(now);
     return qstd::nullopt;
   }
+  OwnerLink<SchedTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const SchedRecord&) const noexcept = default;
 };
 
@@ -447,6 +491,7 @@ struct ThreadRecord {
   qstd::Optional<SlotIdx<FaultTag>> fault_slot{};
   qstd::Optional<SlotIdx<CallTag>> fault_call_slot{};
 
+  OwnerLink<ThreadTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
 };
 
@@ -492,6 +537,7 @@ struct EndpointRecord {
   qstd::Optional<SlotIdx<CallTag>> queue_tail{};
   qstd::Optional<SlotIdx<CallTag>> serving_head{};
   u32 handle_refs{0};
+  OwnerLink<EndpointTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const EndpointRecord&) const noexcept = default;
 };
 
@@ -539,6 +585,7 @@ struct SignalRecord {
   GenId<DomainTag> owner;
   EventBits bits{EventBits::none()};
   u32 handle_refs{0};
+  OwnerLink<SignalTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const SignalRecord&) const noexcept = default;
 };
 
@@ -549,6 +596,7 @@ struct WaitSetRecord {
   qstd::Optional<SlotIdx<RegTag>> ready_tail{};
   u32 registrations{0};
   u32 handle_refs{0};
+  OwnerLink<WaitSetTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const WaitSetRecord&) const noexcept = default;
 };
 
@@ -765,6 +813,7 @@ struct MemoryRecord {
   u32 dma_loans{0};
   qstd::Optional<MemOp> op{};  // a step machine running on this memory (Swift lifecycle `op`)
   bool building{false};        // Swift `.building`: a clone op is filling it
+  OwnerLink<MemoryTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const MemoryRecord&) const noexcept = default;
 };
 

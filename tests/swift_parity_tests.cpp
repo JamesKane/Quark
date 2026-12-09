@@ -11,6 +11,7 @@
 #include <vector>
 #include <map>
 #include <memory>
+#include <string>
 
 import quark.std;
 import quark.abi;
@@ -4481,6 +4482,13 @@ QTEST(a_killed_lease_user_is_reaped_while_its_loan_still_drains) {
   QEXPECT(r.dom(r.a_dom) == nullptr);
   QEXPECT(r.loans() == 1u);
   QEXPECT(r.lease_phase() == 2u);  // Held
+  // Swift `orphanOrReapOwnedMemory`: A's memory, still loaned, moves to A's parent (TD2).
+  u32 orphans = 0;
+  for (u32 i = 0; i < r.b.k->arenas().memories.high_water(); ++i) {
+    const auto* m = r.b.k->arenas().memories.get_idx(*SlotIdx<MemoryTag>::from_raw(i));
+    if (m != nullptr && m->owner == kRootDom && m->dma_loans == 1u) ++orphans;
+  }
+  QEXPECT(orphans == 1u);
   r.b.hw.pending_io_sync = false;
   r.tick(10);
   // Swift: A's death does not release the quarantine; the lease's end does. C++ destroys the
@@ -5249,11 +5257,59 @@ QTEST(a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// The same deviation on the break's other two failure exits: a failed flush (Swift `.busy`) and
+// no free frame for the copy (Swift `.arenaExhausted`) both return with the page unmapped in
+// Swift (`StepOps.swift` break `.flush` / `.copy`); C++ re-installs its PTEs.
+namespace {
+template <typename Setup>
+void break_cow_failing(Setup setup, SyscallError want) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 src_h = b.sys(syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 va = sm_map_rw(b, src_h, 1u);
+  QREQUIRE(b.sys(syscall::kMemCloneCow, {src_h, 0xFFu, 0, 0, 0, 0})->comp.status == Status::Ok);
+  const auto src = sm_first_user_memory(b);
+  const std::vector<SlotIdx<FrameTag>> held = setup(b);
+  b.k->start_mem_break_op(src, MemPage{0});
+  qstd::Optional<qstd::Expected<void, SyscallError>> result{};
+  for (u32 guard = 0; guard < 1000u && !result; ++guard) {
+    auto r = b.k->step_mem_op(b.hw, src, kWorkK);
+    if (r.kind == StepKind::Done) result = *r.result;
+  }
+  QREQUIRE(result.has_value());
+  QEXPECT(!result->has_value() && result->error() == want);
+  QEXPECT(b.hw.lookup_mapping(kRootDom, va).has_value());
+  for (auto f : held) sm_arenas(b).frames.dec_sharer(f, [](FlushEpoch) noexcept { return true; });
+  QEXPECT(b.k->check_invariants().has_value());
+}
+}  // namespace
+
+QTEST(a_break_op_whose_flush_fails_keeps_the_page_mapped) {
+  break_cow_failing(
+      [](Booted& b) {
+        b.hw.fail_flushes = true;
+        return std::vector<SlotIdx<FrameTag>>{};
+      },
+      SyscallError{StateError::Busy});
+}
+
+QTEST(a_break_op_with_no_free_frame_keeps_the_page_mapped) {
+  break_cow_failing(
+      [](Booted& b) {
+        std::vector<SlotIdx<FrameTag>> held{};
+        while (auto f = sm_arenas(b).frames.alloc()) held.push_back(*f);
+        return held;
+      },
+      SyscallError{ResourceError::ArenaExhausted});
+}
+
 // ---------------------------------------------------------------------------
 // ModelCheckTests (Swift a1f3ae4) and the BFS step-machine test: breadth-first model checking
 // over cloned machines (ledger G).
 // ---------------------------------------------------------------------------
 namespace {
+constexpr u64 kMcScratch = 0x7000'0000ull;  // Swift `scratchVa`
 std::unique_ptr<SimMachine> mc_compact() {
   auto m = SimMachine::boot(rb_compact());
   QEXPECT(m != nullptr);
@@ -5262,38 +5318,39 @@ std::unique_ptr<SimMachine> mc_compact() {
 SlotIdx<DomainTag> mc_dom(const SimMachine& m) {
   return m.k->arenas().threads.get(*m.k->current_thread(CpuId::boot())).value()->domain.idx;
 }
-void mc_map_scratch(SimMachine& m) {
-  QEXPECT(m.hw.map_direct(mc_dom(m), Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite,
-                          CoherenceClass::Cached)
-              .has_value());
-}
+void mc_map_scratch(SimMachine& m) { m.map_scratch_page(m.cur_domain(), kMcScratch); }
 void mc_write(SimMachine& m, u64 va, Span<const u8> bytes) {
   (void)m.hw.write_user(mc_dom(m), *UserPtr::from_raw(va), bytes);
 }
-// One syscall entry on the boot CPU; the completion when the call finished in this entry (Swift
-// `lastCompletion[.boot]`), else none. C++ keeps completions on the thread, so a sentinel tells
-// a finished call from a blocked one and is taken back off when nothing replaced it.
+// A running digest of syscalls and their completions, for comparing a whole run with the same
+// run under Swift (each line of a Swift trace `num a0 a1 a2 -> status r0`, or `-> -`).
+struct SyscallDigest {
+  u64 h{0xcbf2'9ce4'8422'2325ull};
+  u64 calls{0};
+  void mix(u64 v) { h = (h ^ v) * 0x100'0000'01b3ull; }
+};
+SyscallDigest* g_digest = nullptr;
+
+// One syscall through `SimMachine::syscall` (Swift `m.syscall`: the completion delivered after the entry).
 Optional<Completion> mc_sys(SimMachine& m, u32 num, Array<u64, 6> a = {0, 0, 0, 0, 0, 0}) {
-  auto cur = m.k->current_thread(CpuId::boot());
-  if (!cur) return nullopt;
-  auto& ar = const_cast<KernelArenas&>(m.k->arenas());
-  const Completion mark{Status::Ok, 0x5EB7'1E5E'5EB7'1E5Eull, 0x5EB7u, 0x1E5Eu};
-  const Completion saved = ar.threads.named_mut(*cur)->last_completion;
-  ar.threads.named_mut(*cur)->last_completion = mark;
-  (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntrySyscall{num, a});
-  auto* t = ar.threads.named_mut(*cur);
-  if (t == nullptr) return nullopt;
-  if (t->last_completion == mark) {
-    t->last_completion = saved;
-    return nullopt;
+  auto c = m.syscall(num, a);
+  if (g_digest != nullptr) {
+    ++g_digest->calls;
+    for (u64 v : {u64{num}, a[0], a[1], a[2]}) g_digest->mix(v);
+    if (c) {
+      g_digest->mix(u64{static_cast<u16>(c->status)});
+      g_digest->mix(c->r0);
+    } else {
+      g_digest->mix(~u64{1});
+    }
   }
-  return t->last_completion;
+  return c;
 }
 void mc_close(SimMachine& m, u64 h) {
   CloseItem it{};
   it.h = h;
-  mc_write(m, kScratchVa, Span<const u8>(it.to_bytes()));
-  (void)mc_sys(m, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  mc_write(m, kMcScratch, Span<const u8>(it.to_bytes()));
+  (void)mc_sys(m, syscall::kCapClose, {kMcScratch, 1u, 0, 0, 0, 0});
 }
 u64 mc_mix(u64 h, u64 v) { return (h ^ v) * 0x100'0000'01b3ull; }
 }  // namespace
@@ -5426,11 +5483,11 @@ QTEST(bfs_suspend_fault_interleavings) {
             break;
           }
           case K::FaultBreakpoint:
-            (void)sim_entry(*mach.k, mach.hw, CpuId::boot(),
+            (void)mach.enter(
                             EntryFault{FaultInfo{FaultClass::Breakpoint, 0u, 0u, 0x20004u, 1u}});
             break;
           case K::RecvFault:
-            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kScratchVa + 0x200u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kMcScratch + 0x200u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
               st.fault_tokens.push_back(c->r0);
             }
             break;
@@ -5458,6 +5515,8 @@ QTEST(bfs_suspend_fault_interleavings) {
   QEXPECT(report.coverage.kind != CoverageKind::StateCapped);
   QEXPECT(report.visited_states > 50u);
   QEXPECT(report.transitions_checked > 200u);
+  // C++ parity pin: Swift a1f3ae4 visits exactly this space.
+  QEXPECT(report.visited_states == 155u && report.transitions_checked == 317u);
 }
 
 QTEST(bfs_ipc_move_and_teardown_interleavings) {
@@ -5514,24 +5573,24 @@ QTEST(bfs_ipc_move_and_teardown_interleavings) {
             msg.caps[0] = st.sig_h;
             msg.rights[0] = static_cast<u16>(SignalRight::Raise);
             if (act.k == K::CallMoveCap) msg.flags = 1u;
-            mc_write(mach, kScratchVa + 0x200u, Span<const u8>(msg.to_bytes()));
-            (void)mc_sys(mach, syscall::kIpcCall, {st.ep_h, kScratchVa + 0x200u, mach.hw.now_ns + 50u, 0, 0, 0});
+            mc_write(mach, kMcScratch + 0x200u, Span<const u8>(msg.to_bytes()));
+            (void)mc_sys(mach, syscall::kIpcCall, {st.ep_h, kMcScratch + 0x200u, mach.hw.now_ns + 50u, 0, 0, 0});
             break;
           }
           case K::RecvPoll:
-            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kScratchVa + 0x500u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kMcScratch + 0x500u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
               st.reply_tokens.push_back(c->r0);
             }
             break;
           case K::Reply: {
             const u64 tok = st.reply_tokens[act.i];
             st.reply_tokens.erase(st.reply_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
-            mc_write(mach, kScratchVa + 0x800u, Span<const u8>(MsgBlock{}.to_bytes()));
+            mc_write(mach, kMcScratch + 0x800u, Span<const u8>(MsgBlock{}.to_bytes()));
             ReplyItem item{};
             item.token = tok;
-            item.msg = kScratchVa + 0x800u;
-            mc_write(mach, kScratchVa, Span<const u8>(item.to_bytes()));
-            (void)mc_sys(mach, syscall::kIpcReply, {kScratchVa, 1u, 0, 0, 0, 0});
+            item.msg = kMcScratch + 0x800u;
+            mc_write(mach, kMcScratch, Span<const u8>(item.to_bytes()));
+            (void)mc_sys(mach, syscall::kIpcReply, {kMcScratch, 1u, 0, 0, 0, 0});
             break;
           }
           case K::CloseReply: {
@@ -5546,7 +5605,7 @@ QTEST(bfs_ipc_move_and_teardown_interleavings) {
             break;
           case K::TimerTick:
             mach.hw.advance_time(100u);
-            (void)sim_entry(*mach.k, mach.hw, CpuId::boot(), EntryTimer{});
+            (void)mach.enter(EntryTimer{});
             break;
         }
       },
@@ -5556,6 +5615,8 @@ QTEST(bfs_ipc_move_and_teardown_interleavings) {
   std::fprintf(stderr, "  ipc: visited %zu transitions %zu\n", report.visited_states, report.transitions_checked);
   QEXPECT(report.coverage.kind != CoverageKind::StateCapped);
   QEXPECT(report.visited_states > 30u);
+  // C++ parity pin: Swift a1f3ae4 visits exactly this space.
+  QEXPECT(report.visited_states == 1102u && report.transitions_checked == 1913u);
 }
 
 QTEST(bfs_mem_op_step_interleavings) {
@@ -5574,8 +5635,8 @@ QTEST(bfs_mem_op_step_interleavings) {
   const u64 src_h = mc_sys(*m, syscall::kMemCreate, {3u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->r0;
   MapItem mi{};
   mi.prot = u8(PageProt::ReadWrite); mi.backing = src_h; mi.backing_page = 0; mi.pages = 3u; mi.va_page = ~u64{0};
-  mc_write(*m, kScratchVa, Span<const u8>(mi.to_bytes()));
-  (void)mc_sys(*m, syscall::kRegionMap, {m->h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  mc_write(*m, kMcScratch, Span<const u8>(mi.to_bytes()));
+  (void)mc_sys(*m, syscall::kRegionMap, {m->h.root_region.raw(), kMcScratch, 1u, 0, 0, 0});
 
   qstd::Optional<SlotIdx<MemoryTag>> src{};
   for (u32 i = 0; i < m->k->arenas().memories.capacity() && !src; ++i) {
@@ -5632,6 +5693,8 @@ QTEST(bfs_mem_op_step_interleavings) {
   std::fprintf(stderr, "  mem-op: visited %zu transitions %zu\n", out.report->visited_states, out.report->transitions_checked);
   QEXPECT(out.report->exhausted());
   QEXPECT(out.report->visited_states > 10u);
+  // C++ parity pin: Swift a1f3ae4 visits exactly this space.
+  QEXPECT(out.report->visited_states == 37u && out.report->transitions_checked == 92u);
 }
 
 // ---------------------------------------------------------------------------
@@ -5639,16 +5702,17 @@ QTEST(bfs_mem_op_step_interleavings) {
 // ---------------------------------------------------------------------------
 QTEST(fuzz_quota_conservation_across_domains) {
   u64 creates = 0, child_creates = 0, kills = 0, clones = 0, maps = 0;
+  SyscallDigest digest{};
+  g_digest = &digest;
   for (u64 seed = 1; seed <= 60u; ++seed) {
+    digest.mix(~u64{0});
+    digest.mix(seed);
     Rng rng{seed};
     auto mp = SimMachine::boot();
     QREQUIRE(mp != nullptr);
     SimMachine& m = *mp;
     const SlotIdx<DomainTag> root = mc_dom(m);
-    auto map_scratch_for = [&](SlotIdx<DomainTag> d) {
-      (void)m.hw.map_direct(d, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull + u64{d.raw()} * 0x1000u}},
-                            PageProt::ReadWrite, CoherenceClass::Cached);
-    };
+    auto map_scratch_for = [&](SlotIdx<DomainTag> d) { m.map_scratch_page(d, kMcScratch); };
     map_scratch_for(root);
     const u64 root_sched = m.h.root_sched.raw();
     std::map<u32, std::vector<u64>> objs{};
@@ -5661,10 +5725,10 @@ QTEST(fuzz_quota_conservation_across_domains) {
     for (u32 step = 0; step < 250u; ++step) {
       if (!m.k->current_thread(CpuId::boot())) {
         m.hw.advance_time(1u + rng.range(300u));
-        (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntryTimer{});
+        (void)m.enter(EntryTimer{});
       } else {
         const SlotIdx<DomainTag> dom = mc_dom(m);
-        if (!m.hw.lookup_mapping(dom, kScratchVa)) map_scratch_for(dom);
+        if (!m.hw.lookup_mapping(dom, kMcScratch)) map_scratch_for(dom);
         const u32 key = dom.raw();
         switch (rng.range(17u)) {
           case 0:
@@ -5726,13 +5790,13 @@ QTEST(fuzz_quota_conservation_across_domains) {
           }
           case 11:
             if (auto ep = pick(objs[key])) {
-              mc_write(m, kScratchVa + 0x200u, Span<const u8>(MsgBlock{}.to_bytes()));
+              mc_write(m, kMcScratch + 0x200u, Span<const u8>(MsgBlock{}.to_bytes()));
               const u64 dl = m.hw.now_ns + 1u + rng.range(200u);
-              (void)mc_sys(m, syscall::kIpcCall, {*ep, kScratchVa + 0x200u, dl, 0, 0, 0});
+              (void)mc_sys(m, syscall::kIpcCall, {*ep, kMcScratch + 0x200u, dl, 0, 0, 0});
             }
             break;
           case 12:
-            if (auto ep = pick(objs[key])) (void)mc_sys(m, syscall::kIpcRecv, {*ep, kScratchVa + 0x500u, 0, 0, 0, 0});
+            if (auto ep = pick(objs[key])) (void)mc_sys(m, syscall::kIpcRecv, {*ep, kMcScratch + 0x500u, 0, 0, 0, 0});
             break;
           case 13:
             if (auto mem = pick(objs[key])) {
@@ -5749,13 +5813,13 @@ QTEST(fuzz_quota_conservation_across_domains) {
             if (!reg) break;
             MapItem it{};
             it.prot = u8(PageProt::ReadWrite); it.backing = *mem; it.backing_page = 0; it.pages = 1u; it.va_page = ~u64{0};
-            mc_write(m, kScratchVa + 0x600u, Span<const u8>(it.to_bytes()));
-            if (auto c = mc_sys(m, syscall::kRegionMap, {*reg, kScratchVa + 0x600u, 1u, 0, 0, 0}); c && c->r0 == 1u) ++maps;
+            mc_write(m, kMcScratch + 0x600u, Span<const u8>(it.to_bytes()));
+            if (auto c = mc_sys(m, syscall::kRegionMap, {*reg, kMcScratch + 0x600u, 1u, 0, 0, 0}); c && c->r0 == 1u) ++maps;
             break;
           }
           default:
             m.hw.advance_time(1u + rng.range(200u));
-            (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntryTimer{});
+            (void)m.enter(EntryTimer{});
             break;
         }
       }
@@ -5774,6 +5838,12 @@ QTEST(fuzz_quota_conservation_across_domains) {
   QEXPECT(clones > 20u && maps > 20u);
   QEXPECT(kills > 50u);
   QEXPECT(creates > 200u);
+  g_digest = nullptr;
+  // C++ parity pin, beyond the Swift test: every call of every seed returns what Swift
+  // a1f3ae4 returns (digest of its trace: 12614 calls), so the counts match too.
+  QEXPECT(digest.calls == 12614u);
+  QEXPECT(digest.h == 0x2005'633e'8e35'0628ull);
+  QEXPECT(creates == 844u && child_creates == 193u && kills == 330u && clones == 240u && maps == 99u);
 }
 
 // ---------------------------------------------------------------------------
@@ -5781,7 +5851,7 @@ QTEST(fuzz_quota_conservation_across_domains) {
 // requests, as Swift's `quark-bench` reports them against a1f3ae4.
 // ---------------------------------------------------------------------------
 QTEST(bench_ops_request_the_same_hardware_operations_as_swift) {
-  HostKernelBacking backing{};
+  HostKernelBacking backing{HostKernelCapacities::standard()};
   CountingHw<SimHw> hw{SimHw{Granule::K4}, {}};
   const BootConfig cfg{};
   auto r = Kernel::boot(hw, cfg, backing.make_arenas(cfg.granule));
@@ -5826,6 +5896,65 @@ QTEST(bench_ops_request_the_same_hardware_operations_as_swift) {
   const auto& chw = hw;
   QEXPECT(chw.read_user(dom, *UserPtr::from_raw(va), Span<u8>(buf)).has_value());
   QEXPECT(hw.counts.read_user == reads + 1u);
+}
+
+// TD1: Swift's resumable teardown, `teardownK = 8` units per dying domain per entry. Every
+// number below is what Swift a1f3ae4 shows for the same calls (probed in its SimMachine).
+QTEST(a_killed_domain_tears_down_eight_units_per_entry) {
+  auto mp = SimMachine::boot();
+  QREQUIRE(mp != nullptr);
+  SimMachine& m = *mp;
+  const SlotIdx<DomainTag> root = m.cur_domain();
+  mc_map_scratch(m);
+  const u64 child = mc_sys(m, syscall::kDomainCreate, {16u, 32u, 0, 0, 0, 0})->r0;
+  for (int i = 0; i < 3; ++i) (void)mc_sys(m, syscall::kThreadCreate, {child, 0x20000u, 0x30000u, 0, 0, 0});
+  const u64 ep = mc_sys(m, syscall::kEndpointCreate)->r0;
+  for (u64 i = 0; i < 30u; ++i) {
+    CopyItem it{};
+    it.mask = EndpointRights::all().bits;
+    it.h = ep;
+    mc_write(m, kMcScratch + i * CopyItem::kSize, Span<const u8>(it.to_bytes()));
+  }
+  const auto cp = mc_sys(m, syscall::kCapCopy, {child, kMcScratch, 30u, 0, 0, 0});
+  QREQUIRE(cp && cp->status == Status::Ok && cp->r0 == 30u);
+  const auto before = mc_sys(m, syscall::kDomainInfo, {child, 0, 0, 0, 0, 0});
+  QREQUIRE(before && before->status == Status::Ok && before->r2 == 3u);
+  QREQUIRE(mc_sys(m, syscall::kDomainKill, {child, 0, 0, 0, 0, 0})->status == Status::Ok);
+
+  const auto ep_refs = [&]() { return m.k->arenas().endpoints.get_idx(*SlotIdx<EndpointTag>::from_raw(0u))->handle_refs; };
+  const auto child_rec = [&]() -> const DomainRecord* {
+    for (u32 i = 0; i < m.k->arenas().domains.high_water(); ++i) {
+      const auto* d = m.k->arenas().domains.get_idx(*SlotIdx<DomainTag>::from_raw(i));
+      if (d != nullptr && d->parent) return d;
+    }
+    return nullptr;
+  };
+  // The kill entry: 3 threads stopped, then the drain closes the child's SELF and 4 of its 30
+  // endpoint copies (31 -> 27 references). Each step: the state, then DOMAIN_INFO (an entry: REVOKED, the kill revoked the handle) and
+  // a timer entry. Each entry gives the dying child 8 units.
+  struct Want {
+    bool dying;
+    u32 chunk;
+    u16 slot;
+    u32 refs;
+  };
+  const Want want[] = {{true, 1u, 5u, 27u}, {true, 2u, 5u, 11u}, {false, 0u, 0u, 1u}, {false, 0u, 0u, 1u}};
+  for (const Want& w : want) {
+    const DomainRecord* d = child_rec();
+    QEXPECT((d != nullptr) == w.dying);
+    if (d != nullptr) {
+      QEXPECT(d->phase == DomainPhase::Dying);
+      QEXPECT(d->teardown.kind == TeardownStepKind::DrainCapTable);
+      QEXPECT(d->teardown.chunk && d->teardown.chunk->raw() == w.chunk);
+      QEXPECT(d->teardown.slot == w.slot);
+    }
+    QEXPECT(ep_refs() == w.refs);
+    QEXPECT(mc_sys(m, syscall::kDomainInfo, {child, 0, 0, 0, 0, 0})->status == Status::Revoked);
+    (void)m.enter(EntryTimer{});
+    QEXPECT(m.check_all() == qstd::nullopt);
+  }
+  QEXPECT(m.k->arenas().threads.live_count() == 1u);
+  (void)root;
 }
 
 QTEST_MAIN("swift_parity")

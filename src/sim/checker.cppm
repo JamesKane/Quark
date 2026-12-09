@@ -4,6 +4,7 @@ module;
 
 #include <deque>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -31,11 +32,16 @@ struct SimMachine {
   BootConfig cfg{};
   qstd::Optional<Kernel> k{};
   BootHandles h{};
+  // Threads holding a completion not yet delivered, as (slot, generation): Swift's
+  // `continuation .completing`. Swift's `lastCompletion[cpu]` (what was just delivered) is not
+  // part of its kernel state, so a delivered completion is not part of this machine's either.
+  std::set<std::pair<u32, u32>> pending{};
 
   SimMachine(HostKernelCapacities caps, BootConfig c) : backing(caps), hw(c.granule), cfg(c) {}
 
   /// A booted machine, or null when boot fails.
-  static std::unique_ptr<SimMachine> boot(HostKernelCapacities caps = {}, BootConfig c = {}) {
+  static std::unique_ptr<SimMachine> boot(HostKernelCapacities caps = HostKernelCapacities::standard(),
+                                            BootConfig c = {}) {
     auto m = std::make_unique<SimMachine>(caps, c);
     auto r = sim_boot(m->hw, c, m->backing.make_arenas(c.granule));
     if (!r.has_value()) return nullptr;
@@ -50,8 +56,95 @@ struct SimMachine {
     auto m = std::make_unique<SimMachine>(HostKernelBacking::capacities_of(k->arenas()), cfg);
     m->hw = hw;
     m->h = h;
+    m->pending = pending;
     m->k = qstd::Optional<Kernel>{k->clone_onto(m->backing.clone_arenas(k->arenas()))};
     return m;
+  }
+
+  /// One entry on the boot CPU, then delivery: the completion handed to the thread that now
+  /// runs if one was pending for it (Swift `lastCompletion[.boot]` after `entry`), else none.
+  qstd::Optional<Completion> enter(Entry ev) {
+    // A completion becomes pending when the kernel writes one (a syscall finishing, or a wake
+    // such as an interrupt or a reply) and is delivered when its thread next runs. Writes are
+    // seen by marking every non-pending thread's completion with a sentinel first.
+    auto& threads = const_cast<KernelArenas&>(k->arenas()).threads;
+    struct Saved {
+      GenId<ThreadTag> id;
+      Completion old;
+    };
+    std::vector<Saved> saved{};
+    for (usize i = 0; i < k->arenas().threads.high_water(); ++i) {
+      const auto idx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto* t = threads.get_idx_mut(idx);
+      auto id = threads.gen_id(idx);
+      if (t == nullptr || !id || is_pending(idx.raw())) continue;
+      saved.push_back({*id, t->last_completion});
+      t->last_completion = kUnwritten;
+    }
+    (void)sim_entry(*k, hw, CpuId::boot(), ev);
+    // A pending completion dies with its thread (Swift keeps it in the thread's continuation).
+    std::erase_if(pending, [&](const std::pair<u32, u32>& p) {
+      auto id = k->arenas().threads.gen_id(*SlotIdx<ThreadTag>::from_raw(p.first));
+      return !id || id->gen.raw() != p.second;
+    });
+    for (const auto& sv : saved) {
+      // A slot freed (and perhaps reused) during the entry holds a different thread now.
+      auto t = threads.get_mut(sv.id);
+      if (!t) continue;
+      if ((*t)->last_completion == kUnwritten) {
+        (*t)->last_completion = sv.old;
+      } else {
+        pending.insert({sv.id.idx.raw(), sv.id.gen.raw()});
+      }
+    }
+    auto cur = k->current_thread(CpuId::boot());
+    if (!cur || pending.erase({cur->idx.raw(), cur->gen.raw()}) == 0) return qstd::nullopt;
+    return k->last_completion(*cur);
+  }
+  qstd::Optional<Completion> syscall(u32 num, qstd::Array<u64, 6> args = {0, 0, 0, 0, 0, 0}) {
+    if (!k->current_thread(CpuId::boot())) return qstd::nullopt;
+    return enter(EntrySyscall{num, args});
+  }
+
+  /// Swift `curDomain` / `mapScratchPage`: a kernel frame, zeroed and mapped read-write at `va`
+  /// in `dom` outside the kernel's own mappings. Swift leaves the frame allocated with no
+  /// owner, which its invariants allow; the C++ frame invariants do not, so the frame is parked
+  /// in `FrameDraining` behind a flush epoch the hardware reports `Failed`. Either way it never
+  /// returns to the free list, so frame pressure matches Swift.
+  SlotIdx<DomainTag> cur_domain() const {
+    return k->arenas().threads.get(*k->current_thread(CpuId::boot())).value()->domain.idx;
+  }
+  void map_scratch_page(SlotIdx<DomainTag> dom, u64 va) {
+    auto& ar = const_cast<KernelArenas&>(k->arenas());
+    auto f = ar.frames.alloc();
+    if (!f) return;
+    const PhysFrame phys = ar.frames.phys_of(*f);
+    hw.zero(phys);
+    (void)hw.map_direct(dom, Va{va}, phys, PageProt::ReadWrite, CoherenceClass::Cached);
+    const FlushEpoch parked{kParkedEpochBase + u64{f->raw()}};
+    hw.failed_flush_epochs.insert(parked.raw);
+    ar.frames.record_pending_flush(*f, parked);
+    ar.frames.dec_sharer(*f, [](FlushEpoch) noexcept { return false; });
+  }
+  static constexpr u64 kParkedEpochBase = u64{1} << 62;
+  static constexpr Completion kUnwritten{static_cast<Status>(0xFFFFu), ~u64{0}, ~u64{0}, ~u64{0}};
+
+  bool is_pending(u32 slot) const noexcept {
+    for (const auto& p : pending) {
+      if (p.first == slot) return true;
+    }
+    return false;
+  }
+
+  /// Model-checker equality: the kernels (a completion counts only while pending) and the
+  /// pending sets.
+  bool state_equals(const SimMachine& o) const {
+    if (pending != o.pending) return false;
+    return k->state_equals_with(*o.k, [&](usize i) noexcept {
+      const auto* t = k->arenas().threads.get_idx(*SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i)));
+      if (t == nullptr) return true;
+      return !is_pending(static_cast<u32>(i));
+    });
   }
 
   /// Swift `checkAll`: the kernel invariants, then hardware agreement.
@@ -128,7 +221,7 @@ BfsOutcome<A> bfs_explore(std::unique_ptr<SimMachine> init_machine, S init_state
     auto [lo, hi] = buckets.equal_range(key);
     for (auto it = lo; it != hi; ++it) {
       const Seen& o = seen[it->second];
-      if (o.state == s && o.machine->k->state_equals(*m->k)) return false;
+      if (o.state == s && o.machine->state_equals(*m)) return false;
     }
     buckets.emplace(key, seen.size());
     seen.push_back(Seen{m, s});

@@ -91,6 +91,17 @@ struct HostKernelCapacities {
   usize traps{32};
   usize parts{32};
   usize frames{256};
+
+  /// Swift `ArenaCapacities.standard` (what Swift's `SimMachine()` and `quark-bench` use).
+  static constexpr HostKernelCapacities standard() noexcept {
+    HostKernelCapacities c{};
+    c.domains = 32; c.threads = 64; c.scheds = 32; c.suspends = 32; c.faults = 64; c.memories = 64;
+    c.page_chunks = 128; c.regions = 128; c.mappings = 256; c.frames = 256; c.endpoints = 64;
+    c.calls = 128; c.signals = 64; c.waitsets = 32; c.regs = 128; c.cap_chunks = 128; c.cap_dirs = 32;
+    c.leases = 32; c.windows = 32; c.lines = 32; c.streams = 32; c.traps = 32; c.parts = 32;
+    c.loans = 64; c.addr_recs = 64;
+    return c;
+  }
 };
 
 class HostKernelBacking {

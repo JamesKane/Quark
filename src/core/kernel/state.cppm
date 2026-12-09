@@ -151,7 +151,8 @@ class KernelStateBase {
 
   /// Swift `Kernel ==` (model checker dedup): every arena slot and the scheduler state; the
   /// clock (`now`, `run_since`) and per-entry scratch are not part of the state.
-  bool state_equals_impl(const KernelStateBase& o) const noexcept {
+  template <typename IgnoreCompletion>
+  bool state_equals_impl(const KernelStateBase& o, IgnoreCompletion ignore_completion) const noexcept {
     auto eq = [](const auto& x, const auto& y) noexcept {
       const auto a = x.slots();
       const auto b = y.slots();
@@ -176,11 +177,9 @@ class KernelStateBase {
       for (usize i = 0; i < x.size(); ++i) {
         auto l = x[i];
         auto r = y[i];
-        // Swift clears a completion once it is delivered (`continuation .completing` -> idle);
-        // C++ keeps it on the thread, so a running thread's already-delivered one is not state.
-        bool running = false;
-        for (const auto& c : current_) running = running || (c && c->idx.index() == i);
-        if (running && l.item && r.item) {
+        // Swift keeps a completion only until it is delivered (`continuation .completing`);
+        // C++ keeps the last one on the thread, so the caller says which are not state.
+        if (l.item && r.item && ignore_completion(i)) {
           l.item->last_completion = Completion{};
           r.item->last_completion = Completion{};
         }
@@ -199,7 +198,7 @@ class KernelStateBase {
            config_ == o.config_ && rq_ == o.rq_ && current_ == o.current_ && root_domain_ == o.root_domain_ &&
            halted_ == o.halted_ && spent_check_ == o.spent_check_ && kick_ == o.kick_ &&
            dying_domains_ == o.dying_domains_ && unreachable_check_ == o.unreachable_check_ &&
-           part_seq_ == o.part_seq_ && draining_loans_ == o.draining_loans_ && failed_loans_ == o.failed_loans_ &&
+           part_seq_ == o.part_seq_ && dy_head_ == o.dy_head_ && draining_loans_ == o.draining_loans_ && failed_loans_ == o.failed_loans_ &&
            failed_loan_cursor_ == o.failed_loan_cursor_;
   }
 
@@ -239,6 +238,7 @@ class KernelStateBase {
     bad_handle_seen_ = o.bad_handle_seen_;
     unreachable_check_ = o.unreachable_check_;
     part_seq_ = o.part_seq_;
+    dy_head_ = o.dy_head_;
     draining_loans_ = o.draining_loans_;
     failed_loans_ = o.failed_loans_;
     failed_loan_cursor_ = o.failed_loan_cursor_;
@@ -247,6 +247,65 @@ class KernelStateBase {
   // -------------------------------------------------------------------------
   // Capability & Quota helpers
   // -------------------------------------------------------------------------
+  // -------------------------------------------------------------------------
+  // Owned-object lists (Swift `linkOwned*` / `unlinkOwned*`): newest first.
+  // -------------------------------------------------------------------------
+  template <typename T, typename Tag>
+  void link_owned(Arena<T, Tag>& arena, qstd::Optional<SlotIdx<Tag>> OwnedHeads::*head, SlotIdx<DomainTag> dom,
+                  SlotIdx<Tag> idx) noexcept {
+    auto* d = arenas_.domains.get_idx_mut(dom);
+    if (d == nullptr) return;
+    const auto old = d->owned.*head;
+    if (auto* r = arena.get_idx_mut(idx)) r->owner_link = OwnerLink<Tag>{qstd::nullopt, old};
+    if (old) {
+      if (auto* h = arena.get_idx_mut(*old)) h->owner_link.prev = idx;
+    }
+    d->owned.*head = idx;
+  }
+  template <typename T, typename Tag>
+  void unlink_owned(Arena<T, Tag>& arena, qstd::Optional<SlotIdx<Tag>> OwnedHeads::*head, SlotIdx<DomainTag> dom,
+                    SlotIdx<Tag> idx) noexcept {
+    auto* r = arena.get_idx_mut(idx);
+    if (r == nullptr) return;
+    const OwnerLink<Tag> links = r->owner_link;
+    if (links.prev) {
+      if (auto* p = arena.get_idx_mut(*links.prev)) p->owner_link.next = links.next;
+    } else if (auto* d = arenas_.domains.get_idx_mut(dom); d && d->owned.*head == idx) {
+      d->owned.*head = links.next;
+    }
+    if (links.next) {
+      if (auto* n = arena.get_idx_mut(*links.next)) n->owner_link.prev = links.prev;
+    }
+    r->owner_link = OwnerLink<Tag>{};
+  }
+
+  // Swift `dyPush` / `dyUnlink`: the dying-domain list, newest first.
+  void dy_push(SlotIdx<DomainTag> idx) noexcept {
+    auto* d = arenas_.domains.get_idx_mut(idx);
+    if (d == nullptr || d->dy_on) return;
+    d->dy_on = true;
+    d->dy_link = OwnerLink<DomainTag>{qstd::nullopt, dy_head_};
+    if (dy_head_) {
+      if (auto* h = arenas_.domains.get_idx_mut(*dy_head_)) h->dy_link.prev = idx;
+    }
+    dy_head_ = idx;
+  }
+  void dy_unlink(SlotIdx<DomainTag> idx) noexcept {
+    auto* d = arenas_.domains.get_idx_mut(idx);
+    if (d == nullptr || !d->dy_on) return;
+    const OwnerLink<DomainTag> l = d->dy_link;
+    if (l.prev) {
+      if (auto* p = arenas_.domains.get_idx_mut(*l.prev)) p->dy_link.next = l.next;
+    } else {
+      dy_head_ = l.next;
+    }
+    if (l.next) {
+      if (auto* n = arenas_.domains.get_idx_mut(*l.next)) n->dy_link.prev = l.prev;
+    }
+    d->dy_on = false;
+    d->dy_link = OwnerLink<DomainTag>{};
+  }
+
   void inc_cap_handle_ref(const Capability& cap) noexcept {
     if (const auto* mc = cap.get_if<MemoryCap>()) {
       if (auto* m = arenas_.memories.named_mut(mc->id)) ++m->handle_refs;
@@ -1120,6 +1179,7 @@ class KernelStateBase {
     const u32 objs_lim = d->budget.objects.limit() ? d->budget.objects.limit()->raw : 0u;
     const u32 obj_refund = (objs_lim == 0xFFFF'FFFFu) ? 0xFFFF'FFFFu : (objs_lim + 1u);
 
+    dy_unlink(dom_idx);
     arenas_.domains.release(dom_idx);
     if (parent_opt) {
       if (auto* p = arenas_.domains.get_idx_mut(*parent_opt)) {
@@ -1232,6 +1292,7 @@ class KernelStateBase {
   // after that, so it may carry into the next entry, as in Swift.
   bool unreachable_check_{false};
   u64 part_seq_{0};  // next PartRecord::seq
+  qstd::Optional<SlotIdx<DomainTag>> dy_head_{};  // Swift `index.dy`: dying domains, newest first
   u32 draining_loans_{0};
   u32 failed_loans_{0};
   usize failed_loan_cursor_{0};

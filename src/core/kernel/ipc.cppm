@@ -854,8 +854,10 @@ class KernelIpcBase : protected KernelMemBase {
                   .handle_refs = 0,
               });
               if (!eid) { refund_objects(dom.idx, 1u); err(eid.error()); return; }
+              link_owned(arenas_.endpoints, &OwnedHeads::endpoints, dom.idx, eid->idx);
               auto h = cap_insert(dom.idx, EndpointCap{*eid, EndpointRights::all(), Badge::none()});
               if (!h) {
+                unlink_owned(arenas_.endpoints, &OwnedHeads::endpoints, dom.idx, eid->idx);
                 arenas_.endpoints.release(eid->idx);
                 refund_objects(dom.idx, 1u);
                 err(h.error());
@@ -1078,8 +1080,10 @@ class KernelIpcBase : protected KernelMemBase {
                   .handle_refs = 0,
               });
               if (!sid) { refund_objects(dom.idx, 1u); err(sid.error()); return; }
+              link_owned(arenas_.signals, &OwnedHeads::signals, dom.idx, sid->idx);
               auto h = cap_insert(dom.idx, SignalCap{*sid, SignalRights::all()});
               if (!h) {
+                unlink_owned(arenas_.signals, &OwnedHeads::signals, dom.idx, sid->idx);
                 arenas_.signals.release(sid->idx);
                 refund_objects(dom.idx, 1u);
                 err(h.error());
@@ -1128,8 +1132,10 @@ class KernelIpcBase : protected KernelMemBase {
                   .handle_refs = 0,
               });
               if (!wid) { refund_objects(dom.idx, 1u); err(wid.error()); return; }
+              link_owned(arenas_.waitsets, &OwnedHeads::waitsets, dom.idx, wid->idx);
               auto h = cap_insert(dom.idx, WaitSetCap{*wid, WaitSetRights::all()});
               if (!h) {
+                unlink_owned(arenas_.waitsets, &OwnedHeads::waitsets, dom.idx, wid->idx);
                 arenas_.waitsets.release(wid->idx);
                 refund_objects(dom.idx, 1u);
                 err(h.error());

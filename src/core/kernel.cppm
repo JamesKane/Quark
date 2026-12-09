@@ -51,7 +51,20 @@ class Kernel : protected KernelInvariantsBase {
 
   /// Swift `SimMachine.clone`'s kernel half: this kernel over `arenas`, which hold copies of
   /// this kernel's slots (host model checker).
-  bool state_equals(const Kernel& o) const noexcept { return state_equals_impl(o); }
+  /// Model-checker state equality. A running thread's completion has been delivered and is not
+  /// state; `state_equals_with` lets a harness that tracks delivery say which others are not.
+  bool state_equals(const Kernel& o) const noexcept {
+    return state_equals_impl(o, [&](usize i) noexcept {
+      for (const auto& c : current_) {
+        if (c && c->idx.index() == i) return true;
+      }
+      return false;
+    });
+  }
+  template <typename IgnoreCompletion>
+  bool state_equals_with(const Kernel& o, IgnoreCompletion ignore_completion) const noexcept {
+    return state_equals_impl(o, ignore_completion);
+  }
 
   Kernel clone_onto(KernelArenas&& arenas) const noexcept {
     Kernel k{config_, qstd::move(arenas)};
@@ -298,6 +311,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .priority = FixedPriority::default_priority(),
   });
   if (!root_sched_res) return qstd::Unexpected{SyscallError{root_sched_res.error()}};
+  k.link_owned(k.arenas_.scheds, &OwnedHeads::scheds, root_dom.idx, root_sched_res->idx);
   auto root_sched_h = k.cap_insert(
       root_dom.idx, SchedCap{*root_sched_res, SchedRights::all().without(SchedRight::Destroy)});
   if (!root_sched_h) return qstd::Unexpected{root_sched_h.error()};
@@ -320,6 +334,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .fault_call_slot = root_slots->call,
   });
   if (!thr_res) return qstd::Unexpected{SyscallError{thr_res.error()}};
+  k.link_owned(k.arenas_.threads, &OwnedHeads::threads, root_dom.idx, thr_res->idx);
   if (auto* d = k.arenas_.domains.get_idx_mut(root_dom.idx)) {
     ++d->live_threads;
   }

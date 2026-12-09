@@ -28,7 +28,7 @@ namespace {
 constexpr u64 kBenchScratchVa = 0x0000'7000'0000ull;
 
 struct BenchMachine {
-  HostKernelBacking backing{};
+  HostKernelBacking backing{HostKernelCapacities::standard()};
   CountingHw<SimHw> hw{SimHw{Granule::K4}, {}};
   qstd::Optional<Kernel> kernel{};
   BootHandles boot{};
