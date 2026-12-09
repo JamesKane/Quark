@@ -115,7 +115,7 @@ QTEST(lease_lifecycle_and_queries) {
   // Query all 8 LeaseQuery kinds
   auto q_lc = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
   QREQUIRE(q_lc.has_value() && q_lc->comp.status == Status::Ok);
-  QEXPECT(q_lc->comp.r0 == 0u && q_lc->comp.r1 == 0u && q_lc->comp.r2 == 0u);  // Active, !rel, !done
+  QEXPECT(q_lc->comp.r0 == 1u && q_lc->comp.r1 == 0u && q_lc->comp.r2 == 0u);  // Minted
 
   auto q_mmio = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 1u, 0u, 0, 0, 0});
   QREQUIRE(q_mmio.has_value() && q_mmio->comp.status == Status::Ok);
@@ -145,18 +145,25 @@ QTEST(lease_lifecycle_and_queries) {
   QREQUIRE(q_wire.has_value() && q_wire->comp.status == Status::Ok);
   QEXPECT(q_wire->comp.r0 == 16u && q_wire->comp.r1 == 31u);
 
-  // Out-of-range sub-lease mint must fail with OutOfRange
+  // A manager handle cannot mint (Swift: the minted handle is copy|manage|watch)
   LeaseSpecWire bad_sw = sw;
   bad_sw.rid_hi = 0x0200u;  // exceeds child_lease's 0x010F
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, bad_sw.to_bytes()).has_value());
   QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {child_lease, kScratchVa, 0, 0, 0, 0})
-              ->comp.status == Status::OutOfRange);
+              ->comp.status == Status::NoRights);
 
-  // LeaseGrant attenuated holder handle
-  const u16 holder_mask = (LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Watch)).bits;
+  // LeaseGrant: copy|hold|watch plus the grantable rights asked for, once
+  const u16 holder_mask = (LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Watch) |
+                           LeaseRights(LeaseRight::MintChild)).bits;
   auto lg = invoke_syscall(k, hw, syscall::kLeaseGrant, {child_lease, holder_mask, 0, 0, 0, 0});
   QREQUIRE(lg.has_value() && lg->comp.status == Status::Ok);
   const u64 holder_h = lg->comp.r0;
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseGrant, {child_lease, holder_mask, 0, 0, 0, 0})
+              ->comp.status == Status::LeaseEnding);
+  // An uncontained sub-lease fails with INVALID (Swift)
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, bad_sw.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {holder_h, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Invalid);
 
   // Watch child_lease on a WaitSet for quiescing + clear events
   auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
@@ -198,7 +205,7 @@ QTEST(lease_lifecycle_and_queries) {
   QEXPECT(invoke_syscall(k, hw, syscall::kLeaseDone, {child_lease, 0, 0, 0, 0, 0})
               ->comp.status == Status::Ok);
   auto q_done = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
-  QEXPECT(q_done->comp.r0 == 2u && q_done->comp.r1 == 1u && q_done->comp.r2 == 1u);
+  QEXPECT(q_done->comp.r0 == 6u && q_done->comp.r1 == 1u && q_done->comp.r2 == 1u);  // Ended
 }
 
 // ---------------------------------------------------------------------------
@@ -1395,7 +1402,7 @@ QTEST(cross_lease_same_msi_is_allowed) {
   sw2.msi_budget = 2u;
   sw2.object_quota = 4u;
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw2.to_bytes()).has_value());
-  auto lm2 = invoke_syscall(k, hw, syscall::kLeaseMint, {lm1->comp.r0, kScratchVa, 0, 0, 0, 0});
+  auto lm2 = invoke_syscall(k, hw, syscall::kLeaseMint, {*hold1, kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm2.has_value() && lm2->comp.status == Status::Ok);
   auto hold2 = grant_full_holder(k, hw, lm2->comp.r0);
   QREQUIRE(hold2.has_value());

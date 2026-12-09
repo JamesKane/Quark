@@ -308,7 +308,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   LeaseRecord root_lease_rec{
       .parent = qstd::nullopt,
       .owner = root_dom,
-      .state = LeaseState::Active,
+      .state = LeaseState::Held,
   };
   root_lease_rec.mmio_ranges[0] = PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull);
   root_lease_rec.rid_range = RidRange{0u, 0xFFFFu};
@@ -317,6 +317,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   root_lease_rec.wire_range = WireRange{0u, 63u};
   root_lease_rec.msi_budget = 32u;
   root_lease_rec.object_quota = 64u;
+  root_lease_rec.grantable = LeaseRights::all();
   auto root_lease_res = k.arenas_.leases.alloc(root_lease_rec);
   if (!root_lease_res) return qstd::Unexpected{SyscallError{root_lease_res.error()}};
   auto root_lease_h = k.cap_insert(

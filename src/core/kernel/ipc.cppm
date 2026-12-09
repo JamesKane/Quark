@@ -1193,7 +1193,7 @@ class KernelIpcBase : protected KernelMemBase {
                         else if (auto l = arenas_.leases.get(lc->id); !l) st = Status::Revoked;
                         else {
                           src = WaitSource{WaitSourceLease{lc->id}};
-                          if ((*l)->state == LeaseState::Ending) {
+                          if ((*l)->state == LeaseState::Quiescing) {
                             init_bits = EventBits::lease_quiescing().intersect(wi.mask);
                           } else if ((*l)->state == LeaseState::Ended) {
                             init_bits = EventBits::lease_clear().intersect(wi.mask);

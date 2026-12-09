@@ -170,6 +170,7 @@ class KernelStateBase {
       if (auto* l = arenas_.leases.named_mut(lc->id)) {
         ++l->total_handles;
         if (lc->rights.contains(LeaseRight::Hold)) ++l->holder_handles;
+        if (lc->rights.contains(LeaseRight::Manage)) ++l->manager_handles;
       }
     } else if (const auto* winc = cap.get_if<WindowCap>()) {
       if (auto* w = arenas_.windows.named_mut(winc->id)) ++w->handle_refs;
@@ -195,6 +196,7 @@ class KernelStateBase {
       if (auto* l = arenas_.leases.named_mut(lc->id)) {
         if (l->total_handles > 0) --l->total_handles;
         if (lc->rights.contains(LeaseRight::Hold) && l->holder_handles > 0) --l->holder_handles;
+        if (lc->rights.contains(LeaseRight::Manage) && l->manager_handles > 0) --l->manager_handles;
       }
     } else if (const auto* winc = cap.get_if<WindowCap>()) {
       if (auto* w = arenas_.windows.named_mut(winc->id); w && w->handle_refs > 0) --w->handle_refs;
@@ -957,7 +959,7 @@ class KernelStateBase {
     for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
       auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
       const auto* lr = arenas_.leases.get_idx(lidx);
-      if (lr == nullptr || lr->state != LeaseState::Ending || !lr->grace_deadline) continue;
+      if (lr == nullptr || lr->state != LeaseState::Quiescing || !lr->grace_deadline) continue;
       if (!earliest || *lr->grace_deadline < *earliest) {
         earliest = *lr->grace_deadline;
       }

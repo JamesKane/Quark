@@ -2600,4 +2600,185 @@ QTEST(lease_handle_counts_survive_copy_transfer_and_attenuation) {
   QEXPECT(lease->holder_handles == 1u);
 }
 
+// ---------------------------------------------------------------------------
+// LEASE_MINT / LEASE_GRANT (values checked against the Swift kernel)
+// ---------------------------------------------------------------------------
+namespace {
+Completion lease_mint(Booted& b, u64 parent, u32 quota, u16 rid, u16 msi = 0u,
+                      SlotIdx<DomainTag> dom = SlotIdx<DomainTag>::from_raw(0).value()) {
+  LeaseSpecWire sw{};
+  sw.rid_lo = rid; sw.rid_hi = rid;
+  sw.msi_budget = msi;
+  sw.flags = LeaseSpecWire::kFlagHasRid;
+  sw.object_quota = quota;
+  QEXPECT(b.hw.write_user(dom, *UserPtr::from_raw(kScratchVa), Span<const u8>(sw.to_bytes())).has_value());
+  auto r = b.sys(syscall::kLeaseMint, {parent, kScratchVa, 0, 0, 0, 0});
+  return r ? r->comp : Completion{Status::Invalid, 0, 0, 0};
+}
+u64 rights_of(Booted& b, u64 h) {
+  auto r = b.sys(syscall::kCapInfo, {h, 0, 0, 0, 0, 0});
+  return r ? (r->comp.r1 & 0xFFFFu) : 0u;
+}
+}  // namespace
+
+QTEST(lease_mint_charges_the_parent_quota_plus_one_and_checks_overlap_first) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 hold = b.h.lease_hold.raw();
+  const Completion a = lease_mint(b, hold, 30u, 1u);
+  QREQUIRE(a.status == Status::Ok);
+  QEXPECT(rights_of(b, a.r0) == 0x0Du);                                // copy|manage|watch
+  QEXPECT(lease_mint(b, hold, 33u, 2u).status == Status::BudgetExceeded);  // 31 + 34 > 64
+  QEXPECT(lease_mint(b, hold, 32u, 3u).status == Status::Ok);              // 31 + 33 = 64
+  QEXPECT(lease_mint(b, hold, 100u, 1u).status == Status::Conflict);       // overlap before budgets
+  QEXPECT(lease_mint(b, hold, 0u, 1u, 100u).status == Status::Conflict);
+  QEXPECT(lease_mint(b, a.r0, 1u, 1u).status == Status::NoRights);         // a manager cannot mint
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(lease_grant_is_once_while_minted_and_capped_by_grantable) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const Completion a = lease_mint(b, b.h.lease_hold.raw(), 30u, 1u);
+  QREQUIRE(a.status == Status::Ok);
+  auto q = [&](u64 h, u64 sel) { auto r = b.sys(syscall::kLeaseQuery, {h, sel, 0, 0, 0, 0}); return r ? r->comp : Completion{}; };
+  QEXPECT(q(a.r0, 0).r0 == 1u);  // minted
+  QEXPECT(q(b.h.lease_hold.raw(), 0).r0 == 2u);  // the boot lease is held
+  auto g = b.sys(syscall::kLeaseGrant, {a.r0, 0x3FFu, 0, 0, 0, 0});
+  QREQUIRE(g.has_value() && g->comp.status == Status::Ok);
+  QEXPECT(rights_of(b, g->comp.r0) == 0x3FBu);
+  QEXPECT(q(a.r0, 0).r0 == 2u);  // held
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {a.r0, 0x3FFu, 0, 0, 0, 0})) == Status::LeaseEnding);
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {a.r0, 0x400u, 0, 0, 0, 0})) == Status::Invalid);  // mask first
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {b.h.root_lease.raw(), 0x3FFu, 0, 0, 0, 0})) == Status::LeaseEnding);
+  const Completion hc = q(a.r0, 5);
+  QEXPECT(hc.r0 == 1u && hc.r1 == 1u && hc.r2 == 0u);  // (holders, managers, 0)
+  // A grandchild minted through a holder without MintPart cannot grant it.
+  const u64 narrow = km_copy(b, kRootDom, HandleId::self_handle().raw(), g->comp.r0,
+                             (LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::MintChild) |
+                              LeaseRights(LeaseRight::Mmio)).bits);
+  const Completion gc = lease_mint(b, narrow, 2u, 1u);
+  QREQUIRE(gc.status == Status::Ok);
+  auto gg = b.sys(syscall::kLeaseGrant, {gc.r0, 0x3FFu, 0, 0, 0, 0});
+  QREQUIRE(gg.has_value() && gg->comp.status == Status::Ok);
+  QEXPECT(rights_of(b, gg->comp.r0) == (LeaseRights(LeaseRight::Copy) | LeaseRights(LeaseRight::Hold) |
+                                        LeaseRights(LeaseRight::Watch) | LeaseRights(LeaseRight::MintChild) |
+                                        LeaseRights(LeaseRight::Mmio)).bits);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(lease_handle_counts_track_manager_handles) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const Completion a = lease_mint(b, b.h.lease_hold.raw(), 4u, 1u);
+  QREQUIRE(a.status == Status::Ok);
+  auto q5 = [&]() { auto r = b.sys(syscall::kLeaseQuery, {a.r0, 5u, 0, 0, 0, 0}); return r ? r->comp : Completion{}; };
+  QEXPECT(q5().r1 == 1u);
+  const u64 c = km_copy(b, kRootDom, HandleId::self_handle().raw(), a.r0, 0x0Du);
+  QEXPECT(q5().r1 == 2u);
+  QEXPECT(status_of(b.sys(syscall::kCapAttenuate, {c, LeaseRights(LeaseRight::Watch).bits, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(q5().r1 == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// L3: leases and their hardware objects charge the lease, never the minting domain.
+QTEST(lease_objects_do_not_charge_the_domain) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const u64 hold_c = km_copy(b, kRootDom, w->dom_h, b.h.lease_hold.raw(), 0x3FBu);
+  km_run(b, w->child_thread);
+  const auto used = [&]() { return b.k->arenas().domains.get_idx(w->child)->budget.objects.used().raw; };
+  const u32 before = used();
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x1000'0000u; sw.mmio_len[0] = 0x4000u;
+  sw.object_quota = 4u;
+  put_in(b, w->child, kScratchVa, Span<const u8>(sw.to_bytes()));
+  auto lm = b.sys(syscall::kLeaseMint, {hold_c, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto g = b.sys(syscall::kLeaseGrant, {lm->comp.r0, 0x3FFu, 0, 0, 0, 0});
+  QREQUIRE(g.has_value() && g->comp.status == Status::Ok);
+  auto win = b.sys(syscall::kHwMint, {g->comp.r0, 0u, 0x1000'0000u, 0x1000u, 0, 0});
+  QREQUIRE(win.has_value() && win->comp.status == Status::Ok);
+  QEXPECT(used() == before);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// HwAndAddrTests.leaseTreeContainmentAndOrderedSever. The end path (LEASE_END onward: quiescing,
+// LEASE_DONE, severing, clear, ended) waits on the lease end-path work; flip kLeaseEndPath then.
+QTEST(lease_tree_containment_and_ordered_sever) {
+  constexpr bool kLeaseEndPath = false;
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = SlotIdx<DomainTag>::from_raw(0).value();
+  LeaseSpecWire spec{};
+  spec.mmio_base[0] = 0x1000'0000u; spec.mmio_len[0] = 0x4000u;
+  spec.rid_lo = 0x0100u; spec.rid_hi = 0x0100u;
+  spec.bus_lo = 1u; spec.bus_hi = 1u;
+  spec.msi_budget = 4u;
+  spec.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus | LeaseSpecWire::kFlagHasPort0 |
+               LeaseSpecWire::kFlagHasWire;
+  spec.object_quota = 16u;
+  spec.port0_lo = 0x0200u; spec.port0_hi = 0x020Fu;
+  spec.wire_lo = 10u; spec.wire_hi = 12u;
+  put(b, kScratchVa, Span<const u8>(spec.to_bytes()));
+  auto c_mint = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(c_mint.has_value() && c_mint->comp.status == Status::Ok);
+  const u64 manage_h = c_mint->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})) == Status::Conflict);
+
+  const u64 grant_mask = (LeaseRights(LeaseRight::Mmio) | LeaseRights(LeaseRight::Irq) |
+                          LeaseRights(LeaseRight::Dma) | LeaseRights(LeaseRight::Trap)).bits;
+  const u64 hold_h = b.sys(syscall::kLeaseGrant, {manage_h, grant_mask, 0, 0, 0, 0})->comp.r0;
+  const u64 win_h = b.sys(syscall::kHwMint, {hold_h, 0u, 0x1000'0000u, 0x2000u, 0, 0})->comp.r0;
+  const u64 line_h = b.sys(syscall::kHwMint, {hold_h, 1u, 0u, 0, 0, 0})->comp.r0;
+  auto c_stream = b.sys(syscall::kHwMint, {hold_h, 3u, 0x0100u, 0, 0, 0});
+  QREQUIRE(c_stream.has_value() && c_stream->comp.status == Status::Ok);
+  QEXPECT(c_stream->comp.r1 == 48u);
+  QEXPECT(b.hw.bus_master_enabled[0x0100u] == true);
+
+  const u64 trap_h = b.sys(syscall::kHwMint, {hold_h, 4u, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(b.sys(syscall::kHwOp, {trap_h, 2u, 0x0100u, 0u, 4u, 0})->comp.r0 == 0x8086'1234u);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap_h, 3u, 0x0100u, 0u, 4u, 0xDEADu})) == Status::PolicyDenied);
+
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = win_h; mi.backing_page = 0u; mi.pages = 2u; mi.va_page = ~u64{0};
+  put(b, kScratchVa, Span<const u8>(mi.to_bytes()));
+  QEXPECT(b.sys(syscall::kRegionMap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> out{};
+  QREQUIRE(b.hw.read_user(dom, *UserPtr::from_raw(kScratchVa), out).has_value());
+  const u64 mmio_va = read_u64_le(Span<const u8>(out), 0x20);
+  QEXPECT(b.hw.lookup_mapping(dom, mmio_va).has_value() && b.hw.lookup_mapping(dom, mmio_va)->device);
+
+  const auto line_slot = *SlotIdx<LineTag>::from_raw(0);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryLine{line_slot});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryLine{line_slot});
+  AckItem ack{};
+  ack.line = line_h;
+  put(b, kScratchVa, Span<const u8>(ack.to_bytes()));
+  QEXPECT(b.sys(syscall::kLineAck, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, AckItem::kSize> ack_out{};
+  QREQUIRE(b.hw.read_user(dom, *UserPtr::from_raw(kScratchVa), ack_out).has_value());
+  QEXPECT(read_u32_le(Span<const u8>(ack_out), 0x04) == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+
+  if constexpr (kLeaseEndPath) {
+    auto q0 = [&]() { return b.sys(syscall::kLeaseQuery, {manage_h, 0u, 0, 0, 0, 0})->comp.r0; };
+    QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {manage_h, 5000u, 0, 0, 0, 0})) == Status::Ok);
+    QEXPECT(q0() == 3u);  // quiescing
+    QEXPECT(status_of(b.sys(syscall::kLeaseDone, {hold_h, 0, 0, 0, 0, 0})) == Status::Ok);
+    QEXPECT(b.hw.bus_master_enabled[0x0100u] == false);
+    QEXPECT(!b.hw.lookup_mapping(dom, mmio_va).has_value());
+    QEXPECT(q0() == 5u);  // clear
+    QEXPECT(status_of(b.sys(syscall::kLeaseDone, {manage_h, 0, 0, 0, 0, 0})) == Status::Ok);
+    QEXPECT(q0() == 6u);  // ended
+  }
+}
+
 QTEST_MAIN("swift_parity")

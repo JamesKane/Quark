@@ -385,46 +385,11 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
             ++actual_objects;
           }
         }
-        for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
-          auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
-          if (const auto* lr = arenas_.leases.get_idx(lidx);
-              lr != nullptr && lr->parent.has_value() && lr->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
-        for (usize j = 0; j < arenas_.windows.high_water(); ++j) {
-          auto widx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(j));
-          if (const auto* wr = arenas_.windows.get_idx(widx); wr != nullptr && wr->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
-        for (usize j = 0; j < arenas_.lines.high_water(); ++j) {
-          auto lidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(j));
-          if (const auto* lr = arenas_.lines.get_idx(lidx); lr != nullptr && lr->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
-        for (usize j = 0; j < arenas_.streams.high_water(); ++j) {
-          auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(j));
-          if (const auto* sr = arenas_.streams.get_idx(sidx); sr != nullptr && sr->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
+        // Leases and their hardware objects charge the lease, not the domain (Swift L3); DMA
+        // loans still charge the attaching domain.
         for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
           if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
-        for (usize j = 0; j < arenas_.traps.high_water(); ++j) {
-          auto tidx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(j));
-          if (const auto* tr = arenas_.traps.get_idx(tidx); tr != nullptr && tr->owner.idx == didx) {
-            ++actual_objects;
-          }
-        }
-        for (usize j = 0; j < arenas_.parts.high_water(); ++j) {
-          auto pidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(j));
-          if (const auto* pr = arenas_.parts.get_idx(pidx); pr != nullptr && pr->owner.idx == didx) {
             ++actual_objects;
           }
         }
@@ -744,7 +709,13 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           return lc != nullptr && lc->id.idx == idx && arenas_.leases.names(lc->id) &&
                  lc->rights.contains(LeaseRight::Hold);
         });
-        if (actual_total != lr->total_handles || actual_holders != lr->holder_handles) {
+        const u32 actual_managers = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* lc = cap.get_if<LeaseCap>();
+          return lc != nullptr && lc->id.idx == idx && arenas_.leases.names(lc->id) &&
+                 lc->rights.contains(LeaseRight::Manage);
+        });
+        if (actual_total != lr->total_handles || actual_holders != lr->holder_handles ||
+            actual_managers != lr->manager_handles) {
           return qstd::Unexpected{InvariantError::LeaseMalformed};
         }
       }

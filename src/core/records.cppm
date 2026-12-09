@@ -696,10 +696,15 @@ struct MappingRecord {
 // ---------------------------------------------------------------------------
 // Hardware Capability Records (Lease, Window, Line, Stream, Loan, Trap, Part)
 // ---------------------------------------------------------------------------
+// Swift `LeasePhase`, numbered as LEASE_QUERY(lifecycle) reports it. Severing and Clear are not
+// produced yet (the C++ end path goes straight to Ended).
 enum class LeaseState : u8 {
-  Active = 0,
-  Ending = 1,
-  Ended = 2,
+  Minted = 1,     // LEASE_MINT made it; only a manager handle exists until LEASE_GRANT
+  Held = 2,       // in use: the only phase that can mint
+  Quiescing = 3,  // grace period after LEASE_END
+  Severing = 4,
+  Clear = 5,
+  Ended = 6,
 };
 
 struct RidRange {
@@ -736,7 +741,7 @@ struct WireRange {
 struct LeaseRecord {
   qstd::Optional<SlotIdx<LeaseTag>> parent{};
   GenId<DomainTag> owner;
-  LeaseState state{LeaseState::Active};
+  LeaseState state{LeaseState::Held};
   qstd::Optional<Instant> grace_deadline{};
   qstd::Array<qstd::Optional<PhysRange>, 4> mmio_ranges{};
   qstd::Optional<RidRange> rid_range{};
@@ -749,7 +754,9 @@ struct LeaseRecord {
   u32 objects_used{0};
   u32 children{0};
   u32 holder_handles{0};
+  u32 manager_handles{0};
   u32 total_handles{0};
+  LeaseRights grantable{};  // ceiling on the use rights LEASE_GRANT may confer
   bool released{false};
   bool done{false};
   constexpr bool operator==(const LeaseRecord&) const noexcept = default;
