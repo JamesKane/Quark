@@ -51,17 +51,17 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | done |
 | CA6 | Caps | Closing the last handle destroys nothing except memory reap, loan, lease, reply, fault and suspend tokens; endpoints, signals, waitsets, windows, lines, streams, traps and parts persist until `CAP_DESTROY` or domain death (`CapOps.swift:522-532`) | M | todo |
 | CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | done (no syscall-level test: a Dying domain\'s threads are reaped before they can trap) |
-| DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | todo |
-| TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | todo |
+| DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | done (untested: needs a domain that stays Dying across entries) |
+| TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | done |
 | TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | done |
-| TH3 | Threads | `THREAD_START` checks the pinned-CPU range before `AlreadyStarted`; floating home is the boot CPU (`ThreadOps.swift:165-185`) | S | todo |
-| TH4 | Threads | Killing a thread keeps SuspendRecords until their token is closed (C++ frees them, leaving dangling SuspendCaps) | S | todo |
-| IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | todo |
-| IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | todo |
-| IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | todo |
+| TH3 | Threads | `THREAD_START` checks the pinned-CPU range before `AlreadyStarted`; floating home is the boot CPU (`ThreadOps.swift:165-185`) | S | done |
+| TH4 | Threads | Killing a thread keeps SuspendRecords until their token is closed (C++ frees them, leaving dangling SuspendCaps) | S | done |
+| IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | deviation |
+| IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | done |
+| IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | deviation |
 | IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | todo |
-| IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | todo |
-| AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | todo |
+| IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | deviation |
+| AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | done |
 | RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | todo |
 | RG2 | Regions | `REGION_PROTECT` spans several mappings: `OUT_OF_RANGE` for holes, `INVALID` for subregions (`MemOps.swift:816-864`) | M | todo |
 | RG3 | Regions | `REGION_MAP`: a Window lacking map rights → `KIND_MISMATCH`; rights before exec check; no PTEs for `prot=None` (`MemOps.swift:619, 651, 714`) | S | todo |
@@ -76,7 +76,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | todo |
 | LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | todo |
 | EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | todo |
-| EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | todo |
+| EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | done (syscall with no current thread already returned without dispatch) |
 
 ## Swift test → C++ coverage
 
@@ -118,4 +118,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | `FAULT_RESOLVE(EmulateReturn)` writes return registers | Treated as Resume | C++ follows the ABI spec (`cca3177`) |
 | `bad_handle = Kill` enforced | Parsed and stored only | C++ follows the ABI spec (`1a12bfd`) |
 | No ELF loader in `arch/` | `ElfLoader.swift` compiled but never called | Not functional (no caller) |
+| IP1: `r1 = 1` (replied_prior) also when a `REPLY_RECV` receive fails asynchronously (timeout, endpoint destroyed) | `r1 = 1` only on the synchronous failure path | Doc 02 §IPC says `r1 = 1` whenever receive fails post-reply; it tells the server its reply was delivered |
+| IP3: `WAITSET_WATCH` also sets initial bits for an Ending/Ended lease and a quarantined stream | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
+| IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |
 | `THREAD_SET_TLS` does not store tls0/tls1 in the thread record | Stores them in `Thread.tls0/tls1` | Swift never reads them back (only hashing); the HAL frame holds the values |

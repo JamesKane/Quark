@@ -141,7 +141,8 @@ class KernelLifecycleBase : protected KernelHwBase {
         const auto* blk = act->exec.get_if<ExecBlocked>();
         if (blk == nullptr) continue;
         if (const auto* wsb = blk->reason.get_if<BlockWaitSet>(); wsb && wsb->waitset == *wid) {
-          wake_thread_with_completion(*tid, Completion{Status::PeerDead, 0, 0, 0});
+          // The WaitSet itself is gone: REVOKED, as for a stale handle (Swift `destroyWaitSet`).
+          wake_thread_with_completion(*tid, Completion{Status::Revoked, 0, 0, 0});
         }
       }
     }
@@ -248,15 +249,9 @@ class KernelLifecycleBase : protected KernelHwBase {
       }
     }
 
-    // Release any SuspendRecords targeting this thread
-    for (usize si = 0; si < arenas_.suspends.high_water(); ++si) {
-      auto sidx = *SlotIdx<SuspendTag>::from_raw(static_cast<u32>(si));
-      if (const auto* sr = arenas_.suspends.get_idx(sidx); sr != nullptr && sr->target == *tid) {
-        const SlotIdx<DomainTag> charged = sr->charged;
-        arenas_.suspends.release(sidx);
-        refund_objects(charged, 1u);
-      }
-    }
+    // SuspendRecords targeting this thread stay until their token is closed (Swift): the
+    // holder's SuspendCap keeps naming a live record, and close_suspend_token copes with a
+    // reaped target.
 
     clear_thread_addr_ownership(*tid);
     KernelThreadStore ts{&arenas_};
@@ -608,7 +603,19 @@ class KernelLifecycleBase : protected KernelHwBase {
         begin_domain_teardown(hw, (*t_res)->domain.idx);
       }
     } else if (disp.holds<FaultTerminateThread>()) {
+      const auto owner = (*t_res)->domain.idx;
       kill_and_reap_thread(hw, rec.thread.idx);
+      teardown_if_no_live_threads(hw, owner);
+    }
+  }
+
+  /// A domain whose last live thread has exited (THREAD_EXIT or the TerminateThread fault
+  /// disposition) is torn down (Swift `sysThreadExit`, `applyFaultDisposition`).
+  template <HwDevice H>
+  void teardown_if_no_live_threads(H& hw, SlotIdx<DomainTag> dom_idx) noexcept {
+    const auto* d = arenas_.domains.get_idx(dom_idx);
+    if (d != nullptr && d->phase == DomainPhase::Alive && d->live_threads == 0) {
+      begin_domain_teardown(hw, dom_idx);
     }
   }
 
@@ -1140,7 +1147,9 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!dres) { err(dres.error()); return; }
               auto d = arenas_.domains.get(dres->id);
               if (!d) { err(CapError::Revoked); return; }
-              ok((*d)->budget.frames.used().raw, (*d)->budget.objects.used().raw, (*d)->live_threads);
+              // A Dying domain reports no live threads (Swift `sysDomainInfo`).
+              const u64 live = (*d)->phase == DomainPhase::Alive ? (*d)->live_threads : 0u;
+              ok((*d)->budget.frames.used().raw, (*d)->budget.objects.used().raw, live);
             },
 
             [&](const req::DomainRootRegion& r) noexcept {
@@ -1290,7 +1299,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!slots) { refund_objects(dres->id.idx, kThreadObjects); err(slots.error()); return; }
               auto new_tid = arenas_.threads.alloc(ThreadRecord{
                   .domain = dres->id,
-                  .placement = PlacementFloating{cpu},
+                  .placement = PlacementFloating{CpuId::boot()},
                   .lifecycle = ThreadCreated{r.pc, r.sp, r.arg},
                   .rq = RqLink::none(),
                   .last_completion = Completion{},
@@ -1327,6 +1336,12 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!tres) { err(tres.error()); return; }
               auto sres = resolve_sched(dom.idx, r.sched, SchedRights(SchedRight::Bind));
               if (!sres) { err(sres.error()); return; }
+              // Swift order: the pinned CPU is range-checked before the thread's state.
+              const auto* pin = r.cpu.get_if<StartCpuPinned>();
+              if (pin != nullptr && pin->cpu.index() >= config_.cpus) {
+                err(ValidationError::InvalidRange);
+                return;
+              }
               auto s = arenas_.scheds.get(sres->id);
               auto t = arenas_.threads.get_mut(tres->id);
               if (!s || !t) { err(CapError::Revoked); return; }
@@ -1336,11 +1351,10 @@ class KernelLifecycleBase : protected KernelHwBase {
               const UserPtr sp = created->stack_sp;
               const u64 arg0 = created->arg0;
 
-              if (const auto* pin = r.cpu.get_if<StartCpuPinned>()) {
-                if (pin->cpu.index() >= config_.cpus) { err(ValidationError::InvalidRange); return; }
+              if (pin != nullptr) {
                 (*t)->placement = PlacementPinned{pin->cpu};
               } else {
-                (*t)->placement = PlacementFloating{cpu};
+                (*t)->placement = PlacementFloating{CpuId::boot()};  // floating home: boot CPU
               }
               hw.thread_init(tres->id.idx, pc, sp, arg0);
               (*t)->prio.base = (*s)->base_priority();
@@ -1358,6 +1372,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::ThreadExit& r) noexcept {
               ok();
               terminate_running_thread(hw, cpu, tid, r.code);
+              teardown_if_no_live_threads(hw, dom.idx);
             },
 
             [&](const req::ThreadSetTls& r) noexcept {

@@ -398,4 +398,132 @@ QTEST(cap_destroy_region_consumes_the_handle_even_when_refused) {
   QEXPECT(status_of(b.sys(syscall::kCapInfo, {h2, 0, 0, 0, 0, 0})) != Status::Ok);
 }
 
+// ---------------------------------------------------------------------------
+// Threads: last-thread teardown, THREAD_START check order, suspend tokens outliving targets
+// ---------------------------------------------------------------------------
+namespace {
+// Root creates a child domain and a thread in it; returns (child dom handle, thread handle).
+Optional<Array<u64, 2>> child_with_thread(Booted& b) {
+  auto dc = b.sys(syscall::kDomainCreate, {4u, 16u, 0u, 0, 0, 0});
+  if (!dc || dc->comp.status != Status::Ok) return nullopt;
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate, {dc->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!tc || tc->comp.status != Status::Ok) return nullopt;
+  return Array<u64, 2>{dc->comp.r0, tc->comp.r0};
+}
+Optional<u64> sched_prio(Booted& b, u64 prio) {
+  auto sc = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  if (!sc || sc->comp.status != Status::Ok) return nullopt;
+  if (status_of(b.sys(syscall::kSchedConfigure, {sc->comp.r0, 0u, prio, 0, 0, 0})) != Status::Ok) {
+    return nullopt;
+  }
+  return sc->comp.r0;
+}
+}  // namespace
+
+QTEST(last_live_thread_exit_tears_the_domain_down) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto c = child_with_thread(b);
+  QREQUIRE(c.has_value());
+  auto sc = sched_prio(b, 70u);
+  QREQUIRE(sc.has_value());
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {(*c)[1], *sc, 0u, 0, 0, 0})) == Status::Ok);
+  const auto worker = b.k->current_thread(CpuId::boot());
+  QREQUIRE(worker.has_value() && *worker != b.h.root_thread);
+  const auto child_dom = b.k->arenas().threads.get(*worker).value()->domain.idx;
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0u, 0, 0, 0, 0, 0}});
+  const auto* d = b.k->arenas().domains.get_idx(child_dom);
+  QEXPECT(d == nullptr || d->phase != DomainPhase::Alive);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(exit_with_an_unstarted_sibling_keeps_the_domain_alive) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto c = child_with_thread(b);
+  QREQUIRE(c.has_value());
+  const u64 base = b.cfg.user.base.raw;
+  auto sib = b.sys(syscall::kThreadCreate, {(*c)[0], base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(sib.has_value() && sib->comp.status == Status::Ok);
+  auto sc = sched_prio(b, 70u);
+  QREQUIRE(sc.has_value());
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {(*c)[1], *sc, 0u, 0, 0, 0})) == Status::Ok);
+  const auto worker = b.k->current_thread(CpuId::boot());
+  QREQUIRE(worker.has_value() && *worker != b.h.root_thread);
+  const auto child_dom = b.k->arenas().threads.get(*worker).value()->domain.idx;
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0u, 0, 0, 0, 0, 0}});
+  const auto* d = b.k->arenas().domains.get_idx(child_dom);
+  QREQUIRE(d != nullptr);
+  QEXPECT(d->phase == DomainPhase::Alive);
+  QEXPECT(d->live_threads == 1u);
+}
+
+QTEST(thread_start_checks_pinned_cpu_before_already_started) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {tc->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0})) ==
+           Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadStart, {tc->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0})) ==
+          Status::AlreadyStarted);
+  // Pinned to CPU 5 on a 1-CPU machine: the range check wins over AlreadyStarted.
+  QEXPECT(status_of(b.sys(syscall::kThreadStart, {tc->comp.r0, b.h.root_sched.raw(), 6u, 0, 0, 0})) ==
+          Status::Invalid);
+}
+
+QTEST(suspend_token_outlives_its_killed_target) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto c = child_with_thread(b);
+  QREQUIRE(c.has_value());
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {(*c)[1], b.h.root_sched.raw(), 0u, 0, 0, 0})) ==
+           Status::Ok);
+  QREQUIRE(b.k->current_thread(CpuId::boot()) == b.h.root_thread);
+  auto sus = b.sys(syscall::kThreadSuspend, {(*c)[1], 0u, 0, 0, 0, 0});
+  QREQUIRE(sus.has_value() && sus->comp.status == Status::Ok);
+  const u32 before = b.k->arenas().suspends.live_count();
+  QREQUIRE(status_of(b.sys(syscall::kDomainKill, {(*c)[0], 0, 0, 0, 0, 0})) == Status::Ok);
+  // The record stays until its token is closed; the token still names it.
+  QEXPECT(b.k->arenas().suspends.live_count() == before);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sus->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  Array<u8, 16> close_item{};
+  write_u64_le(Span<u8>(close_item), 0x08, sus->comp.r0);
+  map_scratch(b);
+  QREQUIRE(b.hw.write_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                           Span<u8>(close_item)));
+  auto cl = b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(cl.has_value() && cl->comp.status == Status::Ok);
+  QEXPECT(b.k->arenas().suspends.live_count() == before - 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(waitset_destroy_wakes_waiters_with_revoked) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  // A worker (higher priority) blocks on the WaitSet; then root destroys the WaitSet.
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  auto sc = sched_prio(b, 70u);
+  QREQUIRE(sc.has_value());
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {tc->comp.r0, *sc, 0u, 0, 0, 0})) == Status::Ok);
+  const auto worker = b.k->current_thread(CpuId::boot());
+  QREQUIRE(worker.has_value() && *worker != b.h.root_thread);
+  map_scratch(b);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(),
+                  EntrySyscall{syscall::kWaitSetWait, {ws->comp.r0, kScratchVa, 1u, ~u64{0}, 0, 0}});
+  QREQUIRE(b.k->current_thread(CpuId::boot()) == b.h.root_thread);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {ws->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  auto wc = b.k->last_completion(*worker);
+  QREQUIRE(wc.has_value());
+  QEXPECT(wc->status == Status::Revoked);
+}
+
 QTEST_MAIN("swift_parity")

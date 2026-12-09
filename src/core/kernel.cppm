@@ -74,13 +74,14 @@ class Kernel : protected KernelInvariantsBase {
         },
         event);
 
-    advance_dying_domains(hw);
-    settle_stop(cpu, entry_tid);
-
+    // A halt raised by this entry returns before teardown or stop settlement (Swift order).
     if (halted_) {
       hw.set_timer(cpu, qstd::nullopt);
       return ExitHalt{*halted_};
     }
+
+    advance_dying_domains(hw);
+    settle_stop(cpu, entry_tid);
 
     const Exit ex = schedule_cpu(hw, cpu);
     arm_cpu_timer(hw, cpu);

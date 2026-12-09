@@ -276,6 +276,17 @@ QTEST(hw_window_mmio_and_traps) {
   auto ok_map = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
   QREQUIRE(ok_map.has_value() && ok_map->comp.status == Status::Ok && ok_map->comp.r0 == 1u);
 
+  // A device (Window) mapping never holds a futex word: ADDR_WAKE is INVALID for both the
+  // private and the shared scope (Swift `AddrOps.swift:22-23`).
+  Array<u8, MapItem::kSize> mout{};
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(mout)).has_value());
+  const u64 win_va = read_u64_le(Span<u8>(mout), 0x20);
+  QREQUIRE(win_va != 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kAddrWake, {0u, win_va, 0u, 0, 0, 0})->comp.status ==
+          Status::Invalid);
+  QEXPECT(invoke_syscall(k, hw, syscall::kAddrWake, {1u, win_va, 0u, 0, 0, 0})->comp.status ==
+          Status::Invalid);
+
   // HwMintConfigTrap (kind=4) & TrapQuery & HwOpTrapRead/Write
   auto ct = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 4u, 0, 0, 0, 0});
   QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);

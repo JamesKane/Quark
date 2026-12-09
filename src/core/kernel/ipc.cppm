@@ -653,11 +653,12 @@ class KernelIpcBase : protected KernelMemBase {
       if (m == nullptr) continue;
       const auto* reg = arenas_.regions.get_idx(m->region);
       if (reg == nullptr || reg->owner.idx != dom_idx || !m->va_range.contains_addr(va)) continue;
+      // A device (Window) mapping can never hold a futex word, whatever the scope (Swift).
+      const auto* mb = m->backing.get_if<MapBackingMemory>();
+      if (mb == nullptr) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
       if (scope == AddrScope::Shared) {
-        const auto* mb = m->backing.get_if<MapBackingMemory>();
-        if (mb == nullptr) {
-          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
-        }
         u64 base_off = 0;
         if (qstd::mul_overflow(static_cast<u64>(mb->page_offset.raw), gran, base_off)) {
           return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
