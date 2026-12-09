@@ -31,7 +31,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | G | Tooling | BFS model checker over cloneable, hashable kernel states | M-L | todo |
 | H | Tooling | HW-agreement check: core translation views vs SimHw page tables | M | todo |
 | I | Tooling | `quark_bench` with a counting HW wrapper, JSON percentiles | M | todo |
-| J | Invariants | cpuNotKicked, schedulingInversion, stoppingWithoutKick, budgetViolation, liveAboveHighWater, mappingExceedsCeiling, danglingBlockReason, recomputed objectQuotaMismatch | M | todo |
+| J | Invariants | cpuNotKicked, schedulingInversion, stoppingWithoutKick, budgetViolation, liveAboveHighWater, mappingExceedsCeiling, danglingBlockReason, recomputed objectQuotaMismatch | M | done (`swift_parity::invariant_*`; the recomputed quota check already existed as `QuotaMismatch`) |
 
 ### Second pass (CapOps, DomainOps, AddrOps, IPC, regions, lease/Part/DMA, entry, `arch/`)
 
@@ -84,7 +84,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | Swift test | C++ test | Status |
 |---|---|---|
 | QuarkAbiTests (12) | `abi_*` suites | done (`abi_tests`: all twelve by name; the BootInfo field set grows with Q8) |
-| ArenaHighWaterTests (2) | `arena_exhaustion_and_high_water` | partial |
+| ArenaHighWaterTests (2) | `arena_exhaustion_and_high_water`, `arena_high_water_never_falls_and_live_above_it_is_detected` | done (the clone half goes with G) |
 | BootChecksTests (8) | `swift_parity::boot_checks_*` (8) | done |
 | BootInfoTests (2) | | todo (Q8) |
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |

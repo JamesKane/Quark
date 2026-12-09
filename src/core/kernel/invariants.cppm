@@ -55,6 +55,90 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       }
       if (cur || listed != throttled) return bad;
     }
+    return check_budget_invariants();
+  }
+
+  /// Swift `budgetViolation`: budgets within their windows, time-constraint admission and
+  /// deadlines, charged children never ahead of their parent, throttling only while spent.
+  constexpr qstd::Expected<void, InvariantError> check_budget_invariants() const noexcept {
+    const auto bad = qstd::Unexpected{InvariantError::BudgetViolation};
+    u64 density = 0;
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      const auto* s = arenas_.scheds.get_idx(sidx);
+      if (s == nullptr) continue;
+      if (s->replenish && s->replenish->used.ns > s->replenish->budget.ns) return bad;
+      if (s->tc) {
+        if (s->tc->used.ns > s->tc->budget.ns) return bad;
+        if (s->tc->pending_deadline && s->tc->period_end && *s->tc->pending_deadline > *s->tc->period_end) return bad;
+        if (arenas_.scheds.gen_id(sidx)) {
+          u64 sum = 0;
+          density = qstd::add_overflow(density, s->tc->density_ppm(), sum) ? ~u64{0} : sum;
+        }
+      }
+      if (s->charge_parent) {
+        const auto* p = arenas_.scheds.get_idx(*s->charge_parent);
+        if (p != nullptr && s->runtime_ns > p->runtime_ns) return bad;
+      }
+      if (s->throttled_head && !s->exhausted_until(now_)) return bad;
+    }
+    if (density > u64{config_.tc_density_ppm} * u64{config_.cpus}) return bad;
+    return {};
+  }
+
+  /// Swift `liveAboveHighWater`: no arena holds a live record at or above its high-water mark.
+  constexpr bool any_live_above_high_water() const noexcept {
+    const auto& a = arenas_;
+    return a.domains.live_above_high_water() || a.threads.live_above_high_water() ||
+           a.scheds.live_above_high_water() || a.memories.live_above_high_water() ||
+           a.page_chunks.live_above_high_water() || a.regions.live_above_high_water() ||
+           a.mappings.live_above_high_water() || a.cap_chunks.live_above_high_water() ||
+           a.cap_dirs.live_above_high_water() || a.endpoints.live_above_high_water() ||
+           a.calls.live_above_high_water() || a.signals.live_above_high_water() ||
+           a.waitsets.live_above_high_water() || a.regs.live_above_high_water() ||
+           a.addr_recs.live_above_high_water() || a.suspends.live_above_high_water() ||
+           a.faults.live_above_high_water() || a.leases.live_above_high_water() ||
+           a.windows.live_above_high_water() || a.lines.live_above_high_water() ||
+           a.streams.live_above_high_water() || a.loans.live_above_high_water() ||
+           a.traps.live_above_high_water() || a.parts.live_above_high_water();
+  }
+
+  /// Swift `danglingBlockReason`, `stoppingWithoutKick`, `schedulingInversion`, `cpuNotKicked`.
+  constexpr qstd::Expected<void, InvariantError> check_thread_sched_invariants() const noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      const auto* t = arenas_.threads.get_idx(tidx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act == nullptr) continue;
+      if (act->stop.holds<StopStopping>()) {
+        const auto* run = act->exec.get_if<ExecRunning>();
+        if (run == nullptr || !kick_[run->cpu.index()]) return qstd::Unexpected{InvariantError::StoppingWithoutKick};
+      }
+      if (const auto* rdy = act->exec.get_if<ExecReady>(); rdy && rdy->queued_level != t->prio.effective()) {
+        return qstd::Unexpected{InvariantError::SchedulingInversion};
+      }
+      const auto* blk = act->exec.get_if<ExecBlocked>();
+      if (blk == nullptr) continue;
+      const auto tid = arenas_.threads.gen_id(tidx);
+      bool dangling = false;
+      if (const auto* r = blk->reason.get_if<BlockIpcReply>()) {
+        auto c = arenas_.calls.get(r->call);
+        dangling = !c || (*c)->caller_thread != tid || (*c)->phase == CallPhaseKind::Abandoned;
+      } else if (const auto* rr = blk->reason.get_if<BlockIpcReceive>()) {
+        dangling = !arenas_.endpoints.get(rr->endpoint);
+      } else if (const auto* rw = blk->reason.get_if<BlockWaitSet>()) {
+        dangling = !arenas_.waitsets.get(rw->waitset);
+      } else if (const auto* ra = blk->reason.get_if<BlockAddrWait>()) {
+        dangling = arenas_.addr_recs.get_idx(ra->rec) == nullptr;
+      }
+      if (dangling) return qstd::Unexpected{InvariantError::DanglingBlockReason};
+    }
+    for (u16 c = 0; c < config_.cpus; ++c) {
+      const CpuId cpu = *CpuId::from_index(c);
+      if (!kick_[c] && cpu_needs_entry(cpu)) {
+        return qstd::Unexpected{current_[c] ? InvariantError::SchedulingInversion : InvariantError::CpuNotKicked};
+      }
+    }
     return {};
   }
 
@@ -62,6 +146,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
     if (!arenas_.frames.check_invariants()) {
       return qstd::Unexpected{InvariantError::FrameTableMalformed};
     }
+    if (any_live_above_high_water()) return qstd::Unexpected{InvariantError::LiveAboveHighWater};
     if (auto r = check_sched_invariants(); !r) return r;
     KernelThreadStore tstore{const_cast<KernelArenas*>(&arenas_)};
     if (!rq_check_invariants(rq_, tstore, arenas_.threads.high_water())) {
@@ -664,7 +749,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         return qstd::Unexpected{InvariantError::FrameLoanMismatch};
       }
     }
-    return {};
+    return check_thread_sched_invariants();
   }
 
  protected:

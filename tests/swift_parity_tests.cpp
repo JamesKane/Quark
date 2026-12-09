@@ -2010,4 +2010,128 @@ QTEST(placement_is_first_fit_and_the_tree_stays_balanced) {
   QEXPECT(max_live >= 60u);
 }
 
+// ---------------------------------------------------------------------------
+// Swift invariants (J): each new check fires on the corruption it names.
+// ---------------------------------------------------------------------------
+namespace {
+InvariantError inv_err(Booted& b) {
+  auto r = b.k->check_invariants();
+  return r.has_value() ? InvariantError{0} : r.error();
+}
+ThreadActive* active_of(Booted& b, GenId<ThreadTag> t) {
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  auto* rec = ar.threads.get_idx_mut(t.idx);
+  return rec ? rec->lifecycle.get_if<ThreadActive>() : nullptr;
+}
+}  // namespace
+
+QTEST(invariant_scheduling_inversion_on_a_stale_queued_level) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto t = rq_spawn(b);
+  QREQUIRE(t.has_value() && rq_start(b, *t, b.h.root_sched.raw()) == Status::Ok);
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  auto* rec = ar.threads.get_idx_mut(t->tid.idx);
+  const Priority saved = rec->prio.base;
+  rec->prio.base = Priority{static_cast<u8>(saved.raw + 1u)};
+  QEXPECT(inv_err(b) == InvariantError::SchedulingInversion);
+  rec->prio.base = saved;
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(invariant_dangling_block_reason) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  auto t = rq_spawn(b);
+  QREQUIRE(ep.has_value() && t.has_value() && rq_start(b, *t, b.h.root_sched.raw()) == Status::Ok);
+  QREQUIRE(runs(rq_on_boot(b, syscall::kThreadYield, {}), t->tid));
+  (void)rq_on_boot(b, syscall::kIpcRecv, {ep->comp.r0, kScratchVa + 0x500u, ~0ull, 0, 0, 0});
+  auto* act = active_of(b, t->tid);
+  QREQUIRE(act != nullptr && act->exec.holds<ExecBlocked>());
+  const ExecState saved = act->exec;
+  auto& br = act->exec.get<ExecBlocked>().reason.get<BlockIpcReceive>();
+  br.endpoint = GenId<EndpointTag>{br.endpoint.idx, br.endpoint.gen.next().value()};
+  QEXPECT(inv_err(b) == InvariantError::DanglingBlockReason);
+  act->exec = saved;
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(invariant_stopping_without_kick) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto t = rq_spawn(b);
+  QREQUIRE(t.has_value() && rq_start(b, *t, b.h.root_sched.raw()) == Status::Ok);
+  auto* act = active_of(b, t->tid);
+  QREQUIRE(act != nullptr);
+  act->stop = StopStopping{0u, false};  // zero tokens keeps the stop-count check quiet
+  QEXPECT(inv_err(b) == InvariantError::StoppingWithoutKick);
+  act->stop = StopRunning{};
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(invariant_cpu_not_kicked) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const u64 th = start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{0u});
+  QREQUIRE(th != 0u);
+  QREQUIRE(b.k->check_invariants().has_value());
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  for (u32 i = 0; i < ar.threads.capacity(); ++i) {
+    auto* rec = ar.threads.get_idx_mut(SlotIdx<ThreadTag>::from_raw(i).value());
+    const auto* act = rec ? rec->lifecycle.get_if<ThreadActive>() : nullptr;
+    if (act != nullptr && act->exec.holds<ExecReady>()) rec->placement = PlacementPinned{CpuId{1}};
+  }
+  QEXPECT(inv_err(b) == InvariantError::CpuNotKicked);
+}
+
+QTEST(invariant_budget_violation) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto cs = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x3u, 0, 0});  // charges root
+  QREQUIRE(cs.has_value() && cs->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {cs->comp.r0, 1u, 1'000'000u, 10'000'000u, 0, 0})) == Status::Ok);
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  SchedRecord* rec = nullptr;
+  for (u32 i = 1; i < ar.scheds.capacity() && rec == nullptr; ++i) {
+    auto* r = ar.scheds.get_idx_mut(SlotIdx<SchedTag>::from_raw(i).value());
+    if (r != nullptr && r->replenish) rec = r;
+  }
+  QREQUIRE(rec != nullptr);
+  rec->replenish->used = Duration{rec->replenish->budget.ns + 1u};
+  QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
+  rec->replenish->used = Duration{0};
+  QEXPECT(b.k->check_invariants().has_value());
+  const u64 saved_rt = rec->runtime_ns;
+  rec->runtime_ns = ar.scheds.get_idx(*rec->charge_parent)->runtime_ns + 1u;  // a child ahead of its parent
+  QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
+  rec->runtime_ns = saved_rt;
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(invariant_budget_violation_time_constraint) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 s = new_sched(b);
+  QREQUIRE(set_tc(b, s, 1'000'000u, 10'000'000u, 10'000'000u) == Status::Ok);
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  SchedRecord* rec = nullptr;
+  for (u32 i = 1; i < ar.scheds.capacity() && rec == nullptr; ++i) {
+    auto* r = ar.scheds.get_idx_mut(SlotIdx<SchedTag>::from_raw(i).value());
+    if (r != nullptr && r->tc) rec = r;
+  }
+  QREQUIRE(rec != nullptr);
+  QEXPECT(b.k->check_invariants().has_value());
+  const Constraint saved = *rec->tc;
+  rec->tc->budget = rec->tc->constraint;  // density 100% > 70% x 1 cpu
+  QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
+  *rec->tc = saved;
+  rec->tc->period_end = Instant{100u};
+  rec->tc->pending_deadline = Instant{200u};  // a deadline past the window
+  QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
+  *rec->tc = saved;
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

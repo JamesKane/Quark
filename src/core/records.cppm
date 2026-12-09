@@ -896,6 +896,12 @@ enum class InvariantError : u8 {
   LeaseOverlap = 20,
   FrameLoanMismatch = 21,
   SchedMalformed = 22,
+  CpuNotKicked = 23,
+  SchedulingInversion = 24,
+  StoppingWithoutKick = 25,
+  BudgetViolation = 26,
+  LiveAboveHighWater = 27,
+  DanglingBlockReason = 28,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -922,6 +928,12 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::LeaseOverlap: return "LeaseOverlap";
     case InvariantError::FrameLoanMismatch: return "FrameLoanMismatch";
     case InvariantError::SchedMalformed: return "SchedMalformed";
+    case InvariantError::CpuNotKicked: return "CpuNotKicked";
+    case InvariantError::SchedulingInversion: return "SchedulingInversion";
+    case InvariantError::StoppingWithoutKick: return "StoppingWithoutKick";
+    case InvariantError::BudgetViolation: return "BudgetViolation";
+    case InvariantError::LiveAboveHighWater: return "LiveAboveHighWater";
+    case InvariantError::DanglingBlockReason: return "DanglingBlockReason";
   }
   return "Unknown";
 }

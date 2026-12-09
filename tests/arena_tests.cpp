@@ -93,6 +93,29 @@ QTEST(arena_exhaustion_and_high_water) {
   QEXPECT(t1_reused->gen.raw() == 2u);
 }
 
+// Swift `ArenaHighWaterTests`: the mark never falls, and a record above it is detected.
+QTEST(arena_high_water_never_falls_and_live_above_it_is_detected) {
+  qstd::Array<Slot<u32, ThreadTag>, 8> backing{};
+  auto a = Arena<u32, ThreadTag>::init(backing);
+  auto x = a.alloc(1), y = a.alloc(2), z = a.alloc(3);
+  QREQUIRE(x && y && z);
+  a.release(y->idx);
+  QEXPECT(a.high_water() == 3u);
+  auto w = a.alloc(4);
+  QREQUIRE(w.has_value() && w->idx == y->idx);
+  QEXPECT(a.high_water() == 3u);
+  QEXPECT(!a.live_above_high_water());
+  a.release(x->idx);
+  a.release(z->idx);
+  a.release(w->idx);
+  QEXPECT(!a.live_above_high_water() && a.live_count() == 0u);
+  auto bad = Arena<u32, ThreadTag>::restore(qstd::Span<Slot<u32, ThreadTag>>(backing), a.free_head(), 0u, 0u);
+  QEXPECT(!bad.live_above_high_water());
+  backing[5] = Slot<u32, ThreadTag>{SlotOccupied<ThreadTag>{Gen<ThreadTag>::initial()}, 7u};
+  auto bad2 = Arena<u32, ThreadTag>::restore(qstd::Span<Slot<u32, ThreadTag>>(backing), qstd::nullopt, 1u, 3u);
+  QEXPECT(bad2.live_above_high_water());
+}
+
 QTEST(arena_generation_overflow_retires_slot) {
   qstd::Array<Slot<u32, MemoryTag>, 1> backing{};
   const auto max_gen = Gen<MemoryTag>{*NonZeroU32::from_raw(0xFFFF'FFFFu)};

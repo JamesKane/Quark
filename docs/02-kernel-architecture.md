@@ -124,7 +124,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 ## 7. Continuous Invariant Verification (`Kernel::check_invariants()`)
 
-`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (21 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
+`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (28 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
 - Run-queue and per-CPU running-state consistency, suspend-token counts, and that no `Stopped` thread is running (`RunQueueMalformed`, `CpuStateMismatch`, `StopCountMismatch`, `StoppedThreadRunning`)
 - Strict `W^X` across all mappings and memories (`WxViolation`)
 - Frame table structure, memory map counts, and DMA loan/pin counts (`FrameTableMalformed`, `MemoryMapRefsMismatch`, `DmaLoanMismatch`, `FrameLoanMismatch`)
@@ -133,3 +133,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - Exact frame and object quota conservation across nested domains, and live-thread counts (`QuotaMismatch`, `LiveThreadsMismatch`)
 - Dead-domain hygiene: no live threads in dead domains, no orphaned IPC callers, no dead domain left unreaped when it could be reaped, and consistent priority-inheritance wait ownership (`LiveThreadInDeadDomain`, `OrphanedIpcCaller`, `ReclaimableDeadDomain`, `OwnedWaitMismatch`)
 - Lease tree well-formedness and non-overlapping sibling resources (`LeaseMalformed`, `LeaseOverlap`)
+- SchedContexts: throttle lists, charged-children counts and retirement (`SchedMalformed`); budgets within their windows, time-constraint density within `tc_density_ppm × cpus`, deadlines inside their windows, no charged child with more runtime than its parent, and throttling only while spent (`BudgetViolation`)
+- Scheduling: a ready thread queued at its effective priority (`SchedulingInversion`); a `Stopping` thread running on a kicked CPU (`StoppingWithoutKick`); no CPU that needs an entry left unkicked (`CpuNotKicked`, or `SchedulingInversion` when it is running something)
+- A blocked thread's reason names a live call it made (not abandoned), endpoint, wait set or address record (`DanglingBlockReason`)
+- No arena holds a record above its high-water mark (`LiveAboveHighWater`)
