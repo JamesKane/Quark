@@ -592,8 +592,7 @@ class KernelLifecycleBase : protected KernelHwBase {
           act->stop = StopRunning{};
           if (const auto* blk = act->exec.get_if<ExecBlocked>();
               blk != nullptr && blk->reason.holds<BlockStopped>()) {
-            act->exec = ExecReady{prio};
-            act->arrival = now_;
+            act->exec = ExecReady{prio};  // arrival kept (Swift)
           }
         } else if (const auto* stp = act->stop.get_if<StopStopping>()) {
           act->stop = StopStopping{next_cnt, stp->settle};
@@ -638,8 +637,7 @@ class KernelLifecycleBase : protected KernelHwBase {
           if (stop_is_stopped(act->stop)) {
             act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
           } else {
-            act->exec = ExecReady{prio};
-            act->arrival = now_;
+            act->exec = ExecReady{prio};  // arrival kept (Swift)
           }
         }
       }
@@ -1476,7 +1474,7 @@ class KernelLifecycleBase : protected KernelHwBase {
 
             [&](const req::ThreadYield&) noexcept {
               ok();
-              demote_running_to_ready(cpu, tid);
+              demote_running_to_ready(cpu, tid, true);
             },
 
             [&](const req::ThreadExit& r) noexcept {

@@ -29,7 +29,7 @@ class KernelIpcBase : protected KernelMemBase {
     if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {
       if (act->exec.holds<ExecBlocked>()) {
         act->exec = ExecReady{(*t)->prio.effective()};
-        act->arrival = now_;
+        if (act->arrival < now_) act->arrival = now_;  // Swift: max(arrival, now)
         KernelThreadStore ts{&arenas_};
         rq_sync(rq_, ts, tid.idx);
       }

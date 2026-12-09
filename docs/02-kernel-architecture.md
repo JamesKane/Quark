@@ -53,6 +53,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
   - `EmulateReturn` is accepted for any fault class. For `ForeignTrap` the resume address is already past the trap instruction; for other classes the faulting instruction re-executes with the new register values.
 - **Scheduling (`SchedRecord`):**
   - `Fixed` priority (`0..=63`), with a per-context `SchedCeiling` and an intrusive O(1) priority-bitmap run queue (`run_queue.cppm`).
+  - **Order within a level** is by `arrival`, then thread index. `THREAD_START` and the end of a throttle set `arrival = now`; a preempted thread is re-queued at `now`; `THREAD_YIELD` sets `max(arrival, now) + 1`, so a yield always goes behind its peers even when no time has passed; a woken thread takes `max(arrival, now)`; resuming a suspended thread and resolving a fault keep `arrival`.
   - Futex priority inheritance (`PriorityState{ base, boost, owned_waits }`, `propagate_pi_boost`).
   - **CPU-time accounting:** each entry adds the elapsed interval to `runtime_ns` of the running thread's context, then of each ancestor reached through `charge_parent` (at most 16 levels).
   - **Replenishing budgets** (`Replenishment{ budget, period }`, set by `SCHED_CREATE` or `SCHED_CONFIGURE` op 1):

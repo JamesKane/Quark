@@ -1069,11 +1069,18 @@ class KernelStateBase {
     rq_sync(rq_, ts, tid.idx);
   }
 
-  void demote_running_to_ready(CpuId cpu, GenId<ThreadTag> tid) noexcept {
+  /// A yield queues the thread strictly behind its peers (`max(arrival, now) + 1`); a preemption
+  /// re-queues it at `now` (Swift `sysThreadYield` / `preempt`).
+  void demote_running_to_ready(CpuId cpu, GenId<ThreadTag> tid, bool yield = false) noexcept {
     if (auto* t = arenas_.threads.get_idx_mut(tid.idx)) {
       if (auto* act = t->lifecycle.get_if<ThreadActive>()) {
         act->exec = ExecReady{t->prio.effective()};
-        act->arrival = Instant{now_.ns + 1u};
+        if (yield) {
+          const u64 base = act->arrival.ns > now_.ns ? act->arrival.ns : now_.ns;
+          act->arrival = Instant{base == ~u64{0} ? base : base + 1u};
+        } else {
+          act->arrival = now_;
+        }
         KernelThreadStore ts{&arenas_};
         rq_sync(rq_, ts, tid.idx);
       }

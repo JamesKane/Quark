@@ -1270,4 +1270,519 @@ QTEST(thread_killed_while_running_elsewhere_kicks_its_cpu) {
   QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}}).holds<ExitIdle>());
 }
 
+// ---------------------------------------------------------------------------
+// IPC validation (Swift `IpcValidationTests`)
+// ---------------------------------------------------------------------------
+namespace {
+constexpr u64 kMsgVa = kScratchVa + 0x200u;
+void write_msg(Booted& b, const MsgBlock& m) { put(b, kMsgVa, Span<const u8>(m.to_bytes())); }
+}  // namespace
+
+QTEST(call_with_poll_would_block_and_leaves_nothing) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  write_msg(b, MsgBlock{});
+  const u32 base = b.k->arenas().calls.live_count();
+  auto c = b.sys(syscall::kIpcCall, {ep->comp.r0, kMsgVa, 0u, 0, 0, 0});
+  QREQUIRE(c.has_value());
+  QEXPECT(!c->exit.holds<ExitIdle>());
+  QEXPECT(c->comp.status == Status::WouldBlock);
+  QEXPECT(b.k->arenas().calls.live_count() == base);
+}
+
+QTEST(call_with_expired_deadline_times_out_and_leaves_nothing) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  b.hw.advance_time(1'000u);
+  write_msg(b, MsgBlock{});
+  const u64 past = b.hw.now_ns;
+  const u32 base = b.k->arenas().calls.live_count();
+  auto c = b.sys(syscall::kIpcCall, {ep->comp.r0, kMsgVa, past, 0, 0, 0});
+  QREQUIRE(c.has_value());
+  QEXPECT(c->comp.status == Status::TimedOut);
+  QEXPECT(b.k->arenas().calls.live_count() == base);
+}
+
+QTEST(call_naming_one_handle_twice_with_a_move_is_refused_whole) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  auto other = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && other.has_value() && other->comp.status == Status::Ok);
+  const u32 base = b.k->arenas().calls.live_count();
+  for (u8 flags : {u8{0b01}, u8{0b10}, u8{0b11}}) {
+    MsgBlock m{};
+    m.cap_count = 2u;
+    m.flags = flags;
+    m.caps[0] = other->comp.r0;
+    m.caps[1] = other->comp.r0;
+    write_msg(b, m);
+    auto c = b.sys(syscall::kIpcCall, {ep->comp.r0, kMsgVa, b.hw.now_ns + 1'000u, 0, 0, 0});
+    QREQUIRE(c.has_value());
+    QEXPECT(c->comp.status == Status::Invalid);
+    QEXPECT(b.k->arenas().calls.live_count() == base);
+    QEXPECT(status_of(b.sys(syscall::kCapInfo, {other->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Timeouts (Swift `TimeoutsTests`)
+// ---------------------------------------------------------------------------
+namespace {
+void tick_by(Booted& b, u64 by) {
+  b.hw.advance_time(by);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.k->check_invariants().has_value());
+}
+}  // namespace
+
+QTEST(queued_call_timeout_withdraws_the_call) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  write_msg(b, MsgBlock{});
+  const u32 before = b.k->arenas().calls.live_count();
+  const Exit ex = sim_entry(*b.k, b.hw, CpuId::boot(),
+                            EntrySyscall{syscall::kIpcCall, {ep->comp.r0, kMsgVa, b.hw.now_ns + 50u, 0, 0, 0}});
+  QEXPECT(ex.holds<ExitIdle>());
+  QEXPECT(b.k->arenas().calls.live_count() == before + 1u);
+  tick_by(b, 100u);
+  QEXPECT(b.k->arenas().calls.live_count() == before);
+  auto r = b.sys(syscall::kIpcRecv, {ep->comp.r0, kScratchVa + 0x500u, 0u, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::WouldBlock);
+}
+
+QTEST(received_call_timeout_abandons_it_and_reply_fails) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0});
+  const u32 baseline = b.k->arenas().calls.live_count();
+  auto y = b.sys(syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(y.has_value() && y->exit.holds<ExitRun>());
+  const auto client = y->exit.get<ExitRun>().thread;
+  write_msg(b, MsgBlock{});
+  const Exit e2 = sim_entry(*b.k, b.hw, CpuId::boot(),
+                            EntrySyscall{syscall::kIpcCall, {ep->comp.r0, kMsgVa, b.hw.now_ns + 50u, 0, 0, 0}});
+  QREQUIRE(e2.holds<ExitRun>());
+  QEXPECT(e2.get<ExitRun>().thread != client);
+  auto c = b.sys(syscall::kIpcRecv, {ep->comp.r0, kScratchVa + 0x500u, 0u, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  const u64 token = c->comp.r0;
+  tick_by(b, 100u);
+  write_msg(b, MsgBlock{});
+  Array<u8, ReplyItem::kSize> ri{};
+  write_u64_le(Span<u8>(ri), 0x08, token);
+  write_u64_le(Span<u8>(ri), 0x10, kMsgVa);
+  put(b, kScratchVa, Span<const u8>(ri));
+  auto rep = b.sys(syscall::kIpcReply, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(rep.has_value());
+  QEXPECT(rep->comp.r0 == 0u);
+  put(b, kScratchVa, Span<const u8>(close_item(token)));
+  (void)b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QEXPECT(b.k->arenas().calls.live_count() == baseline);
+}
+
+QTEST(addr_wait_timeout_releases_the_record) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const Exit ex = sim_entry(*b.k, b.hw, CpuId::boot(),
+                            EntrySyscall{syscall::kAddrWait, {0x2u, kScratchVa, 0u, b.hw.now_ns + 50u, 0, 0}});
+  QEXPECT(ex.holds<ExitIdle>());
+  QEXPECT(b.k->arenas().addr_recs.live_count() == 1u);
+  tick_by(b, 100u);
+  QEXPECT(b.k->arenas().addr_recs.live_count() == 0u);
+}
+
+QTEST(the_core_arms_the_timer_for_the_earliest_deadline) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  write_msg(b, MsgBlock{});
+  const u64 dl = b.hw.now_ns + 500u;
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {ep->comp.r0, kMsgVa, dl, 0, 0, 0}});
+  QEXPECT(b.hw.timers[0] && b.hw.timers[0]->ns == dl);
+  tick_by(b, 1000u);
+  QEXPECT(!b.hw.timers[0].has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Kill mid call (Swift `KillMidCallTests`)
+// ---------------------------------------------------------------------------
+namespace {
+struct KmWorld {
+  GenId<ThreadTag> init;
+  u64 ep;
+  u64 dom_h;
+  SlotIdx<DomainTag> child;
+  u64 child_ep;
+  GenId<ThreadTag> child_thread;
+};
+const SlotIdx<DomainTag> kRootDom = SlotIdx<DomainTag>::from_raw(0).value();
+
+void put_in(Booted& b, SlotIdx<DomainTag> dom, u64 va, Span<const u8> bytes) {
+  QEXPECT(b.hw.write_user(dom, *UserPtr::from_raw(va), bytes).has_value());
+}
+// CAP_COPY of `h` (from `from`'s table) into the domain named by `dst`; returns the new handle.
+u64 km_copy(Booted& b, SlotIdx<DomainTag> from, u64 dst, u64 h, u16 mask) {
+  CopyItem it{};
+  it.mask = mask;
+  it.h = h;
+  put_in(b, from, kScratchVa + 0x900u, Span<const u8>(it.to_bytes()));
+  auto cr = b.sys(syscall::kCapCopy, {dst, kScratchVa + 0x900u, 1u, 0, 0, 0});
+  QEXPECT(status_of(cr) == Status::Ok);
+  Array<u8, CopyItem::kSize> raw{};
+  QEXPECT(b.hw.read_user(from, *UserPtr::from_raw(kScratchVa + 0x900u), Span<u8>(raw)).has_value());
+  return read_u64_le(Span<const u8>(raw), 0x10);
+}
+void km_run(Booted& b, GenId<ThreadTag> want) {
+  for (u32 i = 0; i < 8u; ++i) {
+    if (b.k->current_thread(CpuId::boot()) == want) return;
+    (void)b.sys(syscall::kThreadYield);
+  }
+  QEXPECT(b.k->current_thread(CpuId::boot()) == want);
+}
+void km_drive(Booted& b, u32 n) {
+  for (u32 i = 0; i < n; ++i) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+    QEXPECT(b.k->check_invariants().has_value());
+  }
+}
+Optional<GenId<ThreadTag>> km_thread_of(Booted& b, SlotIdx<DomainTag> dom, Optional<GenId<ThreadTag>> skip1 = nullopt,
+                                        Optional<GenId<ThreadTag>> skip2 = nullopt) {
+  auto& ts = b.k->arenas().threads;
+  for (u32 i = 0; i < ts.capacity(); ++i) {
+    auto idx = SlotIdx<ThreadTag>::from_raw(i).value();
+    const auto* t = ts.get_idx(idx);
+    if (t == nullptr || t->domain.idx != dom) continue;
+    auto id = ts.gen_id(idx);
+    if (!id || id == skip1 || id == skip2) continue;
+    return id;
+  }
+  return nullopt;
+}
+u64 km_ep_queued(Booted& b) {
+  auto& es = b.k->arenas().endpoints;
+  for (u32 i = 0; i < es.capacity(); ++i) {
+    if (const auto* e = es.get_idx(SlotIdx<EndpointTag>::from_raw(i).value())) return e->queued;
+  }
+  return 999u;
+}
+void km_msg(Booted& b, SlotIdx<DomainTag> dom, u64 va) { put_in(b, dom, va, Span<const u8>(MsgBlock{}.to_bytes())); }
+
+Optional<KmWorld> km_world(Booted& b) {
+  map_scratch(b);
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0})->comp.r0;
+  auto dc = b.sys(syscall::kDomainCreate, {8u, 24u, 0u, 0, 0, 0});
+  if (!dc || dc->comp.status != Status::Ok) return nullopt;
+  const u64 dom_h = dc->comp.r0;
+  Optional<SlotIdx<DomainTag>> child{};
+  auto& ds = b.k->arenas().domains;
+  for (u32 i = 0; i < ds.capacity() && !child; ++i) {
+    auto idx = SlotIdx<DomainTag>::from_raw(i).value();
+    if (const auto* d = ds.get_idx(idx); d != nullptr && d->parent.has_value()) child = idx;
+  }
+  if (!child) return nullopt;
+  QEXPECT(b.hw.map(*child, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'1000ull}}, PageProt::ReadWrite,
+                   CoherenceClass::Cached)
+              .has_value());
+  const u64 child_ep = km_copy(b, kRootDom, dom_h, ep, 0b110u);
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {dom_h, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!th || th->comp.status != Status::Ok) return nullopt;
+  (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0});
+  auto ct = km_thread_of(b, *child);
+  if (!ct) return nullopt;
+  return KmWorld{init, ep, dom_h, *child, child_ep, *ct};
+}
+void km_kill_and_drain(Booted& b, const KmWorld& w) {
+  km_run(b, w.init);
+  (void)b.sys(syscall::kDomainKill, {w.dom_h, 0, 0, 0, 0, 0});
+  km_drive(b, 300u);
+}
+GenId<ThreadTag> km_spawn_root(Booted& b, const KmWorld& w, Optional<GenId<ThreadTag>> other = nullopt) {
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0});
+  return *km_thread_of(b, kRootDom, w.init, other);
+}
+bool km_failed_with(Booted& b, GenId<ThreadTag> t, Status st) {
+  const auto* ex = exec_of(b, t);
+  if (ex == nullptr || ex->holds<ExecBlocked>()) return false;
+  auto c = b.k->last_completion(t);
+  return c.has_value() && c->status == st;
+}
+}  // namespace
+
+QTEST(killing_a_caller_with_a_queued_call_withdraws_it) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const u32 baseline = b.k->arenas().calls.live_count();
+  km_run(b, w->child_thread);
+  km_msg(b, w->child, kScratchVa + 0x200u);
+  (void)b.sys(syscall::kIpcCall, {w->child_ep, kScratchVa + 0x200u, ~0ull, 0, 0, 0});
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{}), w->init) ||
+          b.k->current_thread(CpuId::boot()) == w->init);
+  QEXPECT(b.k->arenas().calls.live_count() > baseline);
+  km_kill_and_drain(b, *w);
+  QEXPECT(b.k->arenas().calls.live_count() == baseline - 1u);  // the child thread's call record too
+  QEXPECT(km_ep_queued(b) == 0u);
+  QEXPECT(status_of(b.sys(syscall::kIpcRecv, {w->ep, kScratchVa + 0x500u, 0u, 0, 0, 0})) == Status::WouldBlock);
+}
+
+QTEST(killing_a_caller_whose_call_is_being_served_abandons_it) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  km_run(b, w->child_thread);
+  km_msg(b, w->child, kScratchVa + 0x200u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {w->child_ep, kScratchVa + 0x200u, ~0ull, 0, 0, 0}});
+  km_run(b, w->init);
+  auto c = b.sys(syscall::kIpcRecv, {w->ep, kScratchVa + 0x500u, 0u, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  const u64 token = c->comp.r0;
+  (void)b.sys(syscall::kDomainKill, {w->dom_h, 0, 0, 0, 0, 0});
+  km_drive(b, 300u);
+  km_msg(b, kRootDom, kScratchVa + 0x800u);
+  ReplyItem ri{};
+  ri.token = token;
+  ri.msg = kScratchVa + 0x800u;
+  put(b, kScratchVa, Span<const u8>(ri.to_bytes()));
+  auto rep = b.sys(syscall::kIpcReply, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(rep.has_value());
+  QEXPECT(rep->comp.r0 == 0u);
+  put(b, kScratchVa, Span<const u8>(close_item(token)));
+  (void)b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  km_drive(b, 5u);
+  QEXPECT(b.k->arenas().calls.live_count() == 1u);
+}
+
+QTEST(killing_a_server_fails_the_caller_it_was_serving) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const auto caller = km_spawn_root(b, *w);
+  km_run(b, caller);
+  km_msg(b, kRootDom, kScratchVa + 0x200u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {w->ep, kScratchVa + 0x200u, ~0ull, 0, 0, 0}});
+  km_run(b, w->child_thread);
+  QEXPECT(status_of(b.sys(syscall::kIpcRecv, {w->child_ep, kScratchVa + 0x500u, 0u, 0, 0, 0})) == Status::Ok);
+  km_kill_and_drain(b, *w);
+  QEXPECT(km_failed_with(b, caller, Status::PeerDead));
+}
+
+QTEST(killing_the_owner_of_an_endpoint_fails_every_caller_and_returns_moved_caps) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const auto t2 = km_spawn_root(b, *w);
+  const auto t3 = km_spawn_root(b, *w, t2);
+  const u32 baseline = b.k->arenas().calls.live_count();
+  const u64 root_in_child = km_copy(b, kRootDom, w->dom_h, HandleId::self_handle().raw(), DomainRights::all().bits);
+  km_run(b, w->child_thread);
+  const u64 ch_ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 root_ep = km_copy(b, w->child, root_in_child, ch_ep, 0b10u);
+  km_run(b, w->init);
+  const u64 sig = b.sys(syscall::kSignalCreate)->comp.r0;
+  km_run(b, t2);
+  km_msg(b, kRootDom, kScratchVa + 0x200u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {root_ep, kScratchVa + 0x200u, ~0ull, 0, 0, 0}});
+  km_run(b, t3);
+  MsgBlock mv{};
+  mv.cap_count = 1u;
+  mv.caps[0] = sig;
+  mv.rights[0] = 0b10u;
+  mv.flags = 1u;
+  put(b, kScratchVa + 0x400u, Span<const u8>(mv.to_bytes()));
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {root_ep, kScratchVa + 0x400u, ~0ull, 0, 0, 0}});
+  km_run(b, w->child_thread);
+  QEXPECT(status_of(b.sys(syscall::kIpcRecv, {ch_ep, kScratchVa + 0x500u, 0u, 0, 0, 0})) == Status::Ok);
+  km_run(b, w->init);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sig, 0, 0, 0, 0, 0})) != Status::Ok);
+  km_kill_and_drain(b, *w);
+  QEXPECT(km_failed_with(b, t2, Status::PeerDead));
+  QEXPECT(km_failed_with(b, t3, Status::PeerDead));
+  QEXPECT(b.k->arenas().calls.live_count() == baseline - 1u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sig, 0, 0, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(a_failed_receive_leaves_the_call_queued_with_its_moved_cap_intact) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const auto t2 = km_spawn_root(b, *w);
+  const u64 sig = b.sys(syscall::kSignalCreate)->comp.r0;
+  km_run(b, t2);
+  MsgBlock mv{};
+  mv.cap_count = 1u;
+  mv.caps[0] = sig;
+  mv.rights[0] = 0b10u;
+  mv.flags = 1u;
+  put(b, kScratchVa + 0x400u, Span<const u8>(mv.to_bytes()));
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {w->ep, kScratchVa + 0x400u, ~0ull, 0, 0, 0}});
+  km_run(b, w->init);
+  QEXPECT(km_ep_queued(b) == 1u);
+  QEXPECT(status_of(b.sys(syscall::kIpcRecv, {w->ep, kScratchVa + 0x10'0000u, 0u, 0, 0, 0})) != Status::Ok);
+  QEXPECT(km_ep_queued(b) == 1u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sig, 0, 0, 0, 0, 0})) != Status::Ok);
+  auto ok = b.sys(syscall::kIpcRecv, {w->ep, kScratchVa + 0x500u, 0u, 0, 0, 0});
+  QREQUIRE(ok.has_value());
+  QEXPECT(ok->comp.status == Status::Ok);
+  QEXPECT(ok->comp.r2 == 1u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sig, 0, 0, 0, 0, 0})) != Status::Ok);
+}
+
+QTEST(destroying_an_endpoint_wakes_threads_blocked_receiving_on_it) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  const auto t2 = km_spawn_root(b, *w);
+  km_run(b, t2);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcRecv, {w->ep, kScratchVa + 0x500u, ~0ull, 0, 0, 0}});
+  const auto* ex = exec_of(b, t2);
+  QREQUIRE(ex != nullptr && ex->holds<ExecBlocked>() && ex->get<ExecBlocked>().reason.holds<BlockIpcReceive>());
+  km_run(b, w->init);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {w->ep, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(km_failed_with(b, t2, Status::PeerDead));
+}
+
+QTEST(a_fault_queued_on_a_destroyed_endpoint_moves_on_instead_of_failing_the_syscall) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = km_world(b);
+  QREQUIRE(w.has_value());
+  QEXPECT(status_of(b.sys(syscall::kFaultBind, {w->dom_h, w->ep, 0, 0, 0, 0})) == Status::Ok);
+  km_run(b, w->child_thread);
+  FaultInfo fi{};
+  fi.fault_class = FaultClass::Breakpoint;
+  fi.pc = b.cfg.user.base.raw + 0x2'0004u;
+  fi.code = 0xCCu;
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryFault{fi});
+  QEXPECT(b.k->check_invariants().has_value());
+  km_run(b, w->init);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {w->ep, 0, 0, 0, 0, 0})) == Status::Ok);
+  km_drive(b, 300u);
+  const auto* d = b.k->arenas().domains.get_idx(w->child);
+  QEXPECT(d == nullptr || d->phase != DomainPhase::Alive);
+}
+
+// ---------------------------------------------------------------------------
+// Run-queue arrival (Swift `sysThreadYield`, `preempt`, `wakeThreadWithCompletion`, resume):
+// with time frozen the arrival rule alone decides which equal-priority thread runs next.
+// ---------------------------------------------------------------------------
+namespace {
+struct Spawned {
+  u64 h;
+  GenId<ThreadTag> tid;
+};
+Optional<Spawned> rq_spawn(Booted& b) {
+  auto& ts = b.k->arenas().threads;
+  std::vector<u32> before{};
+  for (u32 i = 0; i < ts.capacity(); ++i) {
+    if (ts.get_idx(SlotIdx<ThreadTag>::from_raw(i).value()) != nullptr) before.push_back(i);
+  }
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!tc || tc->comp.status != Status::Ok) return nullopt;
+  for (u32 i = 0; i < ts.capacity(); ++i) {
+    auto idx = SlotIdx<ThreadTag>::from_raw(i).value();
+    if (ts.get_idx(idx) != nullptr && std::find(before.begin(), before.end(), i) == before.end()) {
+      return Spawned{tc->comp.r0, *ts.gen_id(idx)};
+    }
+  }
+  return nullopt;
+}
+Status rq_start(Booted& b, const Spawned& t, u64 sched) {
+  return status_of(b.sys(syscall::kThreadStart, {t.h, sched, 0u, 0, 0, 0}));
+}
+Exit rq_on_boot(Booted& b, u32 num, Array<u64, 6> args) {
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{num, args});
+  QEXPECT(b.k->check_invariants().has_value());
+  return e;
+}
+}  // namespace
+
+QTEST(a_woken_thread_keeps_a_later_arrival_than_now) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 root = b.h.root_sched.raw();
+  const auto init = *b.k->current_thread(CpuId::boot());
+  auto a = rq_spawn(b);  // lower index than C: on an arrival tie A would win
+  auto c = rq_spawn(b);
+  QREQUIRE(a.has_value() && c.has_value());
+  QREQUIRE(rq_start(b, *a, root) == Status::Ok);
+  QREQUIRE(runs(rq_on_boot(b, syscall::kThreadYield, {}), a->tid));           // init at t+1
+  QREQUIRE(runs(rq_on_boot(b, syscall::kThreadYield, {}), init));            // A at t+1, init wins the tie
+  QREQUIRE(runs(rq_on_boot(b, syscall::kThreadYield, {}), a->tid));           // init at t+2
+  QREQUIRE(runs(rq_on_boot(b, syscall::kAddrWait, {0x2u, kScratchVa, 0u, ~0ull, 0, 0}), init));  // A waits, arrival t+1
+  QREQUIRE(rq_start(b, *c, root) == Status::Ok);                              // C arrives at t
+  auto w = b.sys(syscall::kAddrWake, {0u, kScratchVa, 0u, 0, 0, 0});
+  QREQUIRE(w.has_value() && w->comp.status == Status::Ok && w->comp.r0 == 1u);
+  // A keeps t+1 (not now = t), so C (arrived at t) runs first.
+  QEXPECT(runs(rq_on_boot(b, syscall::kThreadYield, {}), c->tid));
+}
+
+QTEST(a_preempted_thread_requeues_at_now_ahead_of_a_later_index) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto init = *b.k->current_thread(CpuId::boot());
+  auto q = rq_spawn(b);
+  auto h = rq_spawn(b);
+  QREQUIRE(q.has_value() && h.has_value());
+  QREQUIRE(rq_start(b, *q, b.h.root_sched.raw()) == Status::Ok);  // Q at t
+  const u64 hi = new_sched(b);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {hi, 0u, 60u, 0, 0, 0})) == Status::Ok);
+  QREQUIRE(runs(rq_on_boot(b, syscall::kThreadStart, {h->h, hi, 0u, 0, 0, 0}), h->tid));  // preempts init
+  // init was re-queued at now = t: it ties with Q and wins on index (now + 1 would put Q first).
+  QEXPECT(runs(rq_on_boot(b, syscall::kAddrWait, {0x2u, kScratchVa, 0u, ~0ull, 0, 0}), init));
+}
+
+QTEST(a_resumed_thread_keeps_its_arrival) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 root = b.h.root_sched.raw();
+  auto c = rq_spawn(b);  // lower index
+  auto t = rq_spawn(b);
+  QREQUIRE(c.has_value() && t.has_value());
+  QREQUIRE(rq_start(b, *t, root) == Status::Ok);  // T arrives at t0
+  b.hw.advance_time(100u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(rq_start(b, *c, root) == Status::Ok);  // C arrives at t0 + 100
+  auto sp = b.sys(syscall::kThreadSuspend, {t->h, 0u, 0, 0, 0, 0});
+  QREQUIRE(sp.has_value() && sp->comp.status == Status::Ok);
+  put(b, kScratchVa, Span<const u8>(close_item(sp->comp.r0)));
+  QREQUIRE(status_of(b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})) == Status::Ok);
+  // T kept t0, so it runs before C although C has the lower index.
+  QEXPECT(runs(rq_on_boot(b, syscall::kThreadYield, {}), t->tid));
+}
+
 QTEST_MAIN("swift_parity")
