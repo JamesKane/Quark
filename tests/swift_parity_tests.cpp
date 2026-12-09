@@ -5,7 +5,9 @@
 #include "qtest.hpp"
 
 #include <cstdint>
+#include <algorithm>
 #include <cstdio>
+#include <vector>
 
 import quark.std;
 import quark.abi;
@@ -1139,6 +1141,133 @@ QTEST(deadline_with_no_waiting_work_is_not_a_miss_and_arms_the_timer) {
   QEXPECT(b.hw.timers[0] && b.hw.timers[0]->ns == t0 + 400u);
   (void)tick_to(b, t0 + 400u);
   QEXPECT(info_class(b, s).r0 == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// SMP (Swift `SmpTests`): kicks, blocking suspend, kill kicks
+// ---------------------------------------------------------------------------
+namespace {
+Booted smp2() {
+  BootConfig cfg{};
+  cfg.cpus = 2;
+  return Booted(cfg);
+}
+Optional<SyscallResult> sys_on(Booted& b, CpuId cpu, u32 num, Array<u64, 6> args) {
+  return invoke_syscall(*b.k, b.hw, num, args, cpu);
+}
+// Creates a thread in SELF from `cpu` and starts it on `sched` (pinned to `pinned` if given).
+u64 start_smp(Booted& b, CpuId cpu, u64 sched, Optional<u16> pinned) {
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = sys_on(b, cpu, syscall::kThreadCreate,
+                   {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!tc || tc->comp.status != Status::Ok) return 0u;
+  (void)sim_entry(*b.k, b.hw, cpu,
+                  EntrySyscall{syscall::kThreadStart, {tc->comp.r0, sched, pinned ? 1u + *pinned : 0u, 0, 0, 0}});
+  return tc->comp.r0;
+}
+std::vector<u16> kicks(const Booted& b) { return {b.hw.kicks.begin(), b.hw.kicks.end()}; }
+}  // namespace
+
+QTEST(thread_becoming_ready_kicks_idle_cpu) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntryTimer{}).holds<ExitIdle>());
+  QEXPECT(b.hw.kicks.empty());
+  (void)start_smp(b, CpuId::boot(), b.h.root_sched.raw(), nullopt);
+  QEXPECT(kicks(b) == std::vector<u16>{1});
+  const Exit e = sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QREQUIRE(e.holds<ExitRun>());
+  QEXPECT(Optional<GenId<ThreadTag>>{e.get<ExitRun>().thread} != b.k->current_thread(CpuId::boot()));
+  b.hw.kicks.clear();
+  (void)sys_on(b, CpuId::boot(), syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  QEXPECT(b.hw.kicks.empty());
+}
+
+QTEST(higher_priority_wake_kicks_cpu_running_lower) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  (void)start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const auto on1 = b.k->current_thread(CpuId{1});
+  QREQUIRE(on1.has_value());
+  b.hw.kicks.clear();
+  auto hi = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(hi.has_value() && hi->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {hi->comp.r0, 0u, 60u, 0, 0, 0})) == Status::Ok);
+  (void)start_smp(b, CpuId::boot(), hi->comp.r0, Optional<u16>{1u});
+  QEXPECT(kicks(b) == std::vector<u16>{1});
+  const Exit e = sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QREQUIRE(e.holds<ExitRun>());
+  QEXPECT(e.get<ExitRun>().thread != *on1);
+}
+
+QTEST(suspend_waits_until_target_leaves_cpu) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 th = start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const auto victim = *b.k->current_thread(CpuId{1});
+  b.hw.kicks.clear();
+  const auto before = b.k->last_completion(init);
+
+  const Exit e1 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {th, 0, 0, 0, 0, 0}});
+  QEXPECT(e1.holds<ExitIdle>());
+  QEXPECT(b.k->last_completion(init) == before);  // no completion yet
+  QEXPECT(kicks(b) == std::vector<u16>{1});
+  QEXPECT(b.k->current_thread(CpuId{1}) == victim);
+
+  b.hw.kicks.clear();
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}), init));
+  const auto tok = b.k->last_completion(init);
+  QREQUIRE(tok.has_value());
+  QEXPECT(tok->status == Status::Ok);
+  QEXPECT(!b.k->current_thread(CpuId::boot()).has_value());
+
+  auto r = sys_on(b, CpuId{1}, syscall::kThreadReadState, {th, 0u, kScratchVa, 160u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok);
+
+  b.hw.kicks.clear();
+  put(b, kScratchVa, Span<const u8>(close_item(tok->r0)));
+  (void)sys_on(b, CpuId{1}, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QEXPECT(b.hw.kicks.empty());
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}}), victim));
+}
+
+QTEST(thread_not_running_stopped_without_waiting) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const u64 th = start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{1u});
+  auto r = sys_on(b, CpuId::boot(), syscall::kThreadSuspend, {th, 0, 0, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok);
+  QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}).holds<ExitIdle>());
+}
+
+QTEST(thread_killed_while_running_elsewhere_kicks_its_cpu) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  auto dc = sys_on(b, CpuId::boot(), syscall::kDomainCreate, {4u, 16u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = sys_on(b, CpuId::boot(), syscall::kThreadCreate, {dc->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  (void)sys_on(b, CpuId::boot(), syscall::kThreadStart, {tc->comp.r0, b.h.root_sched.raw(), 2u, 0, 0, 0});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  QREQUIRE(b.k->current_thread(CpuId{1}).has_value());
+  b.hw.kicks.clear();
+  (void)sys_on(b, CpuId::boot(), syscall::kDomainKill, {dc->comp.r0, 0, 0, 0, 0, 0});
+  for (u32 i = 0; i < 20u && b.k->current_thread(CpuId{1}); ++i) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  }
+  QEXPECT(!b.k->current_thread(CpuId{1}).has_value());
+  const auto ks = kicks(b);
+  QEXPECT(std::find(ks.begin(), ks.end(), u16{1}) != ks.end());
+  QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}}).holds<ExitIdle>());
 }
 
 QTEST_MAIN("swift_parity")

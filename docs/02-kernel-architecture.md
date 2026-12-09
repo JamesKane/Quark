@@ -15,7 +15,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 - **`Entry`** (`qstd::Variant`, `src/core/hw.cppm`): `EntrySyscall{ number, args }`, `EntryFault{ info }`, `EntryTimer{}`, `EntryLine{ SlotIdx<LineTag> }`, `EntryIoFault{}`, `EntryCrossCpu{}`.
 - **`Exit`** (`qstd::Variant`): `ExitRun{ GenId<ThreadTag> }`, `ExitIdle{}`, `ExitHalt{ uint8_t code }`.
-- **Single-entry discipline:** A halt (`DEBUG_OP` 1 from the root domain) is sticky: every later entry returns the same `ExitHalt`. Otherwise every entry samples `hw.now()`, sweeps draining frames and DMA loans, handles the event (timers also expire blocked-call deadlines and lease grace deadlines), advances dying-domain teardown by a bounded budget, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, and re-arms `hw.set_timer(cpu, deadline)` with the earliest deadline. `hw.notify(cpu)` kicks a remote CPU when a thread running there must stop. Right after sampling `hw.now()`, `account_running(cpu)` charges the time since that CPU's previous entry to the thread that was running on it (idle time is not charged).
+- **Single-entry discipline:** A halt (`DEBUG_OP` 1 from the root domain) is sticky: every later entry returns the same `ExitHalt`. Otherwise every entry samples `hw.now()`, sweeps draining frames and DMA loans, handles the event (timers also expire blocked-call deadlines and lease grace deadlines), advances dying-domain teardown by a bounded budget, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, and re-arms `hw.set_timer(cpu, deadline)` with the earliest deadline. **Cross-CPU kicks:** `hw.notify(cpu)` is sent at most once until that CPU next finishes an entry. At the end of every entry, each other CPU that needs one is kicked: an idle CPU with an eligible ready thread, a CPU whose thread must stop, or a CPU running below the best ready thread it may take. A CPU whose running thread is killed is also kicked. Right after sampling `hw.now()`, `account_running(cpu)` charges the time since that CPU's previous entry to the thread that was running on it (idle time is not charged).
 
 ---
 
@@ -39,9 +39,10 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
   - `ThreadDying{ exit_code }`
 
   The fault binding, CPU placement (`PlacementFloating`/`PlacementPinned`), priority-inheritance state and last syscall `Completion` live on `ThreadRecord` itself.
-- **Execution (`ExecState`):** `ExecReady{ queued_level }`, `ExecRunning{ cpu, needs_init_frame }`, `ExecBlocked{ reason, deadline }`, `ExecInFault{ token }`. `BlockReason` is `BlockIpcReply`, `BlockIpcReceive`, `BlockWaitSet`, `BlockAddrWait`, or `BlockStopped`.
+- **Execution (`ExecState`):** `ExecReady{ queued_level }`, `ExecRunning{ cpu, needs_init_frame }`, `ExecBlocked{ reason, deadline }`, `ExecInFault{ token }`. `BlockReason` is `BlockIpcReply`, `BlockIpcReceive`, `BlockWaitSet`, `BlockAddrWait`, `BlockStopped`, `BlockThrottled` (budgets) or `BlockSuspending` (a `THREAD_SUSPEND` caller waiting for its target to stop).
 - **Suspension (`StopOverlay`):** `StopRunning{}`, `StopStopping{ active_tokens, settle }`, `StopStopped{ active_tokens }`.
   - A `Stopping` thread becomes `Stopped` (`ExecBlocked{ BlockStopped }`) the next time its CPU passes through `Kernel::entry`; a remote CPU is kicked with `hw.notify`.
+  - **`THREAD_SUSPEND` of a thread running on another CPU blocks the caller** (`BlockSuspending`) until the target has stopped. The token is then the caller's completion: `REVOKED` if the target was resumed or is dying first, or `PEER_DEAD` if it is gone. A target that is not running stops at once, and the token is returned immediately. Suspending a dying thread is `REVOKED`.
   - `SuspendMode::SettleSyscall` is recorded in `settle`, but has no distinct effect yet: there are no restartable syscall continuations to wait for.
   - `THREAD_WRITE_STATE` returns `NOT_STOPPED` unless the stop overlay is `StopStopped` or the thread is `InFault`. It returns `BUSY` if the overlay is `StopStopped` but the thread is not yet parked in `ExecBlocked{ BlockStopped }`.
   - Closing the last `SuspendToken` resumes the thread.

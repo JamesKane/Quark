@@ -20,7 +20,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | done |
 | B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | done |
 | C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | done |
-| SMP | Sched | Per-CPU kick flags, `kick_others` on every entry, kick on kill; `THREAD_SUSPEND` of a thread running elsewhere blocks the caller until stopped (`settleSuspendWaiters`) | M | todo |
+| SMP | Sched | Per-CPU kick flags, `kick_others` on every entry, kick on kill; `THREAD_SUSPEND` of a thread running elsewhere blocks the caller until stopped (`settleSuspendWaiters`) | M | done |
 | D | Memory | Real copy-on-write: frame sharing, CoW write-fault break, loaned pages copied, source write-protect + flush, `DMA_ATTACH` breaks CoW | L | todo |
 | E | Memory | K-bounded step machines (`startMemCloneOp`, `startMemBreakOp`, `startRegionInstallOp`): library API only, no syscall uses them in Swift | M | todo |
 | L1 | Hardware | Six-state lease lifecycle with ordered resumable sever steps and `hardwareStalled` fail-closed; timer-driven quiesce/sever | L | todo |
@@ -98,7 +98,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | RegionTreeTests (1) | | todo (verify) |
 | RegisterStateTests (2) | `thread_suspend_state_tls_and_interrupt` | partial (Q3) |
 | SettleSuspendTests (2) | | todo (verify) |
-| SmpTests (6) | | todo (SMP) |
+| SmpTests (6) | | done (`swift_parity`: five ports; the fuzzer maps to `lifecycle_fault::multi_domain_two_cpu_fuzz`) |
 | StepMachinesTests (4) | | todo (E, G) |
 | TeardownTests (2) | | todo (verify) |
 | TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |

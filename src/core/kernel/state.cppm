@@ -770,6 +770,44 @@ class KernelStateBase {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // Cross-CPU kicks (Swift `kickCpu` / `kickOthers` / `cpuNeedsEntry`)
+  // -------------------------------------------------------------------------
+  /// Notifies `cpu` unless it already has a kick pending (cleared when it next finishes an entry).
+  template <HwDevice H>
+  void kick_cpu(H& hw, CpuId cpu) noexcept {
+    if (cpu.index() >= config_.cpus || kick_[cpu.index()]) return;
+    kick_[cpu.index()] = true;
+    hw.notify(cpu);
+  }
+
+  /// Whether `cpu` must enter the kernel: idle with an eligible ready thread, running a thread
+  /// that must stop, or running one below the best ready thread it may take.
+  bool cpu_needs_entry(CpuId cpu) const noexcept {
+    KernelThreadStore ts{const_cast<KernelArenas*>(&arenas_)};
+    const auto best = rq_best_for(rq_, ts, cpu);
+    const auto cur = current_[cpu.index()];
+    if (!cur) return best.has_value();
+    auto t = arenas_.threads.get(*cur);
+    if (!t) return false;
+    if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>(); act && act->stop.holds<StopStopping>()) {
+      return true;
+    }
+    if (best) {
+      if (auto bk = ts.rq_key(*best); bk && bk->level > (*t)->prio.effective()) return true;
+    }
+    return false;
+  }
+
+  template <HwDevice H>
+  void kick_others(H& hw, CpuId cpu) noexcept {
+    if (config_.cpus <= 1) return;
+    for (u16 i = 0; i < config_.cpus; ++i) {
+      const CpuId c = *CpuId::from_index(i);
+      if (c != cpu && !kick_[c.index()] && cpu_needs_entry(c)) kick_cpu(hw, c);
+    }
+  }
+
   /// Budget-driven timer deadlines (Swift `nextWakeup`): the end of each spent window that has
   /// throttled threads, and when the running thread's chain will run out.
   qstd::Optional<Instant> budget_wakeup(CpuId cpu) const noexcept {
@@ -1089,6 +1127,8 @@ class KernelStateBase {
   qstd::Optional<u8> halted_{};
   // Set when a charge spends a budget (or a budget changes): throttle_exhausted must look.
   bool spent_check_{false};
+  // Per-CPU pending kick (hw.notify sent, not yet answered by an entry on that CPU).
+  qstd::Array<bool, kMaxCpus> kick_{};
   u32 dying_domains_{0};
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
   qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};

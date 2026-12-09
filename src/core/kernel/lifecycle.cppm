@@ -157,6 +157,30 @@ class KernelLifecycleBase : protected KernelHwBase {
 
 
 
+  /// Completes THREAD_SUSPEND callers whose target has now stopped (Swift
+  /// `settleSuspendWaiters`): OK with the token once stopped, REVOKED if it is no longer
+  /// stopping (resumed or dying), PEER_DEAD if it is gone.
+  void settle_suspend_waiters() noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      const auto waiter = arenas_.threads.gen_id(tidx);
+      const auto* t = arenas_.threads.get_idx(tidx);
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+      const auto* sw = blk ? blk->reason.get_if<BlockSuspending>() : nullptr;
+      if (!waiter || sw == nullptr) continue;
+      Completion comp{Status::PeerDead, 0, 0, 0};
+      if (auto target = arenas_.threads.get(sw->target)) {
+        const auto* ta = (*target)->lifecycle.get_if<ThreadActive>();
+        if (ta != nullptr && ta->stop.holds<StopStopping>()) continue;
+        comp = (ta != nullptr && ta->stop.holds<StopStopped>())
+                   ? Completion{Status::Ok, sw->token.raw(), 0, 0}
+                   : Completion{Status::Revoked, 0, 0, 0};
+      }
+      wake_thread_with_completion(*waiter, comp);
+    }
+  }
+
   void destroy_sched(SlotIdx<SchedTag> sched_idx) noexcept {
     const auto* s = arenas_.scheds.get_idx(sched_idx);
     if (s == nullptr || s->retired) return;
@@ -222,9 +246,12 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (!tid || t == nullptr) return;
     const SlotIdx<DomainTag> owner_idx = t->domain.idx;
 
-    // Clear from any CPU current_ slot
+    // Clear from any CPU current_ slot, and kick that CPU so it stops running the thread.
     for (usize c = 0; c < config_.cpus; ++c) {
-      if (current_[c] == *tid) current_[c].reset();
+      if (current_[c] == *tid) {
+        current_[c].reset();
+        kick_cpu(hw, *CpuId::from_index(static_cast<u16>(c)));
+      }
     }
     unlink_throttled(tidx);
 
@@ -1473,6 +1500,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (tres->id == tid) { err(ValidationError::InvalidRange); return; }
               auto t_res = arenas_.threads.get(tres->id);
               if (!t_res) { err(CapError::Revoked); return; }
+              if ((*t_res)->lifecycle.holds<ThreadDying>()) { err(CapError::Revoked); return; }
               const auto* act0 = (*t_res)->lifecycle.get_if<ThreadActive>();
               if (act0 == nullptr) { err(ValidationError::InvalidRange); return; }
               const u16 cur_cnt = stop_count(act0->stop);
@@ -1490,13 +1518,15 @@ class KernelLifecycleBase : protected KernelHwBase {
                 return;
               }
 
+              bool stopping = false;
               if (auto tm = arenas_.threads.get_mut(tres->id)) {
                 if (auto* act = (*tm)->lifecycle.get_if<ThreadActive>()) {
                   if (const auto* run = act->exec.get_if<ExecRunning>()) {
                     const bool prev_settle =
                         act->stop.holds<StopStopping>() && act->stop.get<StopStopping>().settle;
                     act->stop = StopStopping{next_cnt, (r.mode == SuspendMode::SettleSyscall) || prev_settle};
-                    hw.notify(run->cpu);
+                    kick_cpu(hw, run->cpu);
+                    stopping = true;
                   } else if (act->exec.holds<ExecReady>()) {
                     act->stop = StopStopped{next_cnt};
                     act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
@@ -1507,6 +1537,17 @@ class KernelLifecycleBase : protected KernelHwBase {
               }
               KernelThreadStore ts{&arenas_};
               rq_sync(rq_, ts, tres->id.idx);
+              if (stopping) {
+                // The target is running on another CPU: wait until it has stopped; the token
+                // is the completion then (Swift).
+                if (auto cm = arenas_.threads.get_mut(tid)) {
+                  if (auto* cact = (*cm)->lifecycle.get_if<ThreadActive>()) {
+                    cact->exec = ExecBlocked{BlockSuspending{tres->id, *h}, qstd::nullopt};
+                  }
+                }
+                current_[cpu.index()].reset();
+                return;
+              }
               ok(h->raw());
             },
 

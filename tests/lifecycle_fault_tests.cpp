@@ -956,24 +956,35 @@ QTEST(severity_bugs_regression) {
   QREQUIRE(ex_c1.holds<ExitRun>());
   const auto c1_tid = *k.current_thread(CpuId{1});
 
-  // CPU 0 suspends t_cpu1 -> sets StopStopping and kicks CPU 1!
+  // CPU 0 suspends t_cpu1 -> sets StopStopping, kicks CPU 1, and blocks until it has stopped
+  // (Swift `suspendWaitsUntilTargetLeavesCpu`).
   const usize kicks_before = hw.kicks.size();
-  auto susp_c1 = invoke_syscall(k, hw, syscall::kThreadSuspend, {t_cpu1->comp.r0, 0u, 0, 0, 0, 0});
-  QREQUIRE(susp_c1.has_value() && susp_c1->comp.status == Status::Ok);
+  Exit ex_susp = sim_entry(k, hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {t_cpu1->comp.r0, 0u, 0, 0, 0, 0}});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(ex_susp.holds<ExitIdle>());
   QEXPECT(hw.kicks.size() == kicks_before + 1u);
 
-  // CPU 1 handles EntryCrossCpu -> settle_stop parks t_cpu1 as StopStopped, CPU 1 goes idle!
-  Exit ex_idle = sim_entry(k, hw, CpuId{1}, EntryCrossCpu{});
+  // CPU 1 handles EntryCrossCpu -> settle_stop parks t_cpu1 as StopStopped, which completes the
+  // suspend: CPU 1 picks up the woken root thread, whose completion is the token.
+  Exit ex_c1b = sim_entry(k, hw, CpuId{1}, EntryCrossCpu{});
   QREQUIRE(k.check_invariants().has_value());
-  QEXPECT(ex_idle.holds<ExitIdle>());
-  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+  QEXPECT(ex_c1b.holds<ExitRun>() && ex_c1b.get<ExitRun>().thread == h.root_thread);
+  QEXPECT(k.current_thread(CpuId{1}) != c1_tid);
+  auto tok = k.last_completion(h.root_thread);
+  QREQUIRE(tok.has_value() && tok->status == Status::Ok);
 
   // Bug 6: ThreadInterrupt on a merely-suspended thread must NOT overwrite its last_completion!
   const auto saved_comp = k.last_completion(c1_tid);
-  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInterrupt, {t_cpu1->comp.r0, 0, 0, 0, 0, 0})
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInterrupt, {t_cpu1->comp.r0, 0, 0, 0, 0, 0}, CpuId{1})
               ->comp.status == Status::Ok);
   QEXPECT(k.last_completion(c1_tid) == saved_comp);
-  QREQUIRE(close_one(susp_c1->comp.r0));
+  {
+    Array<u8, CloseItem::kSize> cl{};
+    write_u64_le(Span<u8>(cl), 0x08, tok->r0);
+    QREQUIRE(hw.write_user(root_dom, scratch_ptr, cl).has_value());
+    auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0}, CpuId{1});
+    QREQUIRE(r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u);
+  }
 
   // Verify the 3 new invariant checks catch deliberate corruption:
   auto& arenas = const_cast<KernelArenas&>(k.arenas());
@@ -1146,30 +1157,35 @@ QTEST(parent_kill_and_2cpu_settle_regression) {
   QREQUIRE(ex1.holds<ExitRun>());
   const auto t1_tid = *k.current_thread(CpuId{1});
 
-  // CPU 0 suspends t1 -> StopStopping
-  auto susp = invoke_syscall(k, hw, syscall::kThreadSuspend, {t1_h, 0u, 0, 0, 0, 0});
-  QREQUIRE(susp.has_value() && susp->comp.status == Status::Ok);
-  const u64 susp_h = susp->comp.r0;
+  // CPU 0 suspends t1 -> StopStopping; the caller (root) waits until t1 has stopped (Swift).
+  Exit ex_susp = sim_entry(k, hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {t1_h, 0u, 0, 0, 0, 0}});
+  QREQUIRE(k.check_invariants().has_value());
+  QEXPECT(ex_susp.holds<ExitIdle>());
 
-  // Before EntryCrossCpu, CPU 1 executes IpcRecv (blocks on ep) -> must settle to StopStopped!
+  // Before EntryCrossCpu, CPU 1 executes IpcRecv (blocks on ep) -> must settle to StopStopped,
+  // which completes the suspend: CPU 1 then runs the woken root thread.
   Exit ex_blk = sim_entry(k, hw, CpuId{1},
                           EntrySyscall{syscall::kIpcRecv,
                                        {ep_h, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
   QREQUIRE(k.check_invariants().has_value());
-  QEXPECT(ex_blk.holds<ExitIdle>());
-  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+  QEXPECT(ex_blk.holds<ExitRun>() && ex_blk.get<ExitRun>().thread == h.root_thread);
+  auto tok = k.last_completion(h.root_thread);
+  QREQUIRE(tok.has_value() && tok->status == Status::Ok);
+  const u64 susp_h = tok->r0;
 
   // ThreadReadState must succeed (NOT Status::NotStopped)!
-  auto rs = invoke_syscall(k, hw, syscall::kThreadReadState, {t1_h, 0u, kScratchVa, 160u, 0, 0});
+  auto rs = invoke_syscall(k, hw, syscall::kThreadReadState, {t1_h, 0u, kScratchVa, 160u, 0, 0}, CpuId{1});
   QREQUIRE(rs.has_value());
   QEXPECT(rs->comp.status == Status::Ok);
 
-  // Send a message to ep from a second thread -> wakes t1 from BlockIpcReceive to ExecReady,
-  // but t1 is still StopStopped so CPU 1 MUST remain idle!
-  auto t2 = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  // Send a message to ep from a second thread on CPU 0 -> wakes t1 from BlockIpcReceive, but
+  // t1 is still StopStopped so it MUST NOT run.
+  auto t2 = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0}, CpuId{1});
   QREQUIRE(t2.has_value() && t2->comp.status == Status::Ok);
-  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {t2->comp.r0, *sc_70, 1u, 0, 0, 0})
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {t2->comp.r0, *sc_70, 1u, 0, 0, 0}, CpuId{1})
                ->comp.status == Status::Ok);
+  Exit ex_t2 = sim_entry(k, hw, CpuId::boot(), EntryCrossCpu{});
+  QREQUIRE(ex_t2.holds<ExitRun>());
   QREQUIRE(k.current_thread(CpuId::boot()) != h.root_thread);
   MsgBlock call_msg{};
   call_msg.data_len = 4u;
@@ -1178,17 +1194,23 @@ QTEST(parent_kill_and_2cpu_settle_regression) {
   (void)sim_entry(k, hw, CpuId::boot(),
                   EntrySyscall{syscall::kIpcCall, {ep_h, kMsgVa2, 0xFFFF'FFFF'FFFF'FFFFull, 0, 0, 0}});
   QREQUIRE(k.check_invariants().has_value());
-  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
 
-  // Schedule CPU 1 -> t1 MUST NOT run while suspend token is still held!
+  // Schedule CPU 1 -> t1 MUST NOT run while the suspend token is still held!
   Exit ex_still_stopped = sim_entry(k, hw, CpuId{1}, EntryTimer{});
   QREQUIRE(k.check_invariants().has_value());
-  QEXPECT(ex_still_stopped.holds<ExitIdle>());
-  QEXPECT(!k.current_thread(CpuId{1}).has_value());
+  QEXPECT(!(ex_still_stopped.holds<ExitRun>() && ex_still_stopped.get<ExitRun>().thread == t1_tid));
+  QEXPECT(k.current_thread(CpuId{1}) == h.root_thread);
 
-  // Close suspend token -> t1 becomes runnable and runs on CPU 1 with IpcRecv Ok completion!
-  QREQUIRE(close_one(susp_h));
-  Exit ex_resumed = sim_entry(k, hw, CpuId{1}, EntryTimer{});
+  // Close suspend token -> t1 becomes runnable; once root yields CPU 1, t1 runs with its
+  // IpcRecv Ok completion!
+  {
+    Array<u8, CloseItem::kSize> cl{};
+    write_u64_le(Span<u8>(cl), 0x08, susp_h);
+    QREQUIRE(hw.write_user(root_dom, scratch_ptr, cl).has_value());
+    auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0}, CpuId{1});
+    QREQUIRE(r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u);
+  }
+  Exit ex_resumed = sim_entry(k, hw, CpuId{1}, EntrySyscall{syscall::kThreadYield, {0, 0, 0, 0, 0, 0}});
   QREQUIRE(k.check_invariants().has_value());
   QREQUIRE(ex_resumed.holds<ExitRun>());
   QEXPECT(k.current_thread(CpuId{1}) == t1_tid);

@@ -85,8 +85,19 @@ class Kernel : protected KernelInvariantsBase {
     tc_sweep();
     throttle_exhausted(cpu);
     settle_stop(cpu, entry_tid);
+    settle_suspend_waiters();
 
     const Exit ex = schedule_cpu(hw, cpu);
+    // This entry answers any kick to this CPU; a thread that must stop here kicks it again.
+    kick_[cpu.index()] = false;
+    if (auto cur = current_[cpu.index()]) {
+      if (auto t = arenas_.threads.get(*cur)) {
+        if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>(); act && act->stop.holds<StopStopping>()) {
+          kick_cpu(hw, cpu);
+        }
+      }
+    }
+    kick_others(hw, cpu);
     arm_cpu_timer(hw, cpu);
     return ex;
   }

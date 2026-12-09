@@ -349,8 +349,15 @@ struct BlockThrottled {
   qstd::Optional<SlotIdx<ThreadTag>> next{};
   constexpr bool operator==(const BlockThrottled&) const noexcept = default;
 };
+/// THREAD_SUSPEND of a thread running on another CPU: the caller waits until `target` has
+/// stopped, then completes with `token` (Swift `.suspending` / `settleSuspendWaiters`).
+struct BlockSuspending {
+  GenId<ThreadTag> target;
+  HandleId token;
+  constexpr bool operator==(const BlockSuspending&) const noexcept = default;
+};
 using BlockReason = qstd::Variant<BlockIpcReply, BlockIpcReceive, BlockWaitSet, BlockAddrWait,
-                                  BlockStopped, BlockThrottled>;
+                                  BlockStopped, BlockThrottled, BlockSuspending>;
 
 struct StopRunning {
   constexpr bool operator==(const StopRunning&) const noexcept = default;
