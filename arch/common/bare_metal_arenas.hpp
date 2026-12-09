@@ -8,13 +8,14 @@ namespace quark::arch {
 // All fields default-initialize to zero so CheckNoRuntimeBloat keeps .data minimal.
 template <qstd::usize MaxDomains, qstd::usize MaxThreads, qstd::usize MaxMemories,
           qstd::usize MaxPageChunks, qstd::usize MaxRegions, qstd::usize MaxMappings,
-          qstd::usize MaxCapChunks, qstd::usize MaxCapDirs, qstd::usize MaxFrames>
+          qstd::usize MaxCapChunks, qstd::usize MaxCapDirs, qstd::usize MaxFrames,
+          qstd::usize MaxEndpoints = 8, qstd::usize MaxSignals = 8, qstd::usize MaxScheds = 8>
 struct BareMetalArenaBacking {
   qstd::Array<quark::core::Slot<quark::core::DomainRecord, quark::core::DomainTag>, MaxDomains>
       domains{};
   qstd::Array<quark::core::Slot<quark::core::ThreadRecord, quark::core::ThreadTag>, MaxThreads>
       threads{};
-  qstd::Array<quark::core::Slot<quark::core::SchedRecord, quark::core::SchedTag>, 8> scheds{};
+  qstd::Array<quark::core::Slot<quark::core::SchedRecord, quark::core::SchedTag>, MaxScheds> scheds{};
   qstd::Array<quark::core::Slot<quark::core::MemoryRecord, quark::core::MemoryTag>, MaxMemories>
       memories{};
   qstd::Array<quark::core::Slot<quark::core::PageChunkRecord, quark::core::PageChunkTag>,
@@ -29,10 +30,11 @@ struct BareMetalArenaBacking {
       cap_chunks{};
   qstd::Array<quark::core::Slot<quark::core::CapDirRecord, quark::core::CapDirTag>, MaxCapDirs>
       cap_dirs{};
-  qstd::Array<quark::core::Slot<quark::core::EndpointRecord, quark::core::EndpointTag>, 8>
+  qstd::Array<quark::core::Slot<quark::core::EndpointRecord, quark::core::EndpointTag>,
+              MaxEndpoints>
       endpoints{};
   qstd::Array<quark::core::Slot<quark::core::CallRecord, quark::core::CallTag>, 2 * MaxThreads> calls{};  // one fault-call slot per thread + IPC
-  qstd::Array<quark::core::Slot<quark::core::SignalRecord, quark::core::SignalTag>, 8> signals{};
+  qstd::Array<quark::core::Slot<quark::core::SignalRecord, quark::core::SignalTag>, MaxSignals> signals{};
   qstd::Array<quark::core::Slot<quark::core::WaitSetRecord, quark::core::WaitSetTag>, 4>
       waitsets{};
   qstd::Array<quark::core::Slot<quark::core::RegRecord, quark::core::RegTag>, 8> regs{};
