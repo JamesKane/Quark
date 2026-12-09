@@ -75,7 +75,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | DM1 | DMA | `DMA_DETACH` is polled: `BUSY` while the IOTLB sync is pending (handle kept); a failed sync quarantines, revokes and returns `BUSY` (`LeaseOps.swift:1577-1615`) | M | done (`swift_parity::dma_detach_keeps_pins_until_invalidation_drains`, `hw_caps::release_quarantine_retry_outcomes`; mutation-checked). `io_block` on failure kept (deviation, awaiting your decision) |
 | DM2 | DMA | Closing a loan handle without detaching fails closed: quarantines the stream (`LeaseOps.swift:1618-1651`) | M | done (`swift_parity::dma_attach_detach_and_fail_closed_quarantine`, `quarantine_release_waits_for_invalidation_drain`, `hw_caps::dma_attach_detach_and_io_fault_quarantine`; mutation-checked). Release of a failed loan needs a fresh flush (deviation, awaiting your decision) |
 | DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | done except the busy stream (Swift never sets `busy`) (`swift_parity::dma_attach_rights_and_overlap_with_a_detaching_loan`; checked against the Swift kernel). The `max_prot` rule is implemented but unreachable from memory handles today: a read-only memory lacks `Write`. Missing frame → `NO_MEMORY` |
-| LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | again and +4 done (`hw_caps::interrupt_lines_entry_line_and_ack`); `LEASE_ENDING` while draining waits on the lease phases (L3) |
+| LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | again and +4 done (`hw_caps::interrupt_lines_entry_line_and_ack`); done. The `LEASE_ENDING` arm matches Swift's `.draining` line state, which nothing in Swift sets (unreachable); a severed line's handles are revoked, so `LINE_ACK` answers `REVOKED` |
 | EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | lease half done (`swift_parity::lease_grace_expires_on_a_timer_entry`, `a_sever_waits_for_the_window_tlb_flush`); restarting threads wait on E |
 | LX1 | Leases | `OUT_OF_RANGE` → `INVALID` wherever Swift rejects with `invalidRange` (LEASE_MINT containment, HW_MINT, PART_MINT, trap ops, LEASE_QUERY) (`swift-lease-spec.md` §2.1, §4, §5, §8) | S | partly: HW_MINT, trap ops and LEASE_QUERY done; LEASE_MINT and PART_MINT come with LX5 and PA |
 | LX2 | HW_MINT | Stream: `UNSUPPORTED` before the rid check, `functionControl(.decodeAndMaster)`, r1 = iovaBits, r2 = granule; port trap r1 = 1; MSI r1 = r2 = 0; budget after validity (§4) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
@@ -99,14 +99,14 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | done (`swift_parity`) |
 | HwAgreementTests (5) | | done (`swift_parity`) |
-| HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | partial: four DMA tests ported and passing (one assertion gated on D, real CoW); `leaseTreeContainmentAndOrderedSever` and `leaseHardwareStalledFailClosed` wait on L1 |
+| HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | partial: all six ported and passing (`lease_tree_containment_and_ordered_sever`, `lease_hardware_stalled_fail_closed` and four DMA tests); one assertion gated on D (real CoW) |
 | IoFaultsTests (3) | `swift_parity::io_fault_*` | done |
 | IpcValidationTests (4) | | done (`swift_parity`: all four, including `lease_handle_counts_survive_copy_transfer_and_attenuation`) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
 | ModelCheckTests (2) | | todo (G) |
 | QuotaTests (1) | seeded fuzz | partial |
 | RegionTreeTests (1) | | done (`swift_parity`) |
-| RegisterStateTests (2) | `thread_suspend_state_tls_and_interrupt` | partial (Q3) |
+| RegisterStateTests (2) | `register_access_needs_stopped_thread_and_validates_image`, `new_thread_starts_with_entry_state_and_tls_reaches_frame` | done |
 | SettleSuspendTests (2) | | done (`swift_parity`; `defaultBuildIsFullyHardened` belongs to I, the bench knobs) |
 | BlockSuspendingInterrupt | | done (`swift_parity::an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_stops`, outcome checked against the Swift kernel) |
 | SmpTests (6) | | done (`swift_parity`: five ports; the fuzzer maps to `lifecycle_fault::multi_domain_two_cpu_fuzz`) |

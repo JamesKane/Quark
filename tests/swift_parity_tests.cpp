@@ -4568,4 +4568,73 @@ QTEST(a_dead_domains_loan_does_not_refund_its_slots_next_domain) {
   QEXPECT(r.b.k->check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// RegisterStateTests (Swift a1f3ae4). pc/sp are offsets from the user base, as in the other ports.
+// ---------------------------------------------------------------------------
+namespace {
+Array<u8, 160> rs_read_general(Booted& b, u64 th) {
+  Array<u8, 160> img{};
+  (void)b.sys(syscall::kThreadReadState, {th, 0u, kScratchVa, 160u, 0, 0});
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(img));
+  return img;
+}
+}  // namespace
+
+QTEST(register_access_needs_stopped_thread_and_validates_image) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  const u64 th = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 0, 0, 0, 0});
+
+  QEXPECT(status_of(b.sys(syscall::kThreadReadState, {th, 0u, kScratchVa, 160u, 0, 0})) == Status::NotStopped);
+  QEXPECT(status_of(b.sys(syscall::kThreadSuspend, {th, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadReadState, {th, 0u, kScratchVa, 152u, 0, 0})) == Status::Invalid);
+  auto rd = b.sys(syscall::kThreadReadState, {th, 0u, kScratchVa, 160u, 0, 0});
+  QEXPECT(rd.has_value() && rd->comp.status == Status::Ok && rd->comp.r0 == 160u);
+
+  Array<u8, 160> img{};
+  write_u64_le(Span<u8>(img), 16 * 8, base + 0x3'0000u);
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(img));
+  QEXPECT(status_of(b.sys(syscall::kThreadWriteState, {th, 0u, kScratchVa, 160u, 0, 0})) == Status::Invalid);
+
+  write_u64_le(Span<u8>(img), 15 * 8, base + 0x2'0000u);
+  write_u64_le(Span<u8>(img), 17 * 8, 0u);
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(img));
+  QEXPECT(status_of(b.sys(syscall::kThreadWriteState, {th, 0u, kScratchVa, 160u, 0, 0})) == Status::Ok);
+
+  Array<u8, 160> zero{};
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(zero));
+  const auto back = rs_read_general(b, th);
+  QEXPECT(read_u64_le(Span<const u8>(back), 15 * 8) == base + 0x2'0000u);
+  QEXPECT(read_u64_le(Span<const u8>(back), 17 * 8) == 0x202u);
+}
+
+QTEST(new_thread_starts_with_entry_state_and_tls_reaches_frame) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  const auto init_tid = b.k->current_thread(CpuId::boot());
+  QREQUIRE(init_tid.has_value());
+  const u64 th = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'1000u, base + 0x3'2000u, 77u, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 0, 0, 0, 0});
+
+  (void)b.sys(syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  QEXPECT(b.k->current_thread(CpuId::boot()) != init_tid);
+  (void)b.sys(syscall::kThreadSetTls, {0xAAA0u, 0xBBB0u, 0, 0, 0, 0});
+  (void)b.sys(syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  QEXPECT(b.k->current_thread(CpuId::boot()) == init_tid);
+
+  (void)b.sys(syscall::kThreadSuspend, {th, 0, 0, 0, 0, 0});
+  const auto img = rs_read_general(b, th);
+  QEXPECT(read_u64_le(Span<const u8>(img), 15 * 8) == base + 0x2'1000u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 16 * 8) == base + 0x3'2000u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 5 * 8) == 77u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 17 * 8) == 0x202u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 18 * 8) == 0xAAA0u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 19 * 8) == 0xBBB0u);
+}
+
 QTEST_MAIN("swift_parity")
