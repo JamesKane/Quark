@@ -13,7 +13,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | Q3 | Threads | `THREAD_SET_TLS`: `InvalidRange` if a pointer is `>= user.end`; tls stored in the thread record (`Kernel.swift:589-599`) | S | done |
 | Q4 | Sched | `SCHED_BIND` on a non-Active thread → `InvalidRange` (`ThreadOps.swift:990`) | S | done |
 | Q5 | Entry | Halt is sticky: every entry after a halt returns halt (`Kernel.swift:335`) | S | done |
-| Q6 | Boot | Root region and root sched handles lack `Destroy` (`Kernel.swift:273-291`) | S | todo |
+| Q6 | Boot | Root region and root sched handles lack `Destroy` (`Kernel.swift:273-291`) | S | done |
 | Q7 | Boot | Boot lease: manage handle (copy\|manage\|watch) + hold handle (all but manage); ports 0x100-0x3FF, wires 0-63, msi 32, quota 64 (`LeaseOps.swift:1729-1772`) | S | todo |
 | Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | todo |
 | Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | todo |

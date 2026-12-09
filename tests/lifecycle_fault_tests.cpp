@@ -194,9 +194,14 @@ QTEST(region_destroy_and_cap_destroy) {
   install_scratch_pages(hw, root_dom);
   const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
 
-  // Destroying root region must fail with Invalid
+  // The boot root-region handle lacks Destroy (Swift parity): REGION_DESTROY and CAP_DESTROY on
+  // it fail the rights check, and the root SchedContext handle is likewise not destroyable.
   QEXPECT(invoke_syscall(k, hw, syscall::kRegionDestroy, {h.root_region.raw(), 0, 0, 0, 0, 0})
-              ->comp.status == Status::Invalid);
+              ->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {h.root_region.raw(), 0, 0, 0, 0, 0})
+              ->comp.status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {h.root_sched.raw(), 0, 0, 0, 0, 0})
+              ->comp.status == Status::NoRights);
 
   // Create sub-region -> nested sub-region -> map memory inside nested sub-region
   auto sub1 = invoke_syscall(

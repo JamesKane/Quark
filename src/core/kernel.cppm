@@ -247,7 +247,9 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   if (auto* d = k.arenas_.domains.get_idx_mut(root_dom.idx)) {
     d->root_region = root_reg_res->idx;
   }
-  auto root_reg_h = k.cap_insert(root_dom.idx, RegionCap{*root_reg_res, RegionRights::all()});
+  // Like the Swift reference, init cannot destroy its root region or root SchedContext.
+  auto root_reg_h = k.cap_insert(
+      root_dom.idx, RegionCap{*root_reg_res, RegionRights::all().without(RegionRight::Destroy)});
   if (!root_reg_h) return qstd::Unexpected{root_reg_h.error()};
 
   // 3. Root SchedContext (default fixed priority 31, unlimited)
@@ -260,7 +262,8 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .runtime_ns = 0,
   });
   if (!root_sched_res) return qstd::Unexpected{SyscallError{root_sched_res.error()}};
-  auto root_sched_h = k.cap_insert(root_dom.idx, SchedCap{*root_sched_res, SchedRights::all()});
+  auto root_sched_h = k.cap_insert(
+      root_dom.idx, SchedCap{*root_sched_res, SchedRights::all().without(SchedRight::Destroy)});
   if (!root_sched_h) return qstd::Unexpected{root_sched_h.error()};
 
   // 4. Install read-only BootInfo page at config.user.base
