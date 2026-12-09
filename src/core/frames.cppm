@@ -101,6 +101,17 @@ class FrameTable {
     return FrameTable(backing, free_head, free_count, granule);
   }
 
+  /// Restores a cloned table, draining count included (host model checker).
+  static constexpr FrameTable restore(qstd::Span<FrameView> backing,
+                                      qstd::Optional<SlotIdx<FrameTag>> free_head,
+                                      u32 free_count,
+                                      u32 draining_count,
+                                      Granule granule) noexcept {
+    FrameTable t(backing, free_head, free_count, granule);
+    t.draining_count_ = draining_count;
+    return t;
+  }
+
   constexpr usize capacity() const noexcept { return frames_.size(); }
   constexpr u32 free_count() const noexcept { return free_count_; }
   constexpr u32 draining_count() const noexcept { return draining_count_; }

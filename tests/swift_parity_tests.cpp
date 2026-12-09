@@ -10,11 +10,13 @@
 #include <utility>
 #include <vector>
 #include <map>
+#include <memory>
 
 import quark.std;
 import quark.abi;
 import quark.core;
 import quark.sim;
+import quark.sim.checker;
 
 using namespace qstd;
 using namespace quark::abi;
@@ -5244,6 +5246,391 @@ QTEST(a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
   QEXPECT(b.hw.lookup_mapping(kRootDom, va).has_value() &&
           b.hw.lookup_mapping(kRootDom, va)->prot == PageProt::ReadWrite);
   QEXPECT(b.k->check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// ModelCheckTests (Swift a1f3ae4) and the BFS step-machine test: breadth-first model checking
+// over cloned machines (ledger G).
+// ---------------------------------------------------------------------------
+namespace {
+std::unique_ptr<SimMachine> mc_compact() {
+  auto m = SimMachine::boot(rb_compact());
+  QEXPECT(m != nullptr);
+  return m;
+}
+SlotIdx<DomainTag> mc_dom(const SimMachine& m) {
+  return m.k->arenas().threads.get(*m.k->current_thread(CpuId::boot())).value()->domain.idx;
+}
+void mc_map_scratch(SimMachine& m) {
+  QEXPECT(m.hw.map_direct(mc_dom(m), Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite,
+                          CoherenceClass::Cached)
+              .has_value());
+}
+void mc_write(SimMachine& m, u64 va, Span<const u8> bytes) {
+  (void)m.hw.write_user(mc_dom(m), *UserPtr::from_raw(va), bytes);
+}
+// One syscall entry on the boot CPU; the completion when the call finished in this entry (Swift
+// `lastCompletion[.boot]`), else none. C++ keeps completions on the thread, so a sentinel tells
+// a finished call from a blocked one and is taken back off when nothing replaced it.
+Optional<Completion> mc_sys(SimMachine& m, u32 num, Array<u64, 6> a = {0, 0, 0, 0, 0, 0}) {
+  auto cur = m.k->current_thread(CpuId::boot());
+  if (!cur) return nullopt;
+  auto& ar = const_cast<KernelArenas&>(m.k->arenas());
+  const Completion mark{Status::Ok, 0x5EB7'1E5E'5EB7'1E5Eull, 0x5EB7u, 0x1E5Eu};
+  const Completion saved = ar.threads.named_mut(*cur)->last_completion;
+  ar.threads.named_mut(*cur)->last_completion = mark;
+  (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntrySyscall{num, a});
+  auto* t = ar.threads.named_mut(*cur);
+  if (t == nullptr) return nullopt;
+  if (t->last_completion == mark) {
+    t->last_completion = saved;
+    return nullopt;
+  }
+  return t->last_completion;
+}
+void mc_close(SimMachine& m, u64 h) {
+  CloseItem it{};
+  it.h = h;
+  mc_write(m, kScratchVa, Span<const u8>(it.to_bytes()));
+  (void)mc_sys(m, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+}
+u64 mc_mix(u64 h, u64 v) { return (h ^ v) * 0x100'0000'01b3ull; }
+}  // namespace
+
+// The C++ checker's own guarantees: a clone equals its source and shares nothing with it.
+QTEST(a_cloned_machine_equals_its_source_and_shares_nothing) {
+  auto m = mc_compact();
+  QREQUIRE(m != nullptr);
+  mc_map_scratch(*m);
+  (void)mc_sys(*m, syscall::kEndpointCreate);
+  auto before = m->clone();
+  auto c = m->clone();
+  QEXPECT(c->k->state_equals(*m->k));
+  QEXPECT(c->hw == m->hw);
+  QEXPECT(c->k->state_bucket() == m->k->state_bucket());
+  QEXPECT(mc_sys(*c, syscall::kEndpointCreate).has_value());
+  QEXPECT(!c->k->state_equals(*m->k));
+  QEXPECT(m->k->state_equals(*before->k));
+  QEXPECT(m->hw == before->hw);
+  QEXPECT(!m->check_all().has_value() && !c->check_all().has_value());
+}
+
+QTEST(bfs_dedups_states_and_reports_a_counterexample_trace) {
+  struct St {
+    bool operator==(const St&) const = default;
+    u64 hash() const { return 0; }
+  };
+  // A step that changes nothing folds into the initial state.
+  auto same = bfs_explore<u8>(
+      mc_compact(), St{}, [](SimMachine&, const St&) { return std::vector<u8>{0u}; },
+      [](SimMachine&, St&, u8) {}, BfsConfig{8, 100});
+  QREQUIRE(same.report.has_value());
+  QEXPECT(same.report->visited_states == 1u);
+  QEXPECT(same.report->transitions_checked == 1u);
+  QEXPECT(same.report->exhausted());
+  // A model that never repeats stops at the depth bound with its frontier unexpanded.
+  struct Count {
+    u32 n{0};
+    bool operator==(const Count&) const = default;
+    u64 hash() const { return n; }
+  };
+  auto deep = bfs_explore<u8>(
+      mc_compact(), Count{}, [](SimMachine&, const Count&) { return std::vector<u8>{0u}; },
+      [](SimMachine&, Count& c, u8) { ++c.n; }, BfsConfig{3, 100});
+  QREQUIRE(deep.report.has_value());
+  QEXPECT(deep.report->visited_states == 4u);
+  QEXPECT(deep.report->max_depth_reached == 3u);
+  QEXPECT(deep.report->coverage == (Coverage{CoverageKind::DepthBounded, 1u}));
+  auto capped = bfs_explore<u8>(
+      mc_compact(), Count{}, [](SimMachine&, const Count&) { return std::vector<u8>{0u}; },
+      [](SimMachine&, Count& c, u8) { ++c.n; }, BfsConfig{10, 3});
+  QREQUIRE(capped.report.has_value());
+  QEXPECT(capped.report->visited_states == 3u && capped.report->coverage.kind == CoverageKind::StateCapped);
+  // A step that breaks an invariant comes back with the actions that led to it.
+  auto bad = bfs_explore<u8>(
+      mc_compact(), St{}, [](SimMachine&, const St&) { return std::vector<u8>{0u, 1u}; },
+      [](SimMachine& m, St&, u8 a) {
+        if (a == 1u) {
+          (void)mc_sys(m, syscall::kEndpointCreate);
+          auto& ar = const_cast<KernelArenas&>(m.k->arenas());
+          ar.endpoints.get_idx_mut(*SlotIdx<EndpointTag>::from_raw(0u))->handle_refs += 1u;
+        }
+      },
+      BfsConfig{8, 100});
+  QREQUIRE(bad.counterexample.has_value());
+  QEXPECT(bad.counterexample->error.invariant.has_value());
+  QEXPECT(bad.counterexample->trace == std::vector<u8>{1u});
+}
+
+QTEST(bfs_suspend_fault_interleavings) {
+  struct ModelState {
+    u64 worker_h;
+    u64 ep_h;
+    std::vector<u64> suspend_tokens;
+    std::vector<u64> fault_tokens;
+    bool operator==(const ModelState&) const = default;
+    u64 hash() const {
+      u64 h = mc_mix(mc_mix(0u, worker_h), ep_h);
+      for (u64 t : suspend_tokens) h = mc_mix(h, t);
+      h = mc_mix(h, ~u64{0});
+      for (u64 t : fault_tokens) h = mc_mix(h, t);
+      return h;
+    }
+  };
+  enum class K : u8 { Yield, Suspend, CloseSuspend, FaultBreakpoint, RecvFault, ResolveFault, CloseFault, InterruptWorker };
+  struct Act {
+    K k;
+    usize i{0};
+    u64 disp{0};
+  };
+
+  auto m = mc_compact();
+  QREQUIRE(m != nullptr);
+  mc_map_scratch(*m);
+  const u64 worker_h = mc_sys(*m, syscall::kThreadCreate, {HandleId::self_handle().raw(), 0x20000u, 0x30000u, 0, 0, 0})->r0;
+  const u64 ep_h = mc_sys(*m, syscall::kEndpointCreate)->r0;
+  (void)mc_sys(*m, syscall::kFaultBind, {worker_h, ep_h, 0, 0, 0, 0});
+  (void)mc_sys(*m, syscall::kThreadStart, {worker_h, m->h.root_sched.raw(), 0, 0, 0, 0});
+
+  auto out = bfs_explore<Act>(
+      std::move(m), ModelState{worker_h, ep_h, {}, {}},
+      [](SimMachine& mach, const ModelState& st) {
+        std::vector<Act> acts{};
+        if (!mach.k->current_thread(CpuId::boot())) return acts;
+        acts = {Act{K::Yield}, Act{K::FaultBreakpoint}, Act{K::RecvFault}, Act{K::InterruptWorker}};
+        if (st.suspend_tokens.size() < 2u) acts.push_back(Act{K::Suspend});
+        for (usize i = 0; i < st.suspend_tokens.size(); ++i) acts.push_back(Act{K::CloseSuspend, i});
+        for (usize i = 0; i < st.fault_tokens.size(); ++i) {
+          acts.push_back(Act{K::ResolveFault, i, 0u});
+          acts.push_back(Act{K::ResolveFault, i, 2u});
+          acts.push_back(Act{K::ResolveFault, i, 3u});
+          acts.push_back(Act{K::CloseFault, i});
+        }
+        return acts;
+      },
+      [](SimMachine& mach, ModelState& st, const Act& act) {
+        switch (act.k) {
+          case K::Yield:
+            (void)mc_sys(mach, syscall::kThreadYield);
+            break;
+          case K::Suspend:
+            if (auto c = mc_sys(mach, syscall::kThreadSuspend, {st.worker_h, 0, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+              st.suspend_tokens.push_back(c->r0);
+            }
+            break;
+          case K::CloseSuspend: {
+            const u64 tok = st.suspend_tokens[act.i];
+            st.suspend_tokens.erase(st.suspend_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
+            mc_close(mach, tok);
+            break;
+          }
+          case K::FaultBreakpoint:
+            (void)sim_entry(*mach.k, mach.hw, CpuId::boot(),
+                            EntryFault{FaultInfo{FaultClass::Breakpoint, 0u, 0u, 0x20004u, 1u}});
+            break;
+          case K::RecvFault:
+            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kScratchVa + 0x200u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+              st.fault_tokens.push_back(c->r0);
+            }
+            break;
+          case K::ResolveFault: {
+            const u64 tok = st.fault_tokens[act.i];
+            st.fault_tokens.erase(st.fault_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
+            (void)mc_sys(mach, syscall::kFaultResolve, {tok, act.disp, 0, 0, 0, 0});
+            break;
+          }
+          case K::CloseFault: {
+            const u64 tok = st.fault_tokens[act.i];
+            st.fault_tokens.erase(st.fault_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
+            mc_close(mach, tok);
+            break;
+          }
+          case K::InterruptWorker:
+            (void)mc_sys(mach, syscall::kThreadInterrupt, {st.worker_h, 0, 0, 0, 0, 0});
+            break;
+        }
+      },
+      BfsConfig{5, 1500});
+  QREQUIRE(out.report.has_value());
+  const auto& report = *out.report;
+  std::fprintf(stderr, "  suspend/fault: visited %zu transitions %zu\n", report.visited_states, report.transitions_checked);
+  QEXPECT(report.coverage.kind != CoverageKind::StateCapped);
+  QEXPECT(report.visited_states > 50u);
+  QEXPECT(report.transitions_checked > 200u);
+}
+
+QTEST(bfs_ipc_move_and_teardown_interleavings) {
+  struct ModelState {
+    u64 ep_h;
+    u64 sig_h;
+    std::vector<u64> reply_tokens;
+    bool ep_destroyed;
+    bool operator==(const ModelState&) const = default;
+    u64 hash() const {
+      u64 h = mc_mix(mc_mix(mc_mix(0u, ep_h), sig_h), ep_destroyed ? 1u : 0u);
+      for (u64 t : reply_tokens) h = mc_mix(h, t);
+      return h;
+    }
+  };
+  enum class K : u8 { Yield, CallCopyCap, CallMoveCap, RecvPoll, Reply, CloseReply, DestroyEndpoint, TimerTick };
+  struct Act {
+    K k;
+    usize i{0};
+  };
+
+  auto m = mc_compact();
+  QREQUIRE(m != nullptr);
+  mc_map_scratch(*m);
+  const u64 ep_h = mc_sys(*m, syscall::kEndpointCreate)->r0;
+  const u64 sig_h = mc_sys(*m, syscall::kSignalCreate)->r0;
+  const u64 client_h = mc_sys(*m, syscall::kThreadCreate, {HandleId::self_handle().raw(), 0x20000u, 0x30000u, 0, 0, 0})->r0;
+  (void)mc_sys(*m, syscall::kThreadStart, {client_h, m->h.root_sched.raw(), 0, 0, 0, 0});
+
+  auto out = bfs_explore<Act>(
+      std::move(m), ModelState{ep_h, sig_h, {}, false},
+      [](SimMachine& mach, const ModelState& st) {
+        std::vector<Act> acts{};
+        if (!mach.k->current_thread(CpuId::boot())) return acts;
+        acts = {Act{K::Yield}, Act{K::CallCopyCap}, Act{K::CallMoveCap}, Act{K::RecvPoll}, Act{K::TimerTick}};
+        if (!st.ep_destroyed) acts.push_back(Act{K::DestroyEndpoint});
+        for (usize i = 0; i < st.reply_tokens.size(); ++i) {
+          acts.push_back(Act{K::Reply, i});
+          acts.push_back(Act{K::CloseReply, i});
+        }
+        return acts;
+      },
+      [](SimMachine& mach, ModelState& st, const Act& act) {
+        switch (act.k) {
+          case K::Yield:
+            (void)mc_sys(mach, syscall::kThreadYield);
+            break;
+          case K::CallCopyCap:
+          case K::CallMoveCap: {
+            MsgBlock msg{};
+            msg.tag = 7u;
+            msg.data_len = 4u;
+            msg.cap_count = 1u;
+            msg.caps[0] = st.sig_h;
+            msg.rights[0] = static_cast<u16>(SignalRight::Raise);
+            if (act.k == K::CallMoveCap) msg.flags = 1u;
+            mc_write(mach, kScratchVa + 0x200u, Span<const u8>(msg.to_bytes()));
+            (void)mc_sys(mach, syscall::kIpcCall, {st.ep_h, kScratchVa + 0x200u, mach.hw.now_ns + 50u, 0, 0, 0});
+            break;
+          }
+          case K::RecvPoll:
+            if (auto c = mc_sys(mach, syscall::kIpcRecv, {st.ep_h, kScratchVa + 0x500u, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+              st.reply_tokens.push_back(c->r0);
+            }
+            break;
+          case K::Reply: {
+            const u64 tok = st.reply_tokens[act.i];
+            st.reply_tokens.erase(st.reply_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
+            mc_write(mach, kScratchVa + 0x800u, Span<const u8>(MsgBlock{}.to_bytes()));
+            ReplyItem item{};
+            item.token = tok;
+            item.msg = kScratchVa + 0x800u;
+            mc_write(mach, kScratchVa, Span<const u8>(item.to_bytes()));
+            (void)mc_sys(mach, syscall::kIpcReply, {kScratchVa, 1u, 0, 0, 0, 0});
+            break;
+          }
+          case K::CloseReply: {
+            const u64 tok = st.reply_tokens[act.i];
+            st.reply_tokens.erase(st.reply_tokens.begin() + static_cast<std::ptrdiff_t>(act.i));
+            mc_close(mach, tok);
+            break;
+          }
+          case K::DestroyEndpoint:
+            st.ep_destroyed = true;
+            (void)mc_sys(mach, syscall::kCapDestroy, {st.ep_h, 0, 0, 0, 0, 0});
+            break;
+          case K::TimerTick:
+            mach.hw.advance_time(100u);
+            (void)sim_entry(*mach.k, mach.hw, CpuId::boot(), EntryTimer{});
+            break;
+        }
+      },
+      BfsConfig{5, 1500});
+  QREQUIRE(out.report.has_value());
+  const auto& report = *out.report;
+  std::fprintf(stderr, "  ipc: visited %zu transitions %zu\n", report.visited_states, report.transitions_checked);
+  QEXPECT(report.coverage.kind != CoverageKind::StateCapped);
+  QEXPECT(report.visited_states > 30u);
+}
+
+QTEST(bfs_mem_op_step_interleavings) {
+  struct ModelState {
+    u32 src_idx;
+    u8 flushes_completed;
+    bool done;
+    bool operator==(const ModelState&) const = default;
+    u64 hash() const { return mc_mix(mc_mix(mc_mix(0u, src_idx), flushes_completed), done ? 1u : 0u); }
+  };
+  enum class Act : u8 { StepBy1, StepBy2, CompleteFlush };
+
+  auto m = mc_compact();
+  QREQUIRE(m != nullptr);
+  mc_map_scratch(*m);
+  const u64 src_h = mc_sys(*m, syscall::kMemCreate, {3u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->r0;
+  MapItem mi{};
+  mi.prot = u8(PageProt::ReadWrite); mi.backing = src_h; mi.backing_page = 0; mi.pages = 3u; mi.va_page = ~u64{0};
+  mc_write(*m, kScratchVa, Span<const u8>(mi.to_bytes()));
+  (void)mc_sys(*m, syscall::kRegionMap, {m->h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+
+  qstd::Optional<SlotIdx<MemoryTag>> src{};
+  for (u32 i = 0; i < m->k->arenas().memories.capacity() && !src; ++i) {
+    const auto* r = m->k->arenas().memories.get_idx(*SlotIdx<MemoryTag>::from_raw(i));
+    if (r != nullptr && r->handle_refs > 0) src = *SlotIdx<MemoryTag>::from_raw(i);
+  }
+  QREQUIRE(src.has_value());
+  auto& ar = const_cast<KernelArenas&>(m->k->arenas());
+  auto chunk = ar.page_chunks.alloc(PageChunkRecord{});
+  QREQUIRE(chunk.has_value());
+  auto dst = ar.memories.alloc(MemoryRecord{
+      .owner = mc_dom(*m),
+      .page_count = *NonZeroU32::from_raw(3u),
+      .max_prot = PageProt::ReadWrite,
+      .coherence = CoherenceClass::Cached,
+      .pages_head = chunk->idx,
+  });
+  QREQUIRE(dst.has_value());
+  m->hw.enable_async_flushes();
+  m->k->start_mem_clone_op(*src, dst->idx);
+
+  auto out = bfs_explore<Act>(
+      std::move(m), ModelState{src->raw(), 0u, false},
+      [](SimMachine&, const ModelState& st) {
+        std::vector<Act> acts{};
+        if (st.done) return acts;
+        acts = {Act::StepBy1, Act::StepBy2};
+        if (st.flushes_completed < 2u) acts.push_back(Act::CompleteFlush);
+        return acts;
+      },
+      [](SimMachine& mach, ModelState& st, Act act) {
+        const auto sidx = *SlotIdx<MemoryTag>::from_raw(st.src_idx);
+        switch (act) {
+          case Act::StepBy1:
+            if (mach.k->step_mem_op(mach.hw, sidx, 1u).kind == StepKind::Done) st.done = true;
+            break;
+          case Act::StepBy2:
+            if (mach.k->step_mem_op(mach.hw, sidx, 2u).kind == StepKind::Done) st.done = true;
+            break;
+          case Act::CompleteFlush:
+            mach.hw.complete_flushes();
+            st.flushes_completed = static_cast<u8>(st.flushes_completed + 1u);
+            break;
+        }
+      },
+      BfsConfig{12, 1000});
+  if (out.counterexample) {
+    std::fprintf(stderr, "  mem-op counterexample: inv %d hw %d, trace", out.counterexample->error.invariant ? int(*out.counterexample->error.invariant) : -1,
+                 out.counterexample->error.hw ? int(*out.counterexample->error.hw) : -1);
+    for (Act a : out.counterexample->trace) std::fprintf(stderr, " %d", int(a));
+    std::fprintf(stderr, "\n");
+  }
+  QREQUIRE(out.report.has_value());
+  std::fprintf(stderr, "  mem-op: visited %zu transitions %zu\n", out.report->visited_states, out.report->transitions_checked);
+  QEXPECT(out.report->exhausted());
+  QEXPECT(out.report->visited_states > 10u);
 }
 
 QTEST_MAIN("swift_parity")

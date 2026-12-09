@@ -27,6 +27,7 @@ class Kernel : protected KernelInvariantsBase {
 
   using KernelStateBase::arenas;
   using KernelStateBase::config;
+  using KernelStateBase::state_bucket;
   using KernelStateBase::current_thread;
   using KernelStateBase::last_completion;
   using KernelInvariantsBase::check_invariants;
@@ -47,6 +48,16 @@ class Kernel : protected KernelInvariantsBase {
   Kernel& operator=(const Kernel&) = delete("Kernel owns live arenas and cannot be copied");
   Kernel(Kernel&&) noexcept = default;
   Kernel& operator=(Kernel&&) noexcept = default;
+
+  /// Swift `SimMachine.clone`'s kernel half: this kernel over `arenas`, which hold copies of
+  /// this kernel's slots (host model checker).
+  bool state_equals(const Kernel& o) const noexcept { return state_equals_impl(o); }
+
+  Kernel clone_onto(KernelArenas&& arenas) const noexcept {
+    Kernel k{config_, qstd::move(arenas)};
+    k.copy_scalars_from(*this);
+    return k;
+  }
 
   template <HwDevice H>
   static qstd::Expected<BootResult, SyscallError> boot(

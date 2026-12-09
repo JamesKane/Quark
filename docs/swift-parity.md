@@ -28,7 +28,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | L2 | Hardware | `LEASE_QUERY` / `STREAM_QUERY` result layouts | S | done: selector 0 `(phase, grace, quiescing in subtree)`, stalled `0x104`; selector 5 `(holders, managers, 0)` |
 | L3 | Hardware | Hardware object charging to lease quota only; `LEASE_MINT` charges parent `quota+1`, not the domain | S | done (`swift_parity::lease_objects_do_not_charge_the_domain`, `lease_mint_charges_the_parent_quota_plus_one_and_checks_overlap_first`, mutation-checked) |
 | L4 | Hardware | IOMMU fault entry: at most 4 faults per entry, direction recorded, all matching streams, `hw.notify` to continue | S-M | done (`swift_parity::io_fault_*` (3), `hw_caps::dma_attach_detach_and_io_fault_quarantine`; mutation-checked) |
-| G | Tooling | BFS model checker over cloneable, hashable kernel states | M-L | todo |
+| G | Tooling | BFS model checker over cloneable, hashable kernel states | M-L | done: `quark.sim.checker` (`SimMachine::clone`, `bfs_explore`, `Rng`); dedup buckets by a hash and compares with `Kernel::state_equals` (Swift dedups on the hash alone). The key matches Swift's (arena slots and scheduler state, no clock), except that a running thread's already-delivered `last_completion` is masked, since C++ keeps it on the thread where Swift clears it. Counts against Swift `a1f3ae4`: mem-op 37/92 (Swift 37/92), IPC 1104/1913 (1102/1913), suspend/fault 144/305 (155/317); the small gaps come from C++ not modelling Swift's per-CPU `.completing` continuation on a preempted thread, and the ported assertions are thresholds. `a_cloned_machine_equals_its_source_and_shares_nothing`, `bfs_dedups_states_and_reports_a_counterexample_trace`; mutation-checked |
 | H | Tooling | HW-agreement check: core translation views vs SimHw page tables | M | done (`sim::hw_disagreement`; checked after every syscall in `swift_parity` and `hw_caps`) |
 | I | Tooling | `quark_bench` with a counting HW wrapper, JSON percentiles | M | todo |
 | J | Invariants | cpuNotKicked, schedulingInversion, stoppingWithoutKick, budgetViolation, liveAboveHighWater, mappingExceedsCeiling, danglingBlockReason, recomputed objectQuotaMismatch | M | done (`swift_parity::invariant_*`; the recomputed quota check already existed as `QuotaMismatch`) |
@@ -103,14 +103,14 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | IoFaultsTests (3) | `swift_parity::io_fault_*` | done |
 | IpcValidationTests (4) | | done (`swift_parity`: all four, including `lease_handle_counts_survive_copy_transfer_and_attenuation`) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
-| ModelCheckTests (2) | | todo (G) |
+| ModelCheckTests (2) | `bfs_suspend_fault_interleavings`, `bfs_ipc_move_and_teardown_interleavings` | done |
 | QuotaTests (1) | seeded fuzz | partial |
 | RegionTreeTests (1) | | done (`swift_parity`) |
 | RegisterStateTests (2) | `register_access_needs_stopped_thread_and_validates_image`, `new_thread_starts_with_entry_state_and_tls_reaches_frame` | done |
 | SettleSuspendTests (2) | | done (`swift_parity`; `defaultBuildIsFullyHardened` belongs to I, the bench knobs) |
 | BlockSuspendingInterrupt | | done (`swift_parity::an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_stops`, outcome checked against the Swift kernel) |
 | SmpTests (6) | | done (`swift_parity`: five ports; the fuzzer maps to `lifecycle_fault::multi_domain_two_cpu_fuzz`) |
-| StepMachinesTests (4) | `mem_clone_cow_k_bounded_yield_and_pending_hw`, `mem_break_cow_k_bounded_step_machine`, `region_install_and_rollback_k_bounded_step_machine` | partial: three ported; `bfsMemOpStepInterleavings` waits on G |
+| StepMachinesTests (4) | `mem_clone_cow_k_bounded_yield_and_pending_hw`, `mem_break_cow_k_bounded_step_machine`, `region_install_and_rollback_k_bounded_step_machine`, `bfs_mem_op_step_interleavings` | done |
 | TeardownTests (2) | | done (`swift_parity`) |
 | TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |
 | TimeoutsTests (4) | | done (`swift_parity`) |

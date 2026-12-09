@@ -8,6 +8,7 @@ module;
 #include <deque>
 #include <map>
 #include <set>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -120,6 +121,52 @@ class HostKernelBacking {
         traps_(caps.traps),
         parts_(caps.parts),
         frames_(caps.frames) {}
+
+  /// A backing sized like `src`'s arenas (fill it with `clone_arenas(src)`).
+  static HostKernelCapacities capacities_of(const KernelArenas& src) noexcept {
+    HostKernelCapacities c{};
+    c.domains = src.domains.capacity(); c.threads = src.threads.capacity(); c.scheds = src.scheds.capacity();
+    c.memories = src.memories.capacity(); c.page_chunks = src.page_chunks.capacity();
+    c.regions = src.regions.capacity(); c.mappings = src.mappings.capacity();
+    c.cap_chunks = src.cap_chunks.capacity(); c.cap_dirs = src.cap_dirs.capacity();
+    c.endpoints = src.endpoints.capacity(); c.calls = src.calls.capacity(); c.signals = src.signals.capacity();
+    c.waitsets = src.waitsets.capacity(); c.regs = src.regs.capacity(); c.addr_recs = src.addr_recs.capacity();
+    c.suspends = src.suspends.capacity(); c.faults = src.faults.capacity(); c.leases = src.leases.capacity();
+    c.windows = src.windows.capacity(); c.lines = src.lines.capacity(); c.streams = src.streams.capacity();
+    c.loans = src.loans.capacity(); c.traps = src.traps.capacity(); c.parts = src.parts.capacity();
+    c.frames = src.frames.capacity();
+    return c;
+  }
+
+  /// Swift `HostArenaBacking.clone`: copies every slot of `src` into this backing (sized by
+  /// `capacities_of(src)`) and returns arenas over the copies with `src`'s free lists.
+  KernelArenas clone_arenas(const KernelArenas& src) noexcept {
+    KernelArenas a{};
+    auto one = [](auto& vec, const auto& arena, auto& out) noexcept {
+      const auto from = arena.slots();
+      for (usize i = 0; i < from.size(); ++i) vec[i] = from[i];
+      using A = std::remove_cvref_t<decltype(arena)>;
+      out = A::restore(qstd::Span(vec.data(), vec.size()), arena.free_head(), arena.live_count(),
+                       arena.high_water());
+    };
+    one(domains_, src.domains, a.domains); one(threads_, src.threads, a.threads);
+    one(scheds_, src.scheds, a.scheds); one(memories_, src.memories, a.memories);
+    one(page_chunks_, src.page_chunks, a.page_chunks); one(regions_, src.regions, a.regions);
+    one(mappings_, src.mappings, a.mappings); one(cap_chunks_, src.cap_chunks, a.cap_chunks);
+    one(cap_dirs_, src.cap_dirs, a.cap_dirs); one(endpoints_, src.endpoints, a.endpoints);
+    one(calls_, src.calls, a.calls); one(signals_, src.signals, a.signals);
+    one(waitsets_, src.waitsets, a.waitsets); one(regs_, src.regs, a.regs);
+    one(addr_recs_, src.addr_recs, a.addr_recs); one(suspends_, src.suspends, a.suspends);
+    one(faults_, src.faults, a.faults); one(leases_, src.leases, a.leases);
+    one(windows_, src.windows, a.windows); one(lines_, src.lines, a.lines);
+    one(streams_, src.streams, a.streams); one(loans_, src.loans, a.loans);
+    one(traps_, src.traps, a.traps); one(parts_, src.parts, a.parts);
+    const auto ff = src.frames.frames();
+    for (usize i = 0; i < ff.size(); ++i) frames_[i] = ff[i];
+    a.frames = FrameTable::restore(qstd::Span<FrameView>(frames_.data(), frames_.size()), src.frames.free_head(),
+                                   src.frames.free_count(), src.frames.draining_count(), src.frames.granule());
+    return a;
+  }
 
   HostKernelBacking(const HostKernelBacking&) = delete;
   HostKernelBacking& operator=(const HostKernelBacking&) = delete;

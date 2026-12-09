@@ -149,10 +149,100 @@ class KernelStateBase {
   constexpr const KernelArenas& arenas() const noexcept { return arenas_; }
   constexpr const BootConfig& config() const noexcept { return config_; }
 
+  /// Swift `Kernel ==` (model checker dedup): every arena slot and the scheduler state; the
+  /// clock (`now`, `run_since`) and per-entry scratch are not part of the state.
+  bool state_equals_impl(const KernelStateBase& o) const noexcept {
+    auto eq = [](const auto& x, const auto& y) noexcept {
+      const auto a = x.slots();
+      const auto b = y.slots();
+      if (a.size() != b.size()) return false;
+      for (usize i = 0; i < a.size(); ++i) {
+        if (!(a[i] == b[i])) return false;
+      }
+      return true;
+    };
+    const auto fa = arenas_.frames.frames();
+    const auto fb = o.arenas_.frames.frames();
+    if (fa.size() != fb.size()) return false;
+    for (usize i = 0; i < fa.size(); ++i) {
+      if (!(fa[i] == fb[i])) return false;
+    }
+    const auto& a = arenas_;
+    const auto& b = o.arenas_;
+    auto threads_eq = [&]() noexcept {
+      const auto x = a.threads.slots();
+      const auto y = b.threads.slots();
+      if (x.size() != y.size()) return false;
+      for (usize i = 0; i < x.size(); ++i) {
+        auto l = x[i];
+        auto r = y[i];
+        // Swift clears a completion once it is delivered (`continuation .completing` -> idle);
+        // C++ keeps it on the thread, so a running thread's already-delivered one is not state.
+        bool running = false;
+        for (const auto& c : current_) running = running || (c && c->idx.index() == i);
+        if (running && l.item && r.item) {
+          l.item->last_completion = Completion{};
+          r.item->last_completion = Completion{};
+        }
+        if (!(l == r)) return false;
+      }
+      return true;
+    };
+    return eq(a.domains, b.domains) && threads_eq() && eq(a.scheds, b.scheds) &&
+           eq(a.memories, b.memories) && eq(a.page_chunks, b.page_chunks) && eq(a.regions, b.regions) &&
+           eq(a.mappings, b.mappings) && eq(a.cap_chunks, b.cap_chunks) && eq(a.cap_dirs, b.cap_dirs) &&
+           eq(a.endpoints, b.endpoints) && eq(a.calls, b.calls) && eq(a.signals, b.signals) &&
+           eq(a.waitsets, b.waitsets) && eq(a.regs, b.regs) && eq(a.addr_recs, b.addr_recs) &&
+           eq(a.suspends, b.suspends) && eq(a.faults, b.faults) && eq(a.leases, b.leases) &&
+           eq(a.windows, b.windows) && eq(a.lines, b.lines) && eq(a.streams, b.streams) &&
+           eq(a.loans, b.loans) && eq(a.traps, b.traps) && eq(a.parts, b.parts) &&
+           config_ == o.config_ && rq_ == o.rq_ && current_ == o.current_ && root_domain_ == o.root_domain_ &&
+           halted_ == o.halted_ && spent_check_ == o.spent_check_ && kick_ == o.kick_ &&
+           dying_domains_ == o.dying_domains_ && unreachable_check_ == o.unreachable_check_ &&
+           part_seq_ == o.part_seq_ && draining_loans_ == o.draining_loans_ && failed_loans_ == o.failed_loans_ &&
+           failed_loan_cursor_ == o.failed_loan_cursor_;
+  }
+
+  /// A cheap hash consistent with `state_equals`, used only to bucket states.
+  u64 state_bucket() const noexcept {
+    u64 h = 0xcbf2'9ce4'8422'2325ull;
+    auto mix = [&](u64 v) noexcept { h = (h ^ v) * 0x100'0000'01b3ull; };
+    const auto& a = arenas_;
+    mix(a.threads.live_count()); mix(a.memories.live_count()); mix(a.page_chunks.live_count());
+    mix(a.mappings.live_count()); mix(a.calls.live_count()); mix(a.suspends.live_count());
+    mix(a.faults.live_count()); mix(a.regs.live_count()); mix(a.endpoints.live_count());
+    mix(a.signals.live_count()); mix(a.frames.free_count()); mix(a.frames.draining_count());
+    for (const auto& c : current_) mix(c ? (u64{c->idx.raw()} << 32 | c->gen.raw()) + 1u : 0u);
+    for (const auto& m : a.memories.slots()) {
+      if (m.item) mix(u64{m.item->op.has_value()} + u64{m.item->map_refs} * 3u);
+    }
+    return h;
+  }
+
 
  protected:
   explicit KernelStateBase(BootConfig cfg, KernelArenas&& arenas) noexcept
       : config_(cfg), arenas_(qstd::move(arenas)) {}
+
+  /// Copies every member but the arenas (a clone's arenas are copied over its own backing).
+  void copy_scalars_from(const KernelStateBase& o) noexcept {
+    rq_ = o.rq_;
+    current_ = o.current_;
+    root_domain_ = o.root_domain_;
+    now_ = o.now_;
+    run_since_ = o.run_since_;
+    halted_ = o.halted_;
+    spent_check_ = o.spent_check_;
+    kick_ = o.kick_;
+    dying_domains_ = o.dying_domains_;
+    policy_kill_ = o.policy_kill_;
+    bad_handle_seen_ = o.bad_handle_seen_;
+    unreachable_check_ = o.unreachable_check_;
+    part_seq_ = o.part_seq_;
+    draining_loans_ = o.draining_loans_;
+    failed_loans_ = o.failed_loans_;
+    failed_loan_cursor_ = o.failed_loan_cursor_;
+  }
 
   // -------------------------------------------------------------------------
   // Capability & Quota helpers
