@@ -77,6 +77,14 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | todo |
 | LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | todo |
 | EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | todo |
+| LX1 | Leases | `OUT_OF_RANGE` → `INVALID` wherever Swift rejects with `invalidRange` (LEASE_MINT containment, HW_MINT, PART_MINT, trap ops, LEASE_QUERY) (`swift-lease-spec.md` §2.1, §4, §5, §8) | S | todo |
+| LX2 | HW_MINT | Stream: `UNSUPPORTED` before the rid check, `functionControl(.decodeAndMaster)`, r1 = iovaBits, r2 = granule; port trap r1 = 1; MSI r1 = r2 = 0; budget after validity (§4) | S | todo |
+| LX3 | Traps | Config traps scoped by bus range: mint needs `spec.bus`, TRAP_QUERY returns the bus range, reads check `rid.bus` (§4.5, §5.2, §7.3) | S | todo |
+| LX4 | HW_MINT | C++-only `CONFLICT` checks (MSI (rid, index), wire, stream rid, part rid) and the MSI index bound: keep only if an escape test justifies them (§4, §8.1) | S | todo |
+| LX5 | Leases | LEASE_MINT: returns `copy\|manage\|watch`, `grantable` from the parent handle, parent must be held, quota `+1`, `len == 0 && base != 0` rejected, overlap before budgets (§2.1) | M | todo |
+| LX6 | Teardown | A dying domain's leases end only through handle close; reaping does not wait on leases or streams (§11) | M | todo |
+| LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | todo |
+| LX8 | Boot | Init's root table holds a handle to the init thread before the lease handles (`ThreadOps.swift:127`) | S | todo |
 | EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | done (syscall with no current thread already returned without dispatch) |
 
 ## Swift test → C++ coverage
@@ -99,6 +107,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | RegionTreeTests (1) | | done (`swift_parity`) |
 | RegisterStateTests (2) | `thread_suspend_state_tls_and_interrupt` | partial (Q3) |
 | SettleSuspendTests (2) | | done (`swift_parity`; `defaultBuildIsFullyHardened` belongs to I, the bench knobs) |
+| BlockSuspendingInterrupt | | done (`swift_parity::an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_stops`, outcome checked against the Swift kernel) |
 | SmpTests (6) | | done (`swift_parity`: five ports; the fuzzer maps to `lifecycle_fault::multi_domain_two_cpu_fuzz`) |
 | StepMachinesTests (4) | | todo (E, G) |
 | TeardownTests (2) | | done (`swift_parity`) |

@@ -2114,6 +2114,29 @@ QTEST(invariant_budget_violation) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+QTEST(invariant_budget_violation_runnable_on_a_spent_chain) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto cs = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x3u, 0, 0});
+  QREQUIRE(cs.has_value() && cs->comp.status == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {cs->comp.r0, 1u, 1'000'000u, 10'000'000u, 0, 0})) == Status::Ok);
+  QREQUIRE(start_on(b, cs->comp.r0).has_value());  // a ready thread on the budgeted context
+  QREQUIRE(b.k->check_invariants().has_value());
+  auto& ar = const_cast<KernelArenas&>(b.k->arenas());
+  SchedRecord* rec = nullptr;
+  for (u32 i = 1; i < ar.scheds.capacity() && rec == nullptr; ++i) {
+    auto* r = ar.scheds.get_idx_mut(SlotIdx<SchedTag>::from_raw(i).value());
+    if (r != nullptr && r->replenish) rec = r;
+  }
+  QREQUIRE(rec != nullptr);
+  const Replenishment saved = *rec->replenish;
+  rec->replenish->used = rec->replenish->budget;
+  rec->replenish->period_end = Instant{b.hw.now_ns + 1'000'000u};
+  QEXPECT(inv_err(b) == InvariantError::BudgetViolation);
+  *rec->replenish = saved;
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST(invariant_budget_violation_time_constraint) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -2188,6 +2211,36 @@ QTEST(an_iommu_entry_no_loan_accounts_for_is_caught) {
   const PhysFrame f = b.hw.spaces.begin()->second.begin()->second.frame;
   b.hw.iommu_maps[0u][0x40u] = IoMapEntry{f, DeviceAccess::ReadWrite};
   QEXPECT(hw_disagreement(*b.k, b.hw) == Optional<u8>{6u});
+}
+
+// An interrupted suspend waiter (checked against the Swift kernel): it completes INTERRUPTED;
+// the target still stops, held by the token the waiter's domain now owns.
+QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_stops) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 root = b.h.root_sched.raw();
+  const u64 bh = start_smp(b, CpuId::boot(), root, Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const auto b_tid = *b.k->current_thread(CpuId{1});
+  const u64 ah = start_smp(b, CpuId::boot(), root, nullopt);
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const Exit y = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  QREQUIRE(y.holds<ExitRun>());
+  const auto a_tid = y.get<ExitRun>().thread;
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {bh, 0, 0, 0, 0, 0}}), init));
+  auto ta = b.sys(syscall::kThreadSuspend, {ah, 0, 0, 0, 0, 0});
+  QREQUIRE(ta.has_value() && ta->comp.status == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadInterrupt, {ah, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}).holds<ExitIdle>());
+  put(b, kScratchVa, Span<const u8>(close_item(ta->comp.r0)));
+  QREQUIRE(status_of(b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}}), a_tid));
+  QEXPECT(b.k->last_completion(a_tid)->status == Status::Interrupted);
+  const auto* bx = active_of(b, b_tid);
+  QREQUIRE(bx != nullptr);
+  QEXPECT(bx->stop.holds<StopStopped>() && bx->exec.holds<ExecBlocked>());
+  QEXPECT(b.k->check_invariants().has_value());
 }
 
 QTEST_MAIN("swift_parity")

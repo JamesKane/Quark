@@ -147,6 +147,14 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       if (s->throttled_head && !s->exhausted_until(now_)) return bad;
     }
     if (density > u64{config_.tc_density_ppm} * u64{config_.cpus}) return bad;
+    // A ready or running thread never runs on a spent charge chain.
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto* t = arenas_.threads.get_idx(*SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i)));
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act == nullptr || !act->sched) continue;
+      const bool runnable = act->exec.holds<ExecReady>() || act->exec.holds<ExecRunning>();
+      if (runnable && chain_exhausted(act->sched)) return bad;
+    }
     return {};
   }
 
