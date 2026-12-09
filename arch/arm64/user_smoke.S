@@ -4,7 +4,7 @@
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain ASID/nG TLB isolation (same VA 0x1_0005_0000) + FP/SIMD isolation (MARK ASID+FP)
 //   4. Real EL0 Data Abort + FaultBind + demand-map + FaultResolve(Resume), then a legacy
-//      `svc #0` reflected as ForeignTrap + FaultResolve(Resume) (MARK FAULT)
+//      `svc #0` reflected as ForeignTrap + FaultResolve(EmulateReturn) (MARK FAULT)
 //   5. Real GICv2 + CNTV timer IRQ + ExitIdle WFI wakeup via timed IpcRecv (MARK TIMER)
     .arch armv8-a+fp+simd
     .section .rodata.user_smoke, "a"
@@ -449,12 +449,12 @@ arm64_user_smoke_start:
     movk x10, #0x0010, lsl #16 // 0x0001_0001_0000 >> 12 = 0x10_0010
     cmp  x9, x10
     b.ne .Lfail
-    mov  x16, #0x13           // FaultResolve(token, FaultResume) -> child continues after svc
+    mov  x16, #0x13           // FaultResolve(token, EmulateReturn r0=0xE0E0 r1=0x5A5A carry=1)
     mov  x0, x28
-    mov  x1, #0
-    mov  x2, #0
-    mov  x3, #0
-    mov  x4, #0
+    mov  x1, #1
+    movz x2, #0xE0E0
+    movz x3, #0x5A5A
+    mov  x4, #1
     mov  x5, #0
     svc  #0x510
     cbnz x0, .Lfail
@@ -780,12 +780,17 @@ arm64_user_smoke_start:
     b.ne .Lchild_fail
 
     // Legacy pre-ABI trap (`svc #0`, number in x8): MUST NOT run TimeNow. The kernel reflects it
-    // as ForeignTrap; root resumes us after the svc with x0 untouched (no syscall completion).
+    // as ForeignTrap; root emulates its return (x0/x1 + PSTATE.C) and we continue after the svc.
     movz x0, #0xBEEF
     mov  x8, #0x38
+    adds xzr, xzr, xzr        // clear C so the check below proves the kernel set it
     svc  #0
-    movz x9, #0xBEEF
+    b.cc .Lchild_fail
+    movz x9, #0xE0E0
     cmp  x0, x9
+    b.ne .Lchild_fail
+    movz x9, #0x5A5A
+    cmp  x1, x9
     b.ne .Lchild_fail
 
     // Confirm fault recovery to root via IpcCall(tag = 0xFA17)

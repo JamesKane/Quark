@@ -117,7 +117,7 @@ Every bare-metal build is gated by:
 2. **`CheckKernelDiscipline.cmake`:** no `virtual`, `dynamic_cast`, `typeid`, `throw` or `catch` tokens and no hosted STL includes in the kernel's C++ sources.
 3. **`ctest --preset {arm64,amd64,rv64}`:** boots `kernel.elf` in QEMU and requires, in order:
    - `KERNEL W^X OK` and `KERNEL W^X PROBE OK`;
-   - five user-mode stage marks, all delivered by `DEBUG_OP(MARK)` from `user_smoke.S` in EL0 / Ring 3 / U-mode: `MARK 0x1337/0xCAFE`, `MARK IPC`, `MARK ASID+FP`, `MARK FAULT` (a demand-paged write fault, then a legacy untagged trap reflected as `ForeignTrap`, each resolved with `FAULT_RESOLVE(Resume)`), `MARK TIMER`;
+   - five user-mode stage marks, all delivered by `DEBUG_OP(MARK)` from `user_smoke.S` in EL0 / Ring 3 / U-mode: `MARK 0x1337/0xCAFE`, `MARK IPC`, `MARK ASID+FP`, `MARK FAULT` (a demand-paged write fault, resolved with `FAULT_RESOLVE(Resume)`, then a legacy untagged trap reflected as `ForeignTrap` and resolved with `FAULT_RESOLVE(EmulateReturn)`), `MARK TIMER`;
    - the user-mode `OK` line, which `kmain` prints only after `ExitHalt{0}` from `DEBUG_OP(FINISH, 0)` with all five marks seen, at least one user-mode and one idle timer IRQ, and `check_invariants()` passing;
    - `QUARK-ABI v1 sha256=...` and `QUARK-CPP26 v1 toolchain smoke: BOOT OK`.
 

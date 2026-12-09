@@ -36,9 +36,9 @@ The table above is normative. The generated `include/quark/syscall.h` wrappers (
 - **`ForeignTrap` code and pc:** `code` is the raw number register (the ESR on arm64), and `pc` is the address of the trap instruction itself. The trap frame's resume address stays past the instruction, so `FAULT_RESOLVE(Resume)` continues after it with the registers untouched (no syscall completion is written).
 - **AMD64 and ARM64 `code`:** rv64-abi.md specifies `code = a7` for RV64. No arch-specific document fixes `code` for AMD64 or ARM64.
 
-The QEMU smoke tests exercise this: the child domain issues a legacy untagged trap (`svc #0` with `x8` on arm64, untagged `rax`/`a7` on amd64/rv64), and the root checks the delivered `ForeignTrap` fault, resumes the child, and the child checks its registers were not overwritten. An untagged trap from a thread with no fault binding now escalates through the normal fault stages (ultimately domain teardown) instead of returning `UNSUPPORTED`.
+The QEMU smoke tests exercise this: the child domain issues a legacy untagged trap (`svc #0` with `x8` on arm64, untagged `rax`/`a7` on amd64/rv64), and the root checks the delivered `ForeignTrap` fault and resolves it with `EmulateReturn(0xE0E0, 0x5A5A, carry = 1)`; the child checks that the trap did not run `TIME_NOW` and that it sees exactly the emulated return values and flag. An untagged trap from a thread with no fault binding now escalates through the normal fault stages (ultimately domain teardown) instead of returning `UNSUPPORTED`.
 
-**Not yet implemented:** `FAULT_RESOLVE(EmulateReturn)` decodes but behaves exactly like `Resume`. `apply_fault_disposition` never writes the supplied return values into the thread's registers, so a fault handler cannot yet emulate a foreign syscall's result.
+A handler emulates the foreign call with `FAULT_RESOLVE(EmulateReturn)`, which writes two return values and a carry/error flag into the thread's return registers before resuming it (amd64 `rax`/`rdx`/`CF`, arm64 `x0`/`x1`/`PSTATE.C`, rv64 `a0`/`a1`/`t0`; see [02 §3](02-kernel-architecture.md#3-execution-suspension-faults--scheduling)). The register targets are an implementation choice modelled on BSD syscall returns; §1 does not specify them.
 
 ---
 

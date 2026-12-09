@@ -4,7 +4,7 @@
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain CR3 isolation (same VA 0x1_0005_0000) + FXSAVE SSE isolation (MARK ASID+FP)
 //   4. Real Ring 3 Write #PF + FaultBind + demand-map + FaultResolve(Resume), then an untagged
-//      SYSCALL reflected as ForeignTrap + FaultResolve(Resume) (MARK FAULT)
+//      SYSCALL reflected as ForeignTrap + FaultResolve(EmulateReturn) (MARK FAULT)
 //   5. Real LAPIC timer IRQ (Ring 3 + ExitIdle HLT) + DomainKill/space_retire (MARK TIMER)
     .section .rodata.user_smoke, "a"
     .code64
@@ -418,12 +418,12 @@ amd64_user_smoke_start:
     shrq $12, %rax
     cmpq $0x100010, %rax              // 0x0001_0001_0000 >> 12
     jne  .Lfail_step4
-    movl $0x51000013, %eax            // FaultResolve(token, FaultResume)
+    movl $0x51000013, %eax            // FaultResolve(token, EmulateReturn 0xE0E0/0x5A5A, carry=1)
     movq 424(%rsp), %rdi
-    xorl %esi, %esi
-    xorl %edx, %edx
-    xorl %r10d, %r10d
-    xorl %r8d, %r8d
+    movl $1, %esi
+    movl $0xE0E0, %edx
+    movl $0x5A5A, %r10d
+    movl $1, %r8d
     xorl %r9d, %r9d
     syscall
     testq %rax, %rax
@@ -715,10 +715,15 @@ amd64_user_smoke_start:
     jne  .Lchild_fail
 
     // Untagged pre-ABI SYSCALL (rax = 0x38): MUST NOT run TimeNow. Reflected as ForeignTrap;
-    // root resumes us after the syscall with rax untouched (no syscall completion).
+    // root emulates its return (rax/rdx + RFLAGS.CF) and we continue after the syscall.
     movl $0x38, %eax
+    xorl %edx, %edx
+    clc
     syscall
-    cmpq $0x38, %rax
+    jnc  .Lchild_fail
+    cmpq $0xE0E0, %rax
+    jne  .Lchild_fail
+    cmpq $0x5A5A, %rdx
     jne  .Lchild_fail
 
     // Confirm fault recovery to root via IpcCall(tag = 0xFA17)

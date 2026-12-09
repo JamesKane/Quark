@@ -147,7 +147,8 @@ concept HwDevice = requires(H& hw,
                             qstd::Optional<UserPtr> opt_ptr,
                             StateFlavor flavor,
                             qstd::Optional<Instant> opt_inst,
-                            u64 arg64) {
+                            u64 arg64,
+                            bool flag) {
   // Address spaces
   { hw.space_create(space) } -> qstd::SameAs<qstd::Expected<void, ResourceError>>;
   { hw.space_retire(space) } -> qstd::SameAs<FlushEpoch>;
@@ -192,6 +193,9 @@ concept HwDevice = requires(H& hw,
   // Thread frames & register images
   { hw.thread_init(thr, uptr_va, uptr_va, arg64) };
   { hw.thread_set_tls(thr, opt_ptr, opt_ptr) };
+  // FAULT_RESOLVE(EmulateReturn): write a foreign-syscall return (two values + carry/error flag)
+  // into the thread's ISA return registers; the resume address is left unchanged.
+  { hw.thread_emulate_return(thr, arg64, arg64, flag) };
   { hw.thread_discard(thr) };
   { chw.state_len(flavor) } -> qstd::SameAs<usize>;
   { hw.state_read(thr, flavor, mut_bytes) } -> qstd::SameAs<usize>;

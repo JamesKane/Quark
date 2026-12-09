@@ -496,6 +496,16 @@ struct Arm64Hw {
     if (t1) trap_frames[thr.index()].tpidrro_el0 = t1->raw();
   }
 
+  // EmulateReturn: x0 = r0, x1 = r1, PSTATE.C (SPSR bit 29) = carry (BSD-style error flag).
+  void thread_emulate_return(SlotIdx<ThreadTag> thr, u64 r0, u64 r1, bool carry) noexcept {
+    if (thr.index() >= kMaxThreads) return;
+    Arm64TrapFrame& tf = trap_frames[thr.index()];
+    tf.x[0] = r0;
+    tf.x[1] = r1;
+    constexpr u64 kSpsrC = 1ull << 29u;
+    tf.spsr_el1 = carry ? (tf.spsr_el1 | kSpsrC) : (tf.spsr_el1 & ~kSpsrC);
+  }
+
   void thread_discard(SlotIdx<ThreadTag> thr) noexcept {
     if (thr.index() < kMaxThreads) {
       trap_frames[thr.index()] = Arm64TrapFrame{};

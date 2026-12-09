@@ -81,6 +81,7 @@ struct BareMetalStubHw {
 
   void thread_init(SlotIdx<ThreadTag>, UserPtr, UserPtr, u64) noexcept {}
   void thread_set_tls(SlotIdx<ThreadTag>, Optional<UserPtr>, Optional<UserPtr>) noexcept {}
+  void thread_emulate_return(SlotIdx<ThreadTag>, u64, u64, bool) noexcept {}
   void thread_discard(SlotIdx<ThreadTag>) noexcept {}
   usize state_len(StateFlavor) const noexcept { return 160u; }
   usize state_read(SlotIdx<ThreadTag>, StateFlavor, Span<u8>) noexcept { return 0u; }

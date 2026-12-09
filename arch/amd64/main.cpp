@@ -606,6 +606,15 @@ struct Amd64Hw {
     if (t0) trap_frames[thr.index()].fs_base = t0->raw();
   }
 
+  // EmulateReturn: rax = r0, rdx = r1, RFLAGS.CF = carry (BSD-style error flag).
+  void thread_emulate_return(SlotIdx<ThreadTag> thr, u64 r0, u64 r1, bool carry) noexcept {
+    if (thr.index() >= kMaxThreads) return;
+    Amd64TrapFrame& tf = trap_frames[thr.index()];
+    tf.rax = r0;
+    tf.rdx = r1;
+    tf.rflags = carry ? (tf.rflags | 1ull) : (tf.rflags & ~1ull);
+  }
+
   void thread_discard(SlotIdx<ThreadTag> thr) noexcept {
     if (thr.index() < kMaxThreads) {
       trap_frames[thr.index()] = Amd64TrapFrame{};

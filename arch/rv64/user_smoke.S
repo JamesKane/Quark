@@ -4,7 +4,7 @@
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain Sv39 ASID TLB isolation (same VA 0x1_0005_0000) + FP isolation (MARK ASID+FP)
 //   4. Real U-mode Store Page Fault + FaultBind + demand-map + FaultResolve(Resume), then an
-//      untagged ecall reflected as ForeignTrap + FaultResolve(Resume) (MARK FAULT)
+//      untagged ecall reflected as ForeignTrap + FaultResolve(EmulateReturn) (MARK FAULT)
 //   5. Real Sstc timer IRQ (U-mode + ExitIdle WFI) + DomainKill/space_retire (MARK TIMER)
     .option arch, +f, +d
     .section .rodata.user_smoke, "a"
@@ -397,12 +397,12 @@ rv64_user_smoke_start:
     srli t0, t0, 12
     li   t1, 0x100010     // 0x0001_0001_0000 >> 12
     bne  t0, t1, .Lfail_step4
-    li   a7, 0x51000013       // FaultResolve(token, FaultResume)
+    li   a7, 0x51000013       // FaultResolve(token, EmulateReturn 0xE0E0/0x5A5A, carry=1)
     mv   a0, s9
-    li   a1, 0
-    li   a2, 0
-    li   a3, 0
-    li   a4, 0
+    li   a1, 1
+    li   a2, 0xE0E0
+    li   a3, 0x5A5A
+    li   a4, 1
     li   a5, 0
     ecall
     bnez a0, .Lfail_step4
@@ -688,12 +688,18 @@ rv64_user_smoke_start:
     bne  t1, t2, .Lchild_fail
 
     // Untagged pre-ABI ecall (a7 = 0x38): MUST NOT run TimeNow. Reflected as ForeignTrap;
-    // root resumes us after the ecall with a0 untouched (no syscall completion).
+    // root emulates its return (a0/a1 + t0 error flag) and we continue after the ecall.
     li   a0, 0xBEEF
+    li   a1, 0
+    li   t0, 0
     li   a7, 0x38
     ecall
-    li   t0, 0xBEEF
-    bne  a0, t0, .Lchild_fail
+    li   t1, 1
+    bne  t0, t1, .Lchild_fail
+    li   t1, 0xE0E0
+    bne  a0, t1, .Lchild_fail
+    li   t1, 0x5A5A
+    bne  a1, t1, .Lchild_fail
 
     // Confirm fault recovery to root via IpcCall(tag = 0xFA17)
     sd   zero, 0(sp)

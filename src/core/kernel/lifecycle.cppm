@@ -533,6 +533,9 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (inf == nullptr || inf->token != fid) return;
 
     if (disp.holds<FaultResume>() || disp.holds<FaultEmulateReturn>()) {
+      if (const auto* emu = disp.get_if<FaultEmulateReturn>()) {
+        hw.thread_emulate_return(rec.thread.idx, emu->r0, emu->r1, emu->carry);
+      }
       if (auto t = arenas_.threads.get_mut(rec.thread)) {
         const Priority prio = (*t)->prio.effective();
         if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {

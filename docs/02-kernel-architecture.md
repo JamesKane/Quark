@@ -42,6 +42,9 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
   - `THREAD_WRITE_STATE` returns `NOT_STOPPED` unless the stop overlay is `StopStopped` or the thread is `InFault`. It returns `BUSY` if the overlay is `StopStopped` but the thread is not yet parked in `ExecBlocked{ BlockStopped }`.
   - Closing the last `SuspendToken` resumes the thread.
 - **Fault Handling:** Faults escalate through `FaultStage::Thread` (thread binding) and then `FaultStage::Domain` (domain binding). With no binding left, or if the `FaultRecord`/`CallRecord` for delivery cannot be allocated, the owning domain is torn down. The handler receives a `ThreadCap` with `Suspend | StateRead | StateWrite`.
+  - `FAULT_RESOLVE` dispositions: `Resume` (0) continues at the trap frame's resume address; `EmulateReturn` (1, `a2 = r0`, `a3 = r1`, `a4 = carry ∈ {0,1}`) first writes a foreign-syscall return through `hw.thread_emulate_return`, then continues the same way; `TryNext` (2) escalates to the domain stage, or tears the domain down from there; `TerminateThread` (3) kills the thread.
+  - `EmulateReturn` targets are, per arch: amd64 `rax`/`rdx` and `RFLAGS.CF`; arm64 `x0`/`x1` and `PSTATE.C`; rv64 `a0`/`a1` and `t0`, which is set to 0 or 1 because RISC-V has no flags register (the FreeBSD/riscv error-flag convention).
+  - `EmulateReturn` is accepted for any fault class. For `ForeignTrap` the resume address is already past the trap instruction; for other classes the faulting instruction re-executes with the new register values.
 - **Scheduling (`SchedRecord`):**
   - `Fixed` priority (`0..=63`), with a per-context `SchedCeiling` and an intrusive O(1) priority-bitmap run queue (`run_queue.cppm`).
   - Futex priority inheritance (`PriorityState{ base, boost, owned_waits }`, `propagate_pi_boost`).

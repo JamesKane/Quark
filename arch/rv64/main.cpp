@@ -511,6 +511,16 @@ struct Rv64Hw {
     if (t0) trap_frames[thr.index()].x[4] = t0->raw();  // tp
   }
 
+  // EmulateReturn: a0 = r0, a1 = r1, t0 = carry (RISC-V has no flags register; t0 is the
+  // FreeBSD/riscv syscall error flag).
+  void thread_emulate_return(SlotIdx<ThreadTag> thr, u64 r0, u64 r1, bool carry) noexcept {
+    if (thr.index() >= kMaxThreads) return;
+    Rv64TrapFrame& tf = trap_frames[thr.index()];
+    tf.x[10] = r0;
+    tf.x[11] = r1;
+    tf.x[5] = carry ? 1u : 0u;
+  }
+
   void thread_discard(SlotIdx<ThreadTag> thr) noexcept {
     if (thr.index() < kMaxThreads) {
       trap_frames[thr.index()] = Rv64TrapFrame{};

@@ -413,6 +413,96 @@ QTEST(fault_bind_delivery_and_resolve) {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. FaultResolve(EmulateReturn): ForeignTrap handler writes r0/r1/carry into the
+//     faulted thread's return registers (SimHw: rax, rdx, RFLAGS.CF) and resumes it.
+// ---------------------------------------------------------------------------
+QTEST(fault_resolve_emulate_return_writes_registers) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto ep = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  auto sc_70 = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc_70.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0x1111u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  const u64 thr_h = ct->comp.r0;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {thr_h, ep->comp.r0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {thr_h, *sc_70, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const auto child_tid = k.current_thread(CpuId::boot());
+  QREQUIRE(child_tid.has_value() && *child_tid != h.root_thread);
+
+  auto general = [&]() {
+    Array<u8, 160> img{};
+    QEXPECT(hw.state_read(child_tid->idx, StateFlavor::General, img) == 160u);
+    return img;
+  };
+  auto foreign_trap_and_recv = [&]() -> Optional<u64> {
+    const FaultInfo finfo{FaultClass::ForeignTrap, 0u, 0u, pc, 0x38u};
+    (void)sim_entry(k, hw, CpuId::boot(), EntryFault{finfo});
+    if (k.current_thread(CpuId::boot()) != h.root_thread) return nullopt;
+    auto rx = invoke_syscall(k, hw, syscall::kIpcRecv, {ep->comp.r0, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+    if (!rx.has_value() || rx->comp.status != Status::Ok) return nullopt;
+    return rx->comp.r0;
+  };
+
+  // carry flag must be 0 or 1
+  const auto t1 = foreign_trap_and_recv();
+  QREQUIRE(t1.has_value());
+  const u64 tok1 = *t1;
+  QEXPECT(invoke_syscall(k, hw, syscall::kFaultResolve, {tok1, 1u, 1u, 2u, 2u, 0})
+              ->comp.status != Status::Ok);
+
+  // EmulateReturn(r0, r1, carry = 1): rax/rdx written, CF set, rip/rsp untouched, thread resumes
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultResolve,
+                          {tok1, 1u, 0xFFFF'FFFF'FFFF'FFF2ull, 0x5678u, 1u, 0})
+               ->comp.status == Status::Ok);
+  QEXPECT(k.current_thread(CpuId::boot()) == child_tid);
+  auto img = general();
+  const Span<const u8> s1(img);
+  QEXPECT(read_u64_le(s1, 0 * 8) == 0xFFFF'FFFF'FFFF'FFF2ull);
+  QEXPECT(read_u64_le(s1, 3 * 8) == 0x5678u);
+  QEXPECT((read_u64_le(s1, 17 * 8) & 1u) == 1u);
+  QEXPECT(read_u64_le(s1, 15 * 8) == pc);
+  QEXPECT(read_u64_le(s1, 16 * 8) == sp);
+  QEXPECT(read_u64_le(s1, 5 * 8) == 0x1111u);  // rdi (arg0) untouched
+
+  // EmulateReturn(carry = 0) clears CF again
+  const auto t2 = foreign_trap_and_recv();
+  QREQUIRE(t2.has_value());
+  const u64 tok2 = *t2;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultResolve, {tok2, 1u, 7u, 9u, 0u, 0})
+               ->comp.status == Status::Ok);
+  img = general();
+  const Span<const u8> s2(img);
+  QEXPECT(read_u64_le(s2, 0 * 8) == 7u);
+  QEXPECT(read_u64_le(s2, 3 * 8) == 9u);
+  QEXPECT((read_u64_le(s2, 17 * 8) & 1u) == 0u);
+
+  // Resume never touches the return registers
+  const auto t3 = foreign_trap_and_recv();
+  QREQUIRE(t3.has_value());
+  const u64 tok3 = *t3;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultResolve, {tok3, 0u, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  img = general();
+  const Span<const u8> s3(img);
+  QEXPECT(read_u64_le(s3, 0 * 8) == 7u);
+  QEXPECT(read_u64_le(s3, 3 * 8) == 9u);
+}
+
+// ---------------------------------------------------------------------------
 // 5. Rights matrix for Slice 5 syscalls
 // ---------------------------------------------------------------------------
 QTEST(lifecycle_rights_matrix) {

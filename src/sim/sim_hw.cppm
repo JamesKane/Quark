@@ -597,6 +597,16 @@ class SimHw {
     }
   }
 
+  // Sim register image uses the AMD64 General layout: rax = word 0, rdx = word 3, rflags = word 17.
+  void thread_emulate_return(SlotIdx<ThreadTag> thread, u64 r0, u64 r1, bool carry) {
+    auto it = frames.find({thread.raw(), static_cast<u8>(StateFlavor::General)});
+    if (it == frames.end()) return;
+    write_le64(it->second, 0, r0);
+    write_le64(it->second, 3, r1);
+    const u64 rflags = read_le64(it->second, 17);
+    write_le64(it->second, 17, carry ? (rflags | 1ull) : (rflags & ~1ull));
+  }
+
   void thread_discard(SlotIdx<ThreadTag> thread) {
     frames.erase({thread.raw(), static_cast<u8>(StateFlavor::General)});
     frames.erase({thread.raw(), static_cast<u8>(StateFlavor::Float)});

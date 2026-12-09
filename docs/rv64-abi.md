@@ -15,7 +15,7 @@ This document defines normative RV64 (`rv64imac_zicsr_zifencei`, LP64) conventio
 | **Thread pointer** | `tp` (`x4`) (maps to `tls0`; `THREAD_SET_TLS` ignores `tls1` on RV64) |
 | **Foreign traps** | Any `ecall` with `(a7 >> 32) != 0` or `(a7 & 0xFFFF_0000) != 0x5100_0000` -> reflected via `FaultToken` (`FaultClass::ForeignTrap`, `code = a7`) |
 
-> **Implementation status:** the RV64 kernel enforces the tag with `decode_tagged_syscall` (`arch/common/syscall_abi.hpp`) and reflects any other `ecall` as `ForeignTrap` (`code = a7`, `pc` = the `ecall`; `FAULT_RESOLVE(Resume)` continues after it). See [03 §1.1](03-wire-abi-and-tooling.md#11-bare-metal-conformance-status).
+> **Implementation status:** the RV64 kernel enforces the tag with `decode_tagged_syscall` (`arch/common/syscall_abi.hpp`) and reflects any other `ecall` as `ForeignTrap` (`code = a7`, `pc` = the `ecall`; `FAULT_RESOLVE(Resume)` or `EmulateReturn`, which writes `a0`/`a1`/`t0`, continues after it). See [03 §1.1](03-wire-abi-and-tooling.md#11-bare-metal-conformance-status).
 
 ## 2. Register Images (`thread_read_state` / `thread_write_state`)
 
