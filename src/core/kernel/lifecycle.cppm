@@ -537,11 +537,21 @@ class KernelLifecycleBase : protected KernelHwBase {
     for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
       if (budget == 0) return;
       auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      // A dying owner's leases end at once with no manager to finish them (LX6 is pending:
+      // Swift ends them only through handle closes).
       if (const auto* lr = arenas_.leases.get_idx(idx);
           lr != nullptr && lr->owner.idx == dom_idx && lr->parent.has_value()) {
-        force_end_lease(hw, idx);
-        destroy_lease_if_unreferenced(hw, idx);
-        --budget;
+        const bool live = lr->state == LeaseState::Minted || lr->state == LeaseState::Held ||
+                          lr->state == LeaseState::Quiescing;
+        if (lr->state == LeaseState::Clear) {
+          finish_lease_ended(hw, idx);
+        } else if (live) {
+          begin_lease_end(hw, idx, qstd::nullopt, EndAck::Auto);
+        } else if (auto* lm = arenas_.leases.get_idx_mut(idx); lm && lm->state == LeaseState::Severing) {
+          lm->ack = EndAck::Auto;
+        }
+        if (arenas_.leases.get_idx(idx)) try_release_lease(hw, idx);
+        if (live) --budget;
       }
     }
 
@@ -808,7 +818,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     } else if (const auto* pc = cap.get_if<PartCap>()) {
       if (arenas_.parts.names(pc->id)) destroy_part(hw, pc->id.idx);
     } else if (const auto* lc = cap.get_if<LeaseCap>()) {
-      if (arenas_.leases.names(lc->id)) destroy_lease_if_unreferenced(hw, lc->id.idx);
+      on_lease_handle_closed(hw, lc->id, lc->rights);
     } else if (const auto* winc = cap.get_if<WindowCap>()) {
       if (auto w = arenas_.windows.get(winc->id); w && (*w)->handle_refs == 0 && (*w)->map_refs == 0) {
         destroy_window(hw, winc->id.idx);

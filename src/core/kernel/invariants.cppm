@@ -700,13 +700,52 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           }
         }
         if (actual_children != lr->children) return qstd::Unexpected{InvariantError::LeaseMalformed};
+        // Phase consistency: no holder before LEASE_GRANT; a grace exactly while quiescing; a sever
+        // cursor only while severing; an ended lease has only ended children and no live objects.
+        if (lr->state == LeaseState::Minted && lr->holder_handles != 0) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
+        if ((lr->state == LeaseState::Quiescing) != lr->grace_deadline.has_value()) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
+        if (lr->state != LeaseState::Severing && lr->step == SeverStep::HardwareStalled) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
+        if (lr->state == LeaseState::Clear || lr->state == LeaseState::Ended) {
+          for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
+            auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
+            if (const auto* ch = arenas_.leases.get_idx(cidx);
+                ch != nullptr && ch->parent == idx && ch->state != LeaseState::Ended) {
+              return qstd::Unexpected{InvariantError::LeaseMalformed};
+            }
+          }
+          for (usize j = 0; j < arenas_.streams.high_water(); ++j) {
+            auto sj = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(j));
+            if (const auto* o = arenas_.streams.get_idx(sj); o != nullptr && o->lease == idx) {
+              return qstd::Unexpected{InvariantError::LeaseMalformed};
+            }
+          }
+          for (usize j = 0; j < arenas_.windows.high_water(); ++j) {
+            auto wj = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(j));
+            if (const auto* o = arenas_.windows.get_idx(wj); o != nullptr && o->lease == idx) {
+              return qstd::Unexpected{InvariantError::LeaseMalformed};
+            }
+          }
+          for (usize j = 0; j < arenas_.lines.high_water(); ++j) {
+            auto lj = *SlotIdx<LineTag>::from_raw(static_cast<u32>(j));
+            if (const auto* o = arenas_.lines.get_idx(lj); o != nullptr && o->lease == idx) {
+              return qstd::Unexpected{InvariantError::LeaseMalformed};
+            }
+          }
+        }
         // The lease's quota use: quota + 1 per child lease plus one per window, line, stream,
         // trap and part minted from it; MSI use: each child's MSI budget plus its MSI lines.
         u64 actual_used = 0;
         u32 actual_msi = 0;
         for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
           auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
-          if (const auto* ch = arenas_.leases.get_idx(cidx); ch != nullptr && ch->parent == idx) {
+          if (const auto* ch = arenas_.leases.get_idx(cidx);
+              ch != nullptr && ch->parent == idx && ch->state != LeaseState::Ended) {  // refunded at Ended
             actual_used += u64{ch->object_quota} + 1u;
             actual_msi += ch->msi_budget;
           }
@@ -738,7 +777,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
             ++actual_msi;
           }
         }
-        if (actual_used != lr->objects_used || actual_msi != lr->msi_used) {
+        // An ending lease keeps the counts it had (Swift does not refund objects it severs).
+        const bool live_phase = lr->state == LeaseState::Minted || lr->state == LeaseState::Held ||
+                                lr->state == LeaseState::Quiescing;
+        if (live_phase && (actual_used != lr->objects_used || actual_msi != lr->msi_used)) {
           return qstd::Unexpected{InvariantError::LeaseMalformed};
         }
         const u32 actual_total = count_cap_refs([&](const Capability& cap) noexcept {

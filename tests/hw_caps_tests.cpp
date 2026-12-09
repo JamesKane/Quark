@@ -178,9 +178,9 @@ QTEST(lease_lifecycle_and_queries) {
   QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws_h, kScratchVa, 1u, 0, 0, 0})
                ->comp.status == Status::Ok);
 
-  // LeaseDone while Active fails with Busy
+  // LeaseDone while held answers LEASE_ENDING (Swift)
   QEXPECT(invoke_syscall(k, hw, syscall::kLeaseDone, {child_lease, 0, 0, 0, 0, 0})
-              ->comp.status == Status::Busy);
+              ->comp.status == Status::LeaseEnding);
 
   // LeaseEnd with grace deadline -> Ending + WaitSet receives lease_quiescing
   hw.now_ns = 1000u;
@@ -202,10 +202,11 @@ QTEST(lease_lifecycle_and_queries) {
   QREQUIRE(hw.read_user(root_dom, scratch2_ptr, ev_buf).has_value());
   QEXPECT((EventRecord::from_bytes(ev_buf).bits & EventBits::lease_clear().raw) != 0u);
 
+  // LEASE_RELEASE ends it with the kernel's ack: already Ended, so DONE has nothing to finish.
   QEXPECT(invoke_syscall(k, hw, syscall::kLeaseDone, {child_lease, 0, 0, 0, 0, 0})
-              ->comp.status == Status::Ok);
+              ->comp.status == Status::LeaseEnding);
   auto q_done = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
-  QEXPECT(q_done->comp.r0 == 6u && q_done->comp.r1 == 1u && q_done->comp.r2 == 1u);  // Ended
+  QEXPECT(q_done->comp.r0 == 6u && q_done->comp.r1 == 0u && q_done->comp.r2 == 0u);  // Ended
 }
 
 // ---------------------------------------------------------------------------
@@ -1126,9 +1127,10 @@ QTEST(stream_and_lease_reap_after_revoked_drain) {
   QEXPECT(k.arenas().leases.live_count() == 2u);
   QREQUIRE(k.check_invariants().has_value());
 
-  // Complete IO sync -> stream AND child lease must both reap even with open revoked stream_h!
+  // Complete IO sync -> the next timer entry advances the sever (Swift `advanceSeveringLeases`):
+  // stream AND child lease reap even with open revoked stream_h!
   hw.pending_io_sync = false;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
   QEXPECT(k.arenas().loans.live_count() == 0u);
   QEXPECT(k.arenas().streams.live_count() == 0u);
   QEXPECT(k.arenas().leases.live_count() == 1u);
@@ -1174,9 +1176,10 @@ QTEST(failed_io_sync_recovers_on_revoked_stream) {
                {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
                ->comp.status == Status::Ok);
 
-  // Force-end lease while IOMMU invalidation fails -> loan & revoked stream stay pinned
+  // Close the stream's last handle (C++ CA6) while IOMMU invalidation fails -> loan & revoked
+  // stream stay pinned. (A lease end instead stalls fail-closed: lease_end_stalls_* below.)
   hw.fail_io_sync = true;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(close_handle(k, hw, sm->comp.r0));
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(k.arenas().streams.live_count() == 1u);
   QREQUIRE(k.check_invariants().has_value());
@@ -1298,10 +1301,11 @@ QTEST(failed_io_sync_rotating_retry_and_pending) {
                           {s1->comp.r0, mem->comp.r0, 1u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
                ->comp.status == Status::Ok);
 
-  // Force-end lease while both contexts fail -> both streams & loans stay pinned
+  // Destroy both streams while both contexts fail -> both streams & loans stay pinned
   hw.ctx_sync_override[0u] = SyncStatus::Failed;
   hw.ctx_sync_override[1u] = SyncStatus::Failed;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(close_handle(k, hw, s0->comp.r0));  // last handles: streams destroyed (C++ CA6)
+  QREQUIRE(close_handle(k, hw, s1->comp.r0));
   QEXPECT(k.arenas().loans.live_count() == 2u);
   QEXPECT(k.arenas().streams.live_count() == 2u);
   QREQUIRE(k.check_invariants().has_value());
@@ -1443,9 +1447,11 @@ QTEST(failed_io_sync_cursor_rotates_past_budget) {
   QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
 
   // Create 6 streams (contexts 0..5, exceeding per-sweep budget of 4) with 1 DMA loan each
+  Array<u64, 6> streams{};
   for (u32 i = 0; i < 6u; ++i) {
     auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, static_cast<u64>(0x0100u + i), 0, 0, 0});
     QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+    streams[i] = sm->comp.r0;
     QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
                             {sm->comp.r0, mem->comp.r0, i, static_cast<u64>(0x10u + i), 1u,
                              static_cast<u64>(DeviceAccess::ReadOnly)})
@@ -1453,7 +1459,7 @@ QTEST(failed_io_sync_cursor_rotates_past_budget) {
     hw.ctx_sync_override[i] = SyncStatus::Failed;
   }
 
-  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  for (u64 sh : streams) QREQUIRE(close_handle(k, hw, sh));  // streams destroyed (C++ CA6)
   QEXPECT(k.arenas().loans.live_count() == 6u);
   QEXPECT(k.arenas().streams.live_count() == 6u);
 

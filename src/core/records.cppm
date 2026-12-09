@@ -696,16 +696,31 @@ struct MappingRecord {
 // ---------------------------------------------------------------------------
 // Hardware Capability Records (Lease, Window, Line, Stream, Loan, Trap, Part)
 // ---------------------------------------------------------------------------
-// Swift `LeasePhase`, numbered as LEASE_QUERY(lifecycle) reports it. Severing and Clear are not
-// produced yet (the C++ end path goes straight to Ended).
+// Swift `LeasePhase`, numbered as LEASE_QUERY(lifecycle) reports it.
 enum class LeaseState : u8 {
   Minted = 1,     // LEASE_MINT made it; only a manager handle exists until LEASE_GRANT
   Held = 2,       // in use: the only phase that can mint
   Quiescing = 3,  // grace period after LEASE_END
-  Severing = 4,
-  Clear = 5,
+  Severing = 4,   // the ordered fail-closed sever machine (`SeverStep`) is running
+  Clear = 5,      // hardware released; waits for LEASE_DONE from a manager unless `ack` is Auto
   Ended = 6,
 };
+
+// Swift `SeverStep`: the sever machine's position; cursors are arena indices.
+enum class SeverStep : u8 {
+  RevokeTraps,
+  BlockStreams,
+  RevokeParts,
+  UnmapWindows,
+  FlushTlb,
+  MaskAndDrainLines,
+  FunctionOff,
+  DrainStreams,
+  HardwareStalled,
+};
+enum class StallPoint : u8 { None, TlbFlush, LineDrain, StreamDrain };
+// Swift `EndAck`: who finishes a Clear lease (a manager's LEASE_DONE, or the kernel at once).
+enum class EndAck : u8 { Manager, Auto };
 
 struct RidRange {
   u16 lo{0};
@@ -757,8 +772,11 @@ struct LeaseRecord {
   u32 manager_handles{0};
   u32 total_handles{0};
   LeaseRights grantable{};  // ceiling on the use rights LEASE_GRANT may confer
-  bool released{false};
-  bool done{false};
+  EndAck ack{EndAck::Manager};
+  SeverStep step{SeverStep::RevokeTraps};
+  u32 sever_cursor{0};
+  StallPoint stall_at{StallPoint::None};
+  qstd::Optional<u64> pending_flush{};  // latest TLB flush epoch from unmapping its windows
   constexpr bool operator==(const LeaseRecord&) const noexcept = default;
 };
 
@@ -813,6 +831,8 @@ struct StreamRecord {
   u32 handle_refs{0};
   u64 unmap_epoch{0};
   qstd::Optional<PendingReleaseSync> pending_release_sync{};
+  bool severing{false};                       // blocked by its lease's sever; handles revoked
+  qstd::Optional<IoSyncToken> sever_sync{};   // the io_block token the sever waits on
   constexpr bool operator==(const StreamRecord&) const noexcept = default;
 };
 

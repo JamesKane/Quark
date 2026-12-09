@@ -2818,9 +2818,9 @@ QTEST(lease_mint_and_grant_roll_back_when_the_table_is_full) {
 }
 
 // HwAndAddrTests.leaseTreeContainmentAndOrderedSever. The end path (LEASE_END onward: quiescing,
-// LEASE_DONE, severing, clear, ended) waits on the lease end-path work; flip kLeaseEndPath then.
+// LEASE_DONE, severing, clear, ended) is the Swift end path.
 QTEST(lease_tree_containment_and_ordered_sever) {
-  constexpr bool kLeaseEndPath = false;
+  constexpr bool kLeaseEndPath = true;
   Booted b;
   QREQUIRE(b.k.has_value());
   map_scratch(b);
@@ -2881,13 +2881,278 @@ QTEST(lease_tree_containment_and_ordered_sever) {
     auto q0 = [&]() { return b.sys(syscall::kLeaseQuery, {manage_h, 0u, 0, 0, 0, 0})->comp.r0; };
     QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {manage_h, 5000u, 0, 0, 0, 0})) == Status::Ok);
     QEXPECT(q0() == 3u);  // quiescing
+    b.hw.function_log.clear();
     QEXPECT(status_of(b.sys(syscall::kLeaseDone, {hold_h, 0, 0, 0, 0, 0})) == Status::Ok);
+    // The stream's function drops to decode when it is blocked, and the lease's first RID goes
+    // off after the lines drain (Swift `blockStreams`, `functionOff`).
+    QEXPECT(b.hw.function_log.size() == 2u);
+    QEXPECT(b.hw.function_log.size() == 2u && b.hw.function_log[0].rid == 0x0100u &&
+            b.hw.function_log[0].mode == FunctionMode::Decode && b.hw.function_log[1].rid == 0x0100u &&
+            b.hw.function_log[1].mode == FunctionMode::Off);
     QEXPECT(b.hw.bus_master_enabled[0x0100u] == false);
     QEXPECT(!b.hw.lookup_mapping(dom, mmio_va).has_value());
     QEXPECT(q0() == 5u);  // clear
     QEXPECT(status_of(b.sys(syscall::kLeaseDone, {manage_h, 0, 0, 0, 0, 0})) == Status::Ok);
     QEXPECT(q0() == 6u);  // ended
   }
+}
+
+// ---------------------------------------------------------------------------
+// Lease end path (transition table checked against the Swift kernel)
+// ---------------------------------------------------------------------------
+namespace {
+struct EndRig {
+  Booted& b;
+  u16 rid{0x200u};
+  u64 mint() {
+    ++rid;
+    return lease_mint(b, b.h.lease_hold.raw(), 2u, rid, 1u).r0;
+  }
+  u64 grant(u64 m) { return b.sys(syscall::kLeaseGrant, {m, 0x3FFu, 0, 0, 0, 0})->comp.r0; }
+  Completion q(u64 h, u64 sel = 0) {
+    auto r = b.sys(syscall::kLeaseQuery, {h, sel, 0, 0, 0, 0});
+    return r ? r->comp : Completion{Status::Invalid, 0, 0, 0};
+  }
+  u64 phase(u64 h) { return q(h).r0; }
+  Status end(u64 h, u64 grace) { return status_of(b.sys(syscall::kLeaseEnd, {h, grace, 0, 0, 0, 0})); }
+  Status release(u64 h) { return status_of(b.sys(syscall::kLeaseRelease, {h, 0, 0, 0, 0, 0})); }
+  Status done(u64 h) { return status_of(b.sys(syscall::kLeaseDone, {h, 0, 0, 0, 0, 0})); }
+};
+}  // namespace
+
+QTEST(lease_end_release_and_done_follow_the_swift_phases) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  // END on a minted lease severs at once, then waits for the manager's DONE.
+  u64 a = r.mint();
+  QEXPECT(r.end(a, 99'999u) == Status::Ok);
+  QEXPECT(r.phase(a) == 5u);
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {a, 0x3FFu, 0, 0, 0, 0})) == Status::LeaseEnding);
+  QEXPECT(r.done(a) == Status::Ok);
+  QEXPECT(r.phase(a) == 6u);
+  QEXPECT(r.done(a) == Status::LeaseEnding);
+  // RELEASE ends a held lease with the kernel's ack: straight to Ended.
+  a = r.mint();
+  u64 g = r.grant(a);
+  QEXPECT(r.release(g) == Status::Ok);
+  QEXPECT(r.phase(a) == 6u);
+  QEXPECT(r.release(g) == Status::Ok && r.end(a, 0u) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kHwMint, {g, 1u, 0u, 0, 0, 0})) == Status::LeaseEnding);
+  QEXPECT(r.done(a) == Status::LeaseEnding);
+  // DONE needs Quiescing (holder) or Clear (manager).
+  a = r.mint();
+  g = r.grant(a);
+  QEXPECT(r.done(g) == Status::LeaseEnding && r.done(a) == Status::LeaseEnding);
+  QEXPECT(r.end(a, 5000u) == Status::Ok);
+  Completion c = r.q(a);
+  QEXPECT(c.r0 == 3u && c.r1 == 5000u && c.r2 == 1u);
+  QEXPECT(r.q(g).r0 == 3u);
+  QEXPECT(r.end(a, 9000u) == Status::Ok);
+  QEXPECT(r.q(a).r1 == 5000u);  // a second grace is ignored
+  QEXPECT(r.done(a) == Status::NoRights);
+  QEXPECT(r.release(g) == Status::Ok);
+  QEXPECT(r.phase(a) == 6u);  // RELEASE carries the kernel's ack
+  // END without grace while quiescing severs now, keeping the manager's ack.
+  a = r.mint();
+  g = r.grant(a);
+  QEXPECT(r.end(a, 5000u) == Status::Ok);
+  QEXPECT(r.end(a, 0u) == Status::Ok);
+  QEXPECT(r.phase(a) == 5u);
+  QEXPECT(r.done(g) == Status::NoRights);  // a holder cannot finish a Clear lease
+  QEXPECT(r.done(a) == Status::Ok && r.phase(a) == 6u);
+  // A grace already past stays Quiescing until a timer entry.
+  a = r.mint();
+  g = r.grant(a);
+  QEXPECT(r.end(a, 5u) == Status::Ok);
+  QEXPECT(r.phase(a) == 3u);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(r.phase(a) == 5u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(lease_grace_expires_on_a_timer_entry) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  const u64 a = r.mint();
+  (void)r.grant(a);
+  const u64 t = b.hw.now().ns;
+  QEXPECT(r.end(a, t + 500u) == Status::Ok);
+  QEXPECT(r.phase(a) == 3u);
+  b.hw.advance_time(1000u);
+  QEXPECT(r.phase(a) == 3u);  // only a timer entry expires it
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(r.phase(a) == 5u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(closing_the_last_lease_handles_ends_the_lease) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  // The last holder of a held lease.
+  u64 a = r.mint();
+  u64 g = r.grant(a);
+  QEXPECT(close_h(b, g) == Status::Ok);
+  QEXPECT(r.phase(a) == 6u);
+  // The last manager of a minted lease: it ends and its RID is free again.
+  a = r.mint();
+  QEXPECT(close_h(b, a) == Status::Ok);
+  --r.rid;
+  QEXPECT(r.mint() != 0u);
+  // The last manager of a held lease: nothing yet; a later RELEASE ends it fully.
+  a = r.mint();
+  g = r.grant(a);
+  QEXPECT(close_h(b, a) == Status::Ok);
+  QEXPECT(r.phase(g) == 2u);
+  QEXPECT(r.release(g) == Status::Ok && r.phase(g) == 6u);
+  // The last manager of a Clear lease finishes it.
+  a = r.mint();
+  g = r.grant(a);
+  QEXPECT(r.end(a, 0u) == Status::Ok && r.phase(g) == 5u);
+  QEXPECT(close_h(b, a) == Status::Ok);
+  QEXPECT(r.phase(g) == 6u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(a_parent_sever_waits_for_its_children) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  const u64 a = r.mint();
+  const u64 g = r.grant(a);
+  const Completion c = lease_mint(b, g, 0u, r.rid);
+  QREQUIRE(c.status == Status::Ok);
+  const u64 cg = r.grant(c.r0);
+  QEXPECT(r.end(a, 7000u) == Status::Ok);
+  Completion q = r.q(a);
+  QEXPECT(q.r0 == 3u && q.r1 == 7000u && q.r2 == 2u);  // two quiescing in the subtree
+  q = r.q(c.r0);
+  QEXPECT(q.r0 == 3u && q.r2 == 1u);
+  QEXPECT(r.done(g) == Status::Ok);
+  QEXPECT(r.phase(a) == 4u && r.phase(c.r0) == 3u);  // severing, waiting on the child
+  QEXPECT(r.done(cg) == Status::Ok);
+  QEXPECT(r.phase(c.r0) == 6u && r.phase(a) == 5u);
+  QEXPECT(r.q(a, 4).r0 == 1u);  // the child's MSI budget came back
+  q = r.q(a, 5);
+  QEXPECT(q.r0 == 1u && q.r1 == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(severed_lines_keep_their_msi_charge) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  const u64 a = r.mint();
+  const u64 g = r.grant(a);
+  QREQUIRE(status_of(b.sys(syscall::kHwMint, {g, 1u, 0u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(r.q(a, 4).r0 == 0u);
+  QEXPECT(r.end(a, 0u) == Status::Ok);
+  QEXPECT(r.q(a, 4).r0 == 0u && r.phase(a) == 5u);  // Swift does not refund severed objects
+}
+
+// HwAndAddrTests.leaseHardwareStalledFailClosed
+QTEST(lease_hardware_stalled_fail_closed) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  LeaseSpecWire spec{};
+  spec.mmio_base[0] = 0x1000'0000u; spec.mmio_len[0] = 0x4000u;
+  spec.rid_lo = 0x0100u; spec.rid_hi = 0x0100u;
+  spec.bus_lo = 1u; spec.bus_hi = 1u;
+  spec.msi_budget = 4u;
+  spec.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus | LeaseSpecWire::kFlagHasPort0 |
+               LeaseSpecWire::kFlagHasWire;
+  spec.object_quota = 16u;
+  spec.port0_lo = 0x0200u; spec.port0_hi = 0x020Fu;
+  spec.wire_lo = 10u; spec.wire_hi = 12u;
+  put(b, kScratchVa, Span<const u8>(spec.to_bytes()));
+  const u64 manage_h = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})->comp.r0;
+  const u64 hold_h = b.sys(syscall::kLeaseGrant, {manage_h, LeaseRights(LeaseRight::Dma).bits, 0, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kHwMint, {hold_h, 3u, 0x0100u, 0, 0, 0});
+  b.hw.fail_io_sync = true;
+  (void)b.sys(syscall::kLeaseEnd, {manage_h, 0u, 0, 0, 0, 0});
+  QEXPECT(b.sys(syscall::kLeaseQuery, {manage_h, 0u, 0, 0, 0, 0})->comp.r0 == (4u | (1u << 8)));
+}
+
+// A stalled sever stays stalled: nothing is released, even once the hardware recovers (Swift).
+QTEST(a_stalled_sever_keeps_its_loans_pinned) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  const u32 pinned = free_frames(b);
+  // The loaned stream's lease is the boot lease: end a child-free copy of the path via the boot
+  // manager handle.
+  b.hw.fail_io_sync = true;
+  QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {b.h.root_lease.raw(), 0u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {b.h.root_lease.raw(), 0u, 0, 0, 0, 0})->comp.r0 == 0x104u);
+  b.hw.fail_io_sync = false;
+  for (u32 i = 0; i < 3u; ++i) (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.sys(syscall::kLeaseQuery, {b.h.root_lease.raw(), 0u, 0, 0, 0, 0})->comp.r0 == 0x104u);
+  QEXPECT(free_frames(b) == pinned);
+  QEXPECT(status_of(b.sys(syscall::kStreamQuery, {l.stream, 0u, 0, 0, 0, 0})) == Status::Revoked);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(lease_end_events_quiescing_clear_and_revoked) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  const u64 a = r.mint();
+  const u64 g = r.grant(a);
+  auto ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value());
+  Array<u8, WatchItem::kSize> w{};
+  write_u64_le(Span<u8>(w), 0x08, a);
+  write_u64_le(Span<u8>(w), 0x10, 9u);
+  write_u64_le(Span<u8>(w), 0x18, (EventBits::lease_quiescing() | EventBits::lease_clear()).raw);
+  put(b, kScratchVa, Span<const u8>(w));
+  QREQUIRE(b.sys(syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  QEXPECT(r.end(a, 0u) == Status::Ok);  // no grace: still announces quiescing, then clear
+  auto wr = b.sys(syscall::kWaitSetWait, {ws->comp.r0, kScratchVa, 4u, 0, 0, 0});
+  QREQUIRE(wr.has_value() && wr->comp.status == Status::Ok && wr->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> ev{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa), Span<u8>(ev)));
+  const auto rec = EventRecord::from_bytes(Span<const u8>(ev));
+  QEXPECT(rec.key == 9u);
+  QEXPECT(rec.bits == (EventBits::lease_quiescing() | EventBits::lease_clear()).raw);
+  (void)g;
+}
+
+// The sever waits for the TLB flush of its unmapped windows before going on (Swift `flushTlb`).
+QTEST(a_sever_waits_for_the_window_tlb_flush) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  EndRig r{b};
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x1000'0000u; sw.mmio_len[0] = 0x2000u;
+  sw.object_quota = 2u;
+  put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+  const u64 a = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})->comp.r0;
+  const u64 g = r.grant(a);
+  const u64 win = b.sys(syscall::kHwMint, {g, 0u, 0x1000'0000u, 0x1000u, 0, 0})->comp.r0;
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = win; mi.pages = 1u; mi.va_page = ~u64{0};
+  put(b, kScratchVa, Span<const u8>(mi.to_bytes()));
+  QREQUIRE(b.sys(syscall::kRegionMap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  b.hw.enable_async_flushes();
+  QEXPECT(r.end(a, 0u) == Status::Ok);
+  QEXPECT(r.phase(a) == 4u);  // severing: the flush is still pending
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(r.phase(a) == 4u);
+  b.hw.complete_flushes();
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(r.phase(a) == 5u);
+  QEXPECT(b.k->check_invariants().has_value());
 }
 
 QTEST_MAIN("swift_parity")

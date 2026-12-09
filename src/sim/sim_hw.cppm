@@ -271,6 +271,9 @@ class SimHw {
 
   bool operator==(const SimHw&) const = default;
 
+  struct FunctionCall { u16 rid; FunctionMode mode; bool operator==(const FunctionCall&) const = default; };
+  std::vector<FunctionCall> function_log{};  // every function_control, in order
+
   void enable_async_flushes() noexcept {
     completed_flush_epoch = (next_epoch > 0) ? (next_epoch - 1u) : 0u;
   }
@@ -498,6 +501,7 @@ class SimHw {
   void config_write(Rid, u16, AccessWidth, u32) noexcept {}
   void function_control(Rid rid, FunctionMode mode) {
     bus_master_enabled[rid.raw] = function_mode_is_master(mode);
+    function_log.push_back({rid.raw, mode});
   }
   u32 port_read(u16 port, AccessWidth) noexcept { return static_cast<u32>(port); }
   void port_write(u16, AccessWidth, u32) noexcept {}

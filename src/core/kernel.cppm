@@ -65,6 +65,7 @@ class Kernel : protected KernelInvariantsBase {
             [&](const EntryTimer&) noexcept {
               process_expired_deadlines(hw);
               expire_lease_grace_deadlines(hw);
+              advance_severing_leases(hw);
             },
             [&](const EntryCrossCpu&) noexcept { settle_stop(cpu, entry_tid); },
             [&](const EntryFault& f) noexcept {

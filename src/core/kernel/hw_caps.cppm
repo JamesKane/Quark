@@ -93,7 +93,7 @@ class KernelHwBase : protected KernelIpcBase {
   }
 
   template <HwDevice H>
-  void release_stream_if_drained(H& hw, SlotIdx<StreamTag> sidx) noexcept {
+  void release_stream_if_drained(H&, SlotIdx<StreamTag> sidx) noexcept {
     const auto* sr = arenas_.streams.get_idx(sidx);
     // Once a stream is revoked, all its handles are dead; free it as soon as loans drain.
     if (sr == nullptr || sr->dma_loans > 0 || !sr->revoked) return;
@@ -101,7 +101,6 @@ class KernelHwBase : protected KernelIpcBase {
     const SlotIdx<LeaseTag> lease = sr->lease;
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
-    destroy_lease_if_unreferenced(hw, lease);
     try_reap_dead_domain(owner);
   }
 
@@ -309,12 +308,11 @@ class KernelHwBase : protected KernelIpcBase {
     }
   }
 
+  // Swift `unmapAllWindowMappings`: removes every mapping of a window and returns the latest TLB
+  // flush epoch it started.
   template <HwDevice H>
-  void destroy_window(H& hw, SlotIdx<WindowTag> widx) noexcept {
-    const auto* wr = arenas_.windows.get_idx(widx);
-    if (wr == nullptr) return;
-    const SlotIdx<LeaseTag> lease = wr->lease;
-    // Unmap any live device mappings referencing this window
+  qstd::Optional<u64> unmap_window_mappings(H& hw, SlotIdx<WindowTag> widx) noexcept {
+    qstd::Optional<u64> latest{};
     for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
       auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
       const auto* mr = arenas_.mappings.get_idx(midx);
@@ -333,11 +331,22 @@ class KernelHwBase : protected KernelIpcBase {
         for (u64 p = 0; p < npages; ++p) {
           hw.unmap(*rdom, Va{vrange.base.raw + p * gran});
         }
-        (void)hw.flush(*rdom);
+        const FlushEpoch ep = hw.flush(*rdom);
+        if (!latest || ep.raw > *latest) latest = ep.raw;
         refund_objects(*rdom, 1u);
       }
       arenas_.mappings.release(midx);
     }
+    if (auto* w = arenas_.windows.get_idx_mut(widx)) w->map_refs = 0;
+    return latest;
+  }
+
+  template <HwDevice H>
+  void destroy_window(H& hw, SlotIdx<WindowTag> widx) noexcept {
+    const auto* wr = arenas_.windows.get_idx(widx);
+    if (wr == nullptr) return;
+    const SlotIdx<LeaseTag> lease = wr->lease;
+    (void)unmap_window_mappings(hw, widx);
     arenas_.windows.release(widx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
   }
@@ -363,7 +372,7 @@ class KernelHwBase : protected KernelIpcBase {
   template <HwDevice H>
   void destroy_stream(H& hw, SlotIdx<StreamTag> sidx) noexcept {
     const auto* sr = arenas_.streams.get_idx(sidx);
-    if (sr == nullptr || sr->revoked) return;
+    if (sr == nullptr || sr->revoked || sr->severing) return;  // a severing stream belongs to its sever
     const auto sid = arenas_.streams.gen_id(sidx);
     if (!sid) return;
     const SlotIdx<DomainTag> owner = sr->owner.idx;
@@ -391,8 +400,6 @@ class KernelHwBase : protected KernelIpcBase {
     }
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
-    // Note: may release `lease` and unreferenced ancestors; callers must not hold LeaseRecord*.
-    destroy_lease_if_unreferenced(hw, lease);
     try_reap_dead_domain(owner);
   }
 
@@ -418,102 +425,380 @@ class KernelHwBase : protected KernelIpcBase {
     }
   }
 
-  template <HwDevice H>
-  void force_end_lease(H& hw, SlotIdx<LeaseTag> root_lidx) noexcept {
-    auto* root_lr = arenas_.leases.get_idx_mut(root_lidx);
-    if (root_lr == nullptr || root_lr->state == LeaseState::Ended) return;
+  // -------------------------------------------------------------------------
+  // Lease end path (Swift `beginLeaseEnd`, `advanceLeaseSever`, `finishLeaseEnded`,
+  // `onLeaseHandleClosed`, `tryReleaseLease`)
+  // -------------------------------------------------------------------------
+  static constexpr u32 kSeverStepsPerAdvance = 32;
 
-    // Iteratively mark root_lidx and all descendants Ended (bounded stack!),
-    // notifying only the leases that newly transitioned to Ended.
-    root_lr->state = LeaseState::Ended;
-    root_lr->grace_deadline.reset();
-    if (auto lid = arenas_.leases.gen_id(root_lidx)) {
-      notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_clear());
+  // Swift `beginLeaseEndUnder` skips a lease already past this point (and its subtree).
+  bool lease_end_skips(SlotIdx<LeaseTag> idx, bool has_grace) const noexcept {
+    const auto* l = arenas_.leases.get_idx(idx);
+    if (l == nullptr) return true;
+    switch (l->state) {
+      case LeaseState::Severing:
+      case LeaseState::Clear:
+      case LeaseState::Ended:
+        return true;
+      case LeaseState::Quiescing:
+        return has_grace;
+      case LeaseState::Minted:
+      case LeaseState::Held:
+        return false;
     }
-    bool marked_any = true;
-    while (marked_any) {
-      marked_any = false;
-      for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
-        auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
-        auto* ch = arenas_.leases.get_idx_mut(cidx);
-        if (ch == nullptr || ch->state == LeaseState::Ended || !ch->parent) continue;
-        if (const auto* p = arenas_.leases.get_idx(*ch->parent); p && p->state == LeaseState::Ended) {
-          ch->state = LeaseState::Ended;
-          ch->grace_deadline.reset();
-          if (auto cid = arenas_.leases.gen_id(cidx)) {
-            notify_source_event(hw, WaitSource{WaitSourceLease{*cid}}, EventBits::lease_clear());
-          }
-          marked_any = true;
-        }
-      }
+    return false;
+  }
+
+  qstd::Optional<SlotIdx<LeaseTag>> first_unended_child(SlotIdx<LeaseTag> idx, bool has_grace) const noexcept {
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto c = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* cl = arenas_.leases.get_idx(c);
+      if (cl != nullptr && cl->parent == idx && !lease_end_skips(c, has_grace)) return c;
     }
-    for (usize i = 0; i < arenas_.windows.high_water(); ++i) {
-      auto widx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
-      if (const auto* w = arenas_.windows.get_idx(widx);
-          w != nullptr && lease_is_descendant_of(w->lease, root_lidx)) {
-        destroy_window(hw, widx);
+    return qstd::nullopt;
+  }
+
+  // Swift `beginLeaseEnd`: ends the subtree children first (each with `ack` Auto), then the lease
+  // itself. Each lease announces `lease_quiescing`; a held lease given a grace goes Quiescing,
+  // anything else starts severing now. Iterative post-order walk over parent links.
+  template <HwDevice H>
+  void begin_lease_end(H& hw, SlotIdx<LeaseTag> root, qstd::Optional<Instant> grace, EndAck ack) noexcept {
+    const bool has_grace = grace.has_value();
+    if (lease_end_skips(root, has_grace)) return;
+    SlotIdx<LeaseTag> cur = root;
+    for (usize guard = 0; guard <= 2u * arenas_.leases.capacity() + 2u; ++guard) {
+      if (auto c = first_unended_child(cur, has_grace)) { cur = *c; continue; }
+      const auto* l = arenas_.leases.get_idx(cur);
+      if (l == nullptr) return;
+      const qstd::Optional<SlotIdx<LeaseTag>> parent = l->parent;
+      const bool is_root = (cur == root);
+      if (auto lid = arenas_.leases.gen_id(cur)) {
+        notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_quiescing());
       }
-    }
-    for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
-      auto idx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ln = arenas_.lines.get_idx(idx);
-          ln != nullptr && lease_is_descendant_of(ln->lease, root_lidx)) {
-        destroy_line(hw, idx);
+      auto* lm = arenas_.leases.get_idx_mut(cur);
+      lm->ack = is_root ? ack : EndAck::Auto;
+      if (has_grace && lm->state == LeaseState::Held) {
+        lm->state = LeaseState::Quiescing;
+        lm->grace_deadline = *grace;
+      } else {
+        lm->state = LeaseState::Severing;
+        lm->grace_deadline.reset();
+        lm->step = SeverStep::RevokeTraps;
+        lm->sever_cursor = 0;
+        advance_lease_sever(hw, cur);
       }
-    }
-    for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
-      auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-      if (const auto* st = arenas_.streams.get_idx(idx);
-          st != nullptr && !st->revoked && lease_is_descendant_of(st->lease, root_lidx)) {
-        destroy_stream(hw, idx);
-      }
-    }
-    for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
-      auto idx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
-      if (const auto* tr = arenas_.traps.get_idx(idx);
-          tr != nullptr && lease_is_descendant_of(tr->lease, root_lidx)) {
-        destroy_trap(idx);
-      }
-    }
-    for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
-      auto idx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
-      if (const auto* pr = arenas_.parts.get_idx(idx);
-          pr != nullptr && lease_is_descendant_of(pr->lease, root_lidx)) {
-        destroy_part(hw, idx);
-      }
+      if (is_root || !parent) return;
+      cur = *parent;
     }
   }
 
   template <HwDevice H>
-  void destroy_lease_if_unreferenced(H& hw, SlotIdx<LeaseTag> start_lidx) noexcept {
-    qstd::Optional<SlotIdx<LeaseTag>> cur = start_lidx;
-    while (cur) {
-      const SlotIdx<LeaseTag> lidx = *cur;
-      const auto* lr = arenas_.leases.get_idx(lidx);
-      if (lr == nullptr || lr->total_handles > 0 || lr->children > 0 || !lr->parent) return;
-      force_end_lease(hw, lidx);
-      // Keep the lease slot pinned while any child object (e.g. a draining stream) still uses it.
-      lr = arenas_.leases.get_idx(lidx);
-      if (lr == nullptr || lr->objects_used > 0) return;
-      const auto parent = lr->parent;
-      const SlotIdx<DomainTag> owner = lr->owner.idx;
-      const u16 msi = lr->msi_budget;
-      const u32 obj_q = lr->object_quota;
-      if (auto lid = arenas_.leases.gen_id(lidx)) {
-        notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
+  void stall_lease(H& hw, SlotIdx<LeaseTag> idx, StallPoint at) noexcept {
+    if (auto* l = arenas_.leases.get_idx_mut(idx)) {
+      l->step = SeverStep::HardwareStalled;
+      l->stall_at = at;
+    }
+    if (auto lid = arenas_.leases.gen_id(idx)) {
+      notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::revoked());
+    }
+  }
+
+  bool all_children_ended(SlotIdx<LeaseTag> idx) const noexcept {
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto c = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* cl = arenas_.leases.get_idx(c);
+      if (cl != nullptr && cl->parent == idx && cl->state != LeaseState::Ended) return false;
+    }
+    return true;
+  }
+
+  // Swift `releaseAllStreamLoans`: once the stream's context is blocked and synced, every loan on
+  // it (whatever its state) is unmapped, unpinned and freed.
+  template <HwDevice H>
+  void free_all_stream_loans(H& hw, SlotIdx<StreamTag> sidx) noexcept {
+    auto sid = arenas_.streams.gen_id(sidx);
+    const auto* sr = arenas_.streams.get_idx(sidx);
+    if (sr == nullptr) return;
+    const SlotIdx<DeviceCtxTag> ctx = sr->device_ctx;
+    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+      auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
+      auto* ln = arenas_.loans.get_idx_mut(lidx);
+      if (ln == nullptr || ln->stream.idx != sidx || (sid && ln->stream != *sid)) continue;
+      for (u32 p = 0; p < ln->pages.raw(); ++p) hw.io_unmap(ctx, IoPage{ln->iova_page.raw + p});
+      if (ln->state == LoanState::Quarantining || ln->state == LoanState::Draining) {
+        if (draining_loans_ > 0) --draining_loans_;
+      } else if (ln->state == LoanState::Quarantined) {
+        if (failed_loans_ > 0) --failed_loans_;
       }
-      arenas_.leases.release(lidx);
-      if (parent) {
-        if (auto* p = arenas_.leases.get_idx_mut(*parent)) {
-          if (p->children > 0) --p->children;
-          p->msi_used = (p->msi_used >= msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
-          // Swift `finishLeaseEnded`: the child's quota + 1 goes back to the parent.
-          const u32 charge = obj_q + 1u;
-          p->objects_used = (p->objects_used >= charge) ? (p->objects_used - charge) : 0u;
+      ln->pending_sync.reset();
+      ln->sync_failed = false;
+      ln->state = LoanState::Active;
+      finish_detach_loan(hw, lidx);
+      if (!arenas_.streams.get_idx(sidx)) return;
+    }
+  }
+
+  // Swift `advanceLeaseSever`: the ordered fail-closed sever, at most 32 steps per call. It waits
+  // (returns) on a pending flush or sync, and stalls (`HardwareStalled`, `revoked` event) on a
+  // failed one. Objects released here do not refund the ending lease's quota (Swift).
+  template <HwDevice H>
+  void advance_lease_sever(H& hw, SlotIdx<LeaseTag> idx) noexcept {
+    for (u32 n = 0; n < kSeverStepsPerAdvance; ++n) {
+      auto* l = arenas_.leases.get_idx_mut(idx);
+      if (l == nullptr || l->state != LeaseState::Severing) return;
+      switch (l->step) {
+        case SeverStep::RevokeTraps: {
+          for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
+            auto t = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
+            if (const auto* tr = arenas_.traps.get_idx(t); tr != nullptr && tr->lease == idx) {
+              arenas_.traps.release(t);
+            }
+          }
+          l = arenas_.leases.get_idx_mut(idx);
+          l->step = SeverStep::BlockStreams;
+          l->sever_cursor = 0;
+          break;
+        }
+        case SeverStep::BlockStreams: {
+          qstd::Optional<SlotIdx<StreamTag>> next{};
+          for (usize i = l->sever_cursor; i < arenas_.streams.high_water() && !next; ++i) {
+            auto si = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+            if (const auto* sr = arenas_.streams.get_idx(si);
+                sr != nullptr && sr->lease == idx && !sr->severing && !sr->revoked) {
+              next = si;
+            }
+          }
+          if (!next) {
+            l->step = SeverStep::RevokeParts;
+            l->sever_cursor = 0;
+            break;
+          }
+          l->sever_cursor = next->raw() + 1u;
+          auto* sr = arenas_.streams.get_idx_mut(*next);
+          hw.function_control(sr->rid, FunctionMode::Decode);
+          const IoSyncToken tok = hw.io_block(sr->device_ctx);
+          sr = arenas_.streams.get_idx_mut(*next);
+          sr->severing = true;
+          sr->sever_sync = tok;
+          if (auto sid = arenas_.streams.gen_id(*next)) {
+            notify_source_event(hw, WaitSource{WaitSourceStream{*sid}}, EventBits::revoked());
+          }
+          arenas_.streams.revoke_handles(*next);
+          break;
+        }
+        case SeverStep::RevokeParts: {
+          for (usize i = 0; i < arenas_.parts.high_water(); ++i) {
+            auto pi = *SlotIdx<PartTag>::from_raw(static_cast<u32>(i));
+            if (const auto* pr = arenas_.parts.get_idx(pi); pr != nullptr && pr->lease == idx) {
+              arenas_.parts.release(pi);
+            }
+          }
+          l = arenas_.leases.get_idx_mut(idx);
+          l->step = SeverStep::UnmapWindows;
+          l->sever_cursor = 0;
+          break;
+        }
+        case SeverStep::UnmapWindows: {
+          qstd::Optional<SlotIdx<WindowTag>> next{};
+          for (usize i = l->sever_cursor; i < arenas_.windows.high_water() && !next; ++i) {
+            auto wi = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
+            if (const auto* wr = arenas_.windows.get_idx(wi); wr != nullptr && wr->lease == idx) next = wi;
+          }
+          if (!next) {
+            l->step = SeverStep::FlushTlb;
+            break;
+          }
+          l->sever_cursor = next->raw() + 1u;
+          const qstd::Optional<u64> ep = unmap_window_mappings(hw, *next);
+          l = arenas_.leases.get_idx_mut(idx);
+          if (ep && (!l->pending_flush || *ep > *l->pending_flush)) l->pending_flush = *ep;
+          arenas_.windows.revoke_handles(*next);
+          break;
+        }
+        case SeverStep::FlushTlb: {
+          if (l->pending_flush) {
+            const SyncStatus fs = hw.flush_status(FlushEpoch{*l->pending_flush});
+            if (fs == SyncStatus::Pending) return;
+            if (fs == SyncStatus::Failed) { stall_lease(hw, idx, StallPoint::TlbFlush); return; }
+            l->pending_flush.reset();
+          }
+          l->step = SeverStep::MaskAndDrainLines;
+          l->sever_cursor = 0;
+          break;
+        }
+        case SeverStep::MaskAndDrainLines: {
+          qstd::Optional<SlotIdx<LineTag>> next{};
+          for (usize i = l->sever_cursor; i < arenas_.lines.high_water() && !next; ++i) {
+            auto li = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+            if (const auto* lr = arenas_.lines.get_idx(li); lr != nullptr && lr->lease == idx) next = li;
+          }
+          if (!next) {
+            l->step = SeverStep::FunctionOff;
+            break;
+          }
+          hw.line_mask(*next);
+          const IoSyncToken tok = hw.line_unroute(*next);
+          const SyncStatus ss = hw.sync_status(tok);
+          if (ss == SyncStatus::Pending) return;
+          if (ss == SyncStatus::Failed) { stall_lease(hw, idx, StallPoint::LineDrain); return; }
+          if (auto lid = arenas_.lines.gen_id(*next)) {
+            notify_source_event(hw, WaitSource{WaitSourceLine{*lid}}, EventBits::revoked());
+          }
+          if (auto* lr = arenas_.lines.get_idx_mut(*next)) lr->masked = true;
+          arenas_.lines.revoke_handles(*next);
+          l = arenas_.leases.get_idx_mut(idx);
+          l->sever_cursor = next->raw() + 1u;
+          break;
+        }
+        case SeverStep::FunctionOff: {
+          if (l->rid_range) hw.function_control(Rid{l->rid_range->lo}, FunctionMode::Off);
+          l = arenas_.leases.get_idx_mut(idx);
+          l->step = SeverStep::DrainStreams;
+          break;
+        }
+        case SeverStep::DrainStreams: {
+          bool pending = false;
+          for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
+            auto si = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+            auto* sr = arenas_.streams.get_idx_mut(si);
+            if (sr == nullptr || sr->lease != idx || !sr->sever_sync) continue;
+            const SyncStatus ss = hw.sync_status(*sr->sever_sync);
+            if (ss == SyncStatus::Done) {
+              sr->sever_sync.reset();
+            } else if (ss == SyncStatus::Pending) {
+              pending = true;
+            } else {
+              stall_lease(hw, idx, StallPoint::StreamDrain);
+              return;
+            }
+          }
+          if (pending || !all_children_ended(idx)) return;
+          for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
+            auto si = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
+            const auto* sr = arenas_.streams.get_idx(si);
+            if (sr == nullptr || sr->lease != idx) continue;
+            free_all_stream_loans(hw, si);
+            if (arenas_.streams.get_idx(si)) arenas_.streams.release(si);
+          }
+          for (usize i = 0; i < arenas_.windows.high_water(); ++i) {
+            auto wi = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
+            if (const auto* wr = arenas_.windows.get_idx(wi); wr != nullptr && wr->lease == idx) {
+              arenas_.windows.release(wi);
+            }
+          }
+          for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
+            auto li = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+            if (const auto* lr = arenas_.lines.get_idx(li); lr != nullptr && lr->lease == idx) {
+              arenas_.lines.release(li);
+            }
+          }
+          l = arenas_.leases.get_idx_mut(idx);
+          l->state = LeaseState::Clear;
+          const EndAck ack = l->ack;
+          if (auto lid = arenas_.leases.gen_id(idx)) {
+            notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_clear());
+          }
+          if (ack == EndAck::Auto) finish_lease_ended(hw, idx);
+          return;
+        }
+        case SeverStep::HardwareStalled:
+          return;
+      }
+    }
+  }
+
+  // Swift `finishLeaseEnded`: Ended; the parent gets the child's MSI budget and quota + 1 back,
+  // and a parent waiting in its sever moves on.
+  template <HwDevice H>
+  void finish_lease_ended(H& hw, SlotIdx<LeaseTag> idx) noexcept {
+    auto* l = arenas_.leases.get_idx_mut(idx);
+    if (l == nullptr) return;
+    l->state = LeaseState::Ended;
+    const auto parent = l->parent;
+    const u16 msi = l->msi_budget;
+    const u32 charge = l->object_quota + 1u;
+    if (parent) {
+      if (auto* p = arenas_.leases.get_idx_mut(*parent)) {
+        p->msi_used = (p->msi_used > msi) ? static_cast<u16>(p->msi_used - msi) : u16{0};
+        p->objects_used = (p->objects_used >= charge) ? (p->objects_used - charge) : 0u;
+        if (p->state == LeaseState::Severing && p->step != SeverStep::HardwareStalled) {
+          advance_lease_sever(hw, *parent);
         }
       }
-        try_reap_dead_domain(owner);
+    }
+    try_release_lease(hw, idx);
+  }
+
+  // Swift `tryReleaseLease`: an Ended lease with no handles and no children is freed, and so in
+  // turn may its parent be.
+  template <HwDevice H>
+  void try_release_lease(H& hw, SlotIdx<LeaseTag> start) noexcept {
+    qstd::Optional<SlotIdx<LeaseTag>> cur = start;
+    while (cur) {
+      const auto* l = arenas_.leases.get_idx(*cur);
+      if (l == nullptr || l->state != LeaseState::Ended || l->total_handles > 0 || l->children > 0) return;
+      const auto parent = l->parent;
+      const SlotIdx<DomainTag> owner = l->owner.idx;
+      if (auto lid = arenas_.leases.gen_id(*cur)) {
+        notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
+      }
+      arenas_.leases.release(*cur);
+      if (parent) {
+        if (auto* p = arenas_.leases.get_idx_mut(*parent); p && p->children > 0) --p->children;
+      }
+      try_reap_dead_domain(owner);
       cur = parent;
+    }
+  }
+
+  // Swift `onLeaseHandleClosed` (the counts already dropped): the last holder of a held or
+  // quiescing lease ends it; the last manager ends a minted lease, or else hands the finish to
+  // the kernel (`ack` Auto), finishing a Clear lease at once.
+  template <HwDevice H>
+  void on_lease_handle_closed(H& hw, GenId<LeaseTag> lid, LeaseRights rights) noexcept {
+    const auto* l = arenas_.leases.named_mut(lid);
+    if (l == nullptr) return;
+    bool end_now = false;
+    bool set_auto = false;
+    if (rights.contains(LeaseRight::Hold) && l->holder_handles == 0 &&
+        (l->state == LeaseState::Held || l->state == LeaseState::Quiescing)) {
+      end_now = true;
+    }
+    if (rights.contains(LeaseRight::Manage) && l->manager_handles == 0) {
+      if (l->state == LeaseState::Minted) end_now = true;
+      else set_auto = true;
+    }
+    if (set_auto) {
+      auto* lm = arenas_.leases.named_mut(lid);
+      if (lm->state == LeaseState::Quiescing || lm->state == LeaseState::Severing ||
+          lm->state == LeaseState::Clear) {
+        lm->ack = EndAck::Auto;
+      }
+      if (lm->state == LeaseState::Clear) finish_lease_ended(hw, lid.idx);
+    }
+    if (end_now && arenas_.leases.names(lid)) begin_lease_end(hw, lid.idx, qstd::nullopt, EndAck::Auto);
+    if (arenas_.leases.names(lid)) try_release_lease(hw, lid.idx);
+  }
+
+  u32 quiescing_in_subtree(SlotIdx<LeaseTag> root) const noexcept {
+    u32 n = 0;
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto c = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* cl = arenas_.leases.get_idx(c);
+      if (cl != nullptr && cl->state == LeaseState::Quiescing && lease_is_descendant_of(c, root)) ++n;
+    }
+    return n;
+  }
+
+  // Swift `advanceSeveringLeases` (timer entries).
+  template <HwDevice H>
+  void advance_severing_leases(H& hw) noexcept {
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      auto c = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      const auto* cl = arenas_.leases.get_idx(c);
+      if (cl != nullptr && cl->state == LeaseState::Severing && cl->step != SeverStep::HardwareStalled) {
+        advance_lease_sever(hw, c);
+      }
     }
   }
 
@@ -566,15 +851,21 @@ class KernelHwBase : protected KernelIpcBase {
     hw.notify(cpu);
   }
 
+  // Swift `expireQuiescingLeases`: a grace that has run out starts the sever (the ack is kept).
   template <HwDevice H>
   void expire_lease_grace_deadlines(H& hw) noexcept {
     for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
       auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
-      if (const auto* lr = arenas_.leases.get_idx(lidx);
-          lr != nullptr && lr->state == LeaseState::Quiescing && lr->grace_deadline &&
-          *lr->grace_deadline <= now_) {
-        force_end_lease(hw, lidx);
+      auto* lr = arenas_.leases.get_idx_mut(lidx);
+      if (lr == nullptr || lr->state != LeaseState::Quiescing || !lr->grace_deadline ||
+          *lr->grace_deadline > now_) {
+        continue;
       }
+      lr->state = LeaseState::Severing;
+      lr->grace_deadline.reset();
+      lr->step = SeverStep::RevokeTraps;
+      lr->sever_cursor = 0;
+      advance_lease_sever(hw, lidx);
     }
   }
 
@@ -731,42 +1022,37 @@ class KernelHwBase : protected KernelIpcBase {
             [&](const req::LeaseEnd& r) noexcept {
               auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::Manage));
               if (!lres) { err(lres.error()); return; }
-              auto* lr = arenas_.leases.get_idx_mut(lres->id.idx);
-              if (lr == nullptr) { err(CapError::Revoked); return; }
-              if (lr->state == LeaseState::Ended) { ok(); return; }
-              if (r.grace && *r.grace > now_ && !lr->released) {
-                lr->state = LeaseState::Quiescing;
-                lr->grace_deadline = *r.grace;
-                notify_source_event(hw, WaitSource{WaitSourceLease{lres->id}}, EventBits::lease_quiescing());
-              } else {
-                force_end_lease(hw, lres->id.idx);
-              }
+              begin_lease_end(hw, lres->id.idx, r.grace, EndAck::Manager);
               ok();
             },
 
             [&](const req::LeaseRelease& r) noexcept {
               auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::Hold));
               if (!lres) { err(lres.error()); return; }
-              auto* lr = arenas_.leases.get_idx_mut(lres->id.idx);
-              if (lr == nullptr) { err(CapError::Revoked); return; }
-              lr->released = true;
-              if (lr->state == LeaseState::Quiescing) {
-                force_end_lease(hw, lres->id.idx);
-              } else {
-                notify_source_event(hw, WaitSource{WaitSourceLease{lres->id}}, EventBits::lease_clear());
-              }
+              begin_lease_end(hw, lres->id.idx, qstd::nullopt, EndAck::Auto);
               ok();
             },
 
+            // Swift `sysLeaseDone`: a holder ends a quiescing lease's grace early; a manager
+            // finishes a Clear one.
             [&](const req::LeaseDone& r) noexcept {
-              auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::Manage));
+              auto lres = resolve_lease(dom.idx, r.lease, LeaseRights::empty());
               if (!lres) { err(lres.error()); return; }
               auto* lr = arenas_.leases.get_idx_mut(lres->id.idx);
               if (lr == nullptr) { err(CapError::Revoked); return; }
-              if (lr->state != LeaseState::Ended && !lr->released) {
-                err(StateError::Busy); return;
+              if (lr->state == LeaseState::Quiescing) {
+                if (!lres->rights.contains(LeaseRight::Hold)) { err(CapError::InsufficientRights); return; }
+                lr->state = LeaseState::Severing;
+                lr->grace_deadline.reset();
+                lr->step = SeverStep::RevokeTraps;
+                lr->sever_cursor = 0;
+                advance_lease_sever(hw, lres->id.idx);
+              } else if (lr->state == LeaseState::Clear) {
+                if (!lres->rights.contains(LeaseRight::Manage)) { err(CapError::InsufficientRights); return; }
+                finish_lease_ended(hw, lres->id.idx);
+              } else {
+                err(StateError::LeaseEnding); return;
               }
-              lr->done = true;
               ok();
             },
 
@@ -779,7 +1065,21 @@ class KernelHwBase : protected KernelIpcBase {
               qstd::visit(
                   qstd::Overloaded{
                       [&](const LeaseQueryLifecycle&) noexcept {
-                        ok(static_cast<u64>(lr.state), lr.released ? 1u : 0u, lr.done ? 1u : 0u);
+                        switch (lr.state) {
+                          case LeaseState::Quiescing:
+                            ok(3u, lr.grace_deadline ? lr.grace_deadline->ns : 0u,
+                               quiescing_in_subtree(lres->id.idx));
+                            break;
+                          case LeaseState::Severing:
+                            ok(lr.step == SeverStep::HardwareStalled ? (4u | (1u << 8)) : 4u);  // STUCK bit 8
+                            break;
+                          case LeaseState::Minted:
+                          case LeaseState::Held:
+                          case LeaseState::Clear:
+                          case LeaseState::Ended:
+                            ok(static_cast<u64>(lr.state));
+                            break;
+                        }
                       },
                       // Swift layouts: an absent field answers (0, 0, 0); a present range sets r2 = 1.
                       [&](const LeaseQueryMmioRange& q) noexcept {
