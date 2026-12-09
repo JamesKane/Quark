@@ -50,13 +50,31 @@ constexpr u64 kArm64VaLimit = 1ull << 39u;  // Matches TCR_EL1.T0SZ = 25 in boot
 // EL0t (0x0) with FIQ masked (bit 6) and IRQ unmasked (bit 7 = 0)
 constexpr u64 kUserSpsrBase = 1ull << 6u;
 
-// QEMU virt GICv2 MMIO bases (assumes QEMU virt default non-secure / Group 0 delivery)
+// QEMU virt GIC. TCG's default `-machine virt` gives a GICv2 (distributor 0x0800_0000, CPU
+// interface 0x0801_0000); HVF only offers a GICv3 (Hypervisor.framework's in-kernel vGIC:
+// distributor 0x0800_0000, redistributors 0x080A_0000, CPU interface via ICC_* system registers)
+// and rejects `gic-version=2`. The image detects the version at boot and drives either one, so
+// plain `-machine virt` works under both accelerators.
 constexpr u64 kGicdBase = 0x0800'0000ull;
-constexpr u64 kGiccBase = 0x0801'0000ull;
+constexpr u64 kGiccBase = 0x0801'0000ull;   // GICv2 only
+constexpr u64 kGicrBase = 0x080A'0000ull;   // GICv3 only: redistributor of CPU 0 (RD frame)
+constexpr u64 kGicrSgiBase = kGicrBase + 0x1'0000ull;  // GICv3: SGI/PPI frame of CPU 0
 constexpr u32 kPpiVtimer = 27u;
 
 inline volatile u32* mmio32(u64 addr) noexcept { return reinterpret_cast<volatile u32*>(addr); }
 inline volatile u8* mmio8(u64 addr) noexcept { return reinterpret_cast<volatile u8*>(addr); }
+
+// GIC architecture revision from GICD_PIDR2.ArchRev (bits 7:4): 2 = GICv2, 3/4 = GICv3/v4.
+// GICv2 has PIDR2 at 0xFE8 in a 4 KiB distributor (QEMU aborts accesses past it); GICv3 has it
+// at 0xFFE8 in a 64 KiB distributor, where 0xFE8 is reserved (RAZ). ID_AA64PFR0_EL1.GIC cannot
+// decide: HVF reports 0 there even though its vGIC is a GICv3 with system registers.
+u32 gic_arch_rev() noexcept {
+  const u32 v2_rev = (*mmio32(kGicdBase + 0x0FE8u) >> 4u) & 0xFu;
+  if (v2_rev == 2u) return 2u;
+  return (*mmio32(kGicdBase + 0xFFE8u) >> 4u) & 0xFu;
+}
+
+constinit bool g_gic_v3 = false;
 
 void gicv2_init() noexcept {
   *mmio32(kGicdBase + 0x000u) = 0u;                    // Disable distributor while configuring
@@ -68,8 +86,61 @@ void gicv2_init() noexcept {
   *mmio32(kGiccBase + 0x000u) = 1u;                    // Enable CPU interface
 }
 
-u32 gicv2_ack() noexcept { return *mmio32(kGiccBase + 0x00Cu); }
-void gicv2_eoi(u32 iar) noexcept { *mmio32(kGiccBase + 0x010u) = iar; }
+// Returns false if a redistributor or distributor never settles.
+bool gicv3_init() noexcept {
+  constexpr u32 kSpinLimit = 1'000'000u;
+  // Distributor (single security state on QEMU virt without EL3: GICD_CTLR.DS = 1):
+  // affinity routing (ARE, bit 4) + Group 1 enable (bit 1). Group 0 would arrive as FIQ.
+  *mmio32(kGicdBase + 0x000u) = 0u;
+  for (u32 i = 0; (*mmio32(kGicdBase + 0x000u) & (1u << 31u)) != 0u; ++i) {  // RWP
+    if (i >= kSpinLimit) return false;
+  }
+  *mmio32(kGicdBase + 0x000u) = (1u << 4u) | (1u << 1u);
+  for (u32 i = 0; (*mmio32(kGicdBase + 0x000u) & (1u << 31u)) != 0u; ++i) {
+    if (i >= kSpinLimit) return false;
+  }
+  // Redistributor: wake CPU 0 (clear GICR_WAKER.ProcessorSleep, wait for ChildrenAsleep = 0).
+  *mmio32(kGicrBase + 0x014u) &= ~(1u << 1u);
+  for (u32 i = 0; (*mmio32(kGicrBase + 0x014u) & (1u << 2u)) != 0u; ++i) {
+    if (i >= kSpinLimit) return false;
+  }
+  // PPI 27 (CNTV): Group 1, highest priority, enabled (SGI/PPI frame).
+  *mmio32(kGicrSgiBase + 0x080u) |= (1u << kPpiVtimer);  // GICR_IGROUPR0
+  *mmio8(kGicrSgiBase + 0x400u + kPpiVtimer) = 0x00u;    // GICR_IPRIORITYR
+  *mmio32(kGicrSgiBase + 0x100u) = (1u << kPpiVtimer);   // GICR_ISENABLER0
+  for (u32 i = 0; (*mmio32(kGicrBase + 0x000u) & (1u << 3u)) != 0u; ++i) {  // GICR_CTLR.RWP
+    if (i >= kSpinLimit) return false;
+  }
+  arm64_gicv3_cpu_init();
+  return true;
+}
+
+bool gic_init() noexcept {
+  const u32 rev = gic_arch_rev();
+  if (rev == 2u) {
+    arch_console_write("QUARK-ARM64 GICv2\n");
+    g_gic_v3 = false;
+    gicv2_init();
+    return true;
+  }
+  if (rev == 3u || rev == 4u) {
+    arch_console_write("QUARK-ARM64 GICv3\n");
+    g_gic_v3 = true;
+    return gicv3_init();
+  }
+  return false;
+}
+
+u32 gic_ack() noexcept {
+  return g_gic_v3 ? static_cast<u32>(arm64_gicv3_ack()) : *mmio32(kGiccBase + 0x00Cu);
+}
+void gic_eoi(u32 iar) noexcept {
+  if (g_gic_v3) {
+    arm64_gicv3_eoi(iar);
+  } else {
+    *mmio32(kGiccBase + 0x010u) = iar;
+  }
+}
 
 u64 ns_to_cntvct_ticks(u64 ns) noexcept {
   const u64 freq = arm64_cntfrq();
@@ -760,7 +831,10 @@ extern "C" [[noreturn]] void kmain(void) {
   }
   console.console_write("QUARK-ARM64 KERNEL W^X PROBE OK\n");
   arm64_timer_disable();
-  gicv2_init();
+  if (!gic_init()) {
+    console.console_write("QUARK-ARM64 GIC INIT FAIL\n");
+    console.poweroff(2);
+  }
 
   BootConfig cfg{};
   cfg.user_va_limit = kArm64VaLimit;
@@ -798,16 +872,16 @@ extern "C" [[noreturn]] void kmain(void) {
         }
         for (;;) {
           arm64_wfi();
-          const u32 iar = gicv2_ack();
+          const u32 iar = gic_ack();
           const u32 intid = iar & 0x3FFu;
           if (intid == kPpiVtimer) {
             arm64_timer_disable();
             g_hw.timer_armed = false;
             ++g_hw.idle_timer_irqs;
-            gicv2_eoi(iar);
+            gic_eoi(iar);
             break;
           }
-          if (intid < 1020u) gicv2_eoi(iar);
+          if (intid < 1020u) gic_eoi(iar);
         }
         cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
         continue;
@@ -850,16 +924,16 @@ extern "C" [[noreturn]] void kmain(void) {
       arm64_enter_el0(tf, *ttbr0, &tr);
 
       if (tr.kind == 1u) {  // EL0 IRQ
-        const u32 iar = gicv2_ack();
+        const u32 iar = gic_ack();
         const u32 intid = iar & 0x3FFu;
         if (intid == kPpiVtimer) {
           arm64_timer_disable();
           g_hw.timer_armed = false;
           ++g_hw.el0_timer_irqs;
-          gicv2_eoi(iar);
+          gic_eoi(iar);
           cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
         } else {
-          if (intid < 1020u) gicv2_eoi(iar);
+          if (intid < 1020u) gic_eoi(iar);
         }
         continue;
       }

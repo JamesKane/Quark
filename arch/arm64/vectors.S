@@ -136,6 +136,43 @@ arm64_timer_disable:
     ret
     .size arm64_timer_disable, . - arm64_timer_disable
 
+// ---------------------------------------------------------------------------
+// GICv3 CPU interface (system registers). QEMU's HVF accelerator only offers a GICv3
+// (Hypervisor.framework's in-kernel vGIC), so the image drives whichever GIC `virt` gives.
+// ---------------------------------------------------------------------------
+    .global arm64_gicv3_cpu_init
+    .type arm64_gicv3_cpu_init, %function
+arm64_gicv3_cpu_init:
+    mrs  x0, S3_0_C12_C12_5    // ICC_SRE_EL1
+    orr  x0, x0, #1            // SRE: system register interface
+    msr  S3_0_C12_C12_5, x0
+    isb
+    mov  x0, #0xFF
+    msr  S3_0_C4_C6_0, x0      // ICC_PMR_EL1: allow all priorities
+    msr  S3_0_C12_C12_3, xzr   // ICC_BPR1_EL1 = 0
+    msr  S3_0_C12_C12_4, xzr   // ICC_CTLR_EL1: EOImode = 0 (EOIR also deactivates)
+    mov  x0, #1
+    msr  S3_0_C12_C12_7, x0    // ICC_IGRPEN1_EL1: enable Group 1 (delivered as IRQ)
+    isb
+    ret
+    .size arm64_gicv3_cpu_init, . - arm64_gicv3_cpu_init
+
+    .global arm64_gicv3_ack
+    .type arm64_gicv3_ack, %function
+arm64_gicv3_ack:
+    mrs  x0, S3_0_C12_C12_0    // ICC_IAR1_EL1
+    dsb  sy
+    ret
+    .size arm64_gicv3_ack, . - arm64_gicv3_ack
+
+    .global arm64_gicv3_eoi
+    .type arm64_gicv3_eoi, %function
+arm64_gicv3_eoi:
+    msr  S3_0_C12_C12_1, x0    // ICC_EOIR1_EL1
+    isb
+    ret
+    .size arm64_gicv3_eoi, . - arm64_gicv3_eoi
+
     .global arm64_wfi
     .type arm64_wfi, %function
 arm64_wfi:
