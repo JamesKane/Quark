@@ -690,45 +690,29 @@ class KernelIpcBase : protected KernelMemBase {
     return qstd::nullopt;
   }
 
-  void attach_owner_pi(GenId<ThreadTag> owner, SlotIdx<AddrRecTag> rec_idx) noexcept {
-    if (auto t = arenas_.threads.get_mut(owner)) {
-      bool exists = false;
-      for (usize i = 0; i < 4; ++i) {
-        if ((*t)->prio.owned_waits[i] == rec_idx) { exists = true; break; }
-      }
-      if (!exists) {
-        for (usize i = 0; i < 4; ++i) {
-          if (!(*t)->prio.owned_waits[i]) {
-            (*t)->prio.owned_waits[i] = rec_idx;
-            break;
-          }
-        }
-      }
-    }
+  // Ownership lives in each record's `owner_thread`; a thread's boost is recomputed from every
+  // record that names it (Swift b017234: a fixed four-slot array on the thread dropped the fifth
+  // owned record, losing its waiters' boost).
+  void attach_owner_pi(GenId<ThreadTag> owner, SlotIdx<AddrRecTag>) noexcept {
     propagate_pi_boost(owner, 0u);
   }
 
+  /// Call after `rec_idx` stops naming `owner` (or is about to be, or has been, released).
   void detach_owner_pi(GenId<ThreadTag> owner, SlotIdx<AddrRecTag> rec_idx) noexcept {
-    if (auto t = arenas_.threads.get_mut(owner)) {
-      for (usize i = 0; i < 4; ++i) {
-        if ((*t)->prio.owned_waits[i] == rec_idx) {
-          (*t)->prio.owned_waits[i].reset();
-        }
-      }
-    }
-    propagate_pi_boost(owner, 0u);
+    propagate_pi_boost(owner, 0u, rec_idx);
   }
 
-  void propagate_pi_boost(GenId<ThreadTag> tid, u32 depth) noexcept {
+  void propagate_pi_boost(GenId<ThreadTag> tid, u32 depth,
+                          qstd::Optional<SlotIdx<AddrRecTag>> excluding = qstd::nullopt) noexcept {
     if (depth >= kMaxPiDepth) return;
-    auto t0 = arenas_.threads.get(tid);
-    if (!t0) return;
-    const auto owned = (*t0)->prio.owned_waits;
+    if (!arenas_.threads.get(tid)) return;
 
     Priority max_waiter{0};
-    for (usize k = 0; k < 4; ++k) {
-      if (!owned[k]) continue;
-      const SlotIdx<AddrRecTag> ridx = *owned[k];
+    for (usize k = 0; k < arenas_.addr_recs.high_water(); ++k) {
+      const SlotIdx<AddrRecTag> ridx = *SlotIdx<AddrRecTag>::from_raw(static_cast<u32>(k));
+      if (excluding && ridx == *excluding) continue;
+      const auto* ar = arenas_.addr_recs.get_idx(ridx);
+      if (ar == nullptr || ar->owner_thread != tid) continue;
       for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
         auto widx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
         const auto* wt = arenas_.threads.get_idx(widx);
@@ -769,13 +753,9 @@ class KernelIpcBase : protected KernelMemBase {
   }
 
   void clear_thread_addr_ownership(GenId<ThreadTag> tid) noexcept {
-    const auto* t = arenas_.threads.get_idx(tid.idx);
-    if (t == nullptr) return;
-    for (usize i = 0; i < 4; ++i) {
-      if (t->prio.owned_waits[i]) {
-        if (auto* ar = arenas_.addr_recs.get_idx_mut(*t->prio.owned_waits[i])) {
-          if (ar->owner_thread == tid) ar->owner_thread.reset();
-        }
+    for (usize k = 0; k < arenas_.addr_recs.high_water(); ++k) {
+      if (auto* ar = arenas_.addr_recs.get_idx_mut(*SlotIdx<AddrRecTag>::from_raw(static_cast<u32>(k)))) {
+        if (ar->owner_thread == tid) ar->owner_thread.reset();
       }
     }
   }

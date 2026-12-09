@@ -471,7 +471,14 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
       }
     }
-    // Verify stop overlays, SuspendRecord counts, owned_waits, dead-domain threads & IPC callers
+    // A wait record's owner is a live thread (a dying thread's ownership is cleared).
+    for (usize k = 0; k < arenas_.addr_recs.high_water(); ++k) {
+      const auto* ar = arenas_.addr_recs.get_idx(*SlotIdx<AddrRecTag>::from_raw(static_cast<u32>(k)));
+      if (ar != nullptr && ar->owner_thread && !arenas_.threads.get(*ar->owner_thread)) {
+        return qstd::Unexpected{InvariantError::OwnedWaitMismatch};
+      }
+    }
+    // Verify stop overlays, SuspendRecord counts, dead-domain threads & IPC callers
     for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
       auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
       auto tid = arenas_.threads.gen_id(tidx);
@@ -502,14 +509,6 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
         if (live_tokens != stop_count(act->stop)) {
           return qstd::Unexpected{InvariantError::StopCountMismatch};
-        }
-      }
-      for (usize k = 0; k < 4; ++k) {
-        if (t->prio.owned_waits[k]) {
-          const auto* ar = arenas_.addr_recs.get_idx(*t->prio.owned_waits[k]);
-          if (ar == nullptr || ar->owner_thread != *tid) {
-            return qstd::Unexpected{InvariantError::OwnedWaitMismatch};
-          }
         }
       }
     }

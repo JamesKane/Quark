@@ -762,10 +762,14 @@ QTEST(reproduced_bugs_regression) {
 
   auto* root_t = arenas.threads.get_idx_mut(h.root_thread.idx);
   QREQUIRE(root_t != nullptr);
-  root_t->prio.owned_waits[0] = *SlotIdx<AddrRecTag>::from_raw(0u);
+  // A wait record naming a thread generation that no longer exists.
+  auto stale = *arenas.threads.gen_id(h.root_thread.idx);
+  stale.gen = *stale.gen.next();
+  auto rec = arenas.addr_recs.alloc(AddrRec{AddrKeyPrivate{root_t->domain.idx, Va{kScratchVa}}, stale, 1u});
+  QREQUIRE(rec.has_value());
   auto inv_ow = k.check_invariants();
   QREQUIRE(!inv_ow.has_value() && inv_ow.error() == InvariantError::OwnedWaitMismatch);
-  root_t->prio.owned_waits[0].reset();
+  arenas.addr_recs.release(rec->idx);
   QREQUIRE(k.check_invariants().has_value());
 }
 

@@ -220,10 +220,11 @@ class KernelLifecycleBase : protected KernelHwBase {
   }
 
   /// Frees a destroyed context's record, and in turn each retired ancestor left with no charged
-  /// children.
+  /// children. The chain may be deeper than the charge limit (`kMaxSchedChargeChain` bounds
+  /// charging, not nesting): each step frees one record, so the arena's capacity bounds it.
   void free_sched_record(SlotIdx<SchedTag> sched_idx) noexcept {
     qstd::Optional<SlotIdx<SchedTag>> cur = sched_idx;
-    for (u32 depth = 0; cur && depth < kMaxSchedChargeChain + 1; ++depth) {
+    for (usize step = 0; cur && step < arenas_.scheds.capacity(); ++step) {
       const auto* s = arenas_.scheds.get_idx(*cur);
       if (s == nullptr) return;
       const auto parent = s->charge_parent;

@@ -57,15 +57,15 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | done |
 | TH3 | Threads | `THREAD_START` checks the pinned-CPU range before `AlreadyStarted`; floating home is the boot CPU (`ThreadOps.swift:165-185`) | S | done |
 | TH4 | Threads | Killing a thread keeps SuspendRecords until their token is closed (C++ frees them, leaving dangling SuspendCaps) | S | done |
-| IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | deviation |
+| IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | done (Swift d9189ad now reports `r1 = 1` on asynchronous failures too: SU8) |
 | IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | done |
 | IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | deviation |
 | IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | done (restamp tested; dropping later events is untestable: a dead source raises nothing) |
-| IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | deviation |
+| IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | done (Swift d9189ad skips abandoned callers: SU9) |
 | AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | done |
-| RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | done (no 16-mapping cap: see deviations) |
+| RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | done (Swift d9189ad dropped the 16-mapping cap: SU1) |
 | RG2 | Regions | `REGION_PROTECT` spans several mappings: `OUT_OF_RANGE` for holes, `INVALID` for subregions (`MemOps.swift:816-864`) | M | done |
-| RG3 | Regions | `REGION_MAP`: a Window lacking map rights → `KIND_MISMATCH`; rights before exec check; no PTEs for `prot=None` (`MemOps.swift:619, 651, 714`) | S | done except `prot=None` PTEs (deviation) |
+| RG3 | Regions | `REGION_MAP`: a Window lacking map rights → `KIND_MISMATCH`; rights before exec check; no PTEs for `prot=None` (`MemOps.swift:619, 651, 714`) | S | done (no PTEs for `None`; `REGION_PROTECT` re-installs from the backing: SU2) |
 | LE1 | Leases | `LEASE_GRANT` once, only while minted; grants `copy\|hold\|watch \| (grantable & mask)` (`LeaseOps.swift:221-241`) | M | done (`swift_parity::lease_grant_is_once_while_minted_and_capped_by_grantable`, mutation-checked) |
 | LE2 | Leases | `LEASE_DONE` right depends on phase (Hold while quiescing, Manage when clear); wrong phase → `LEASE_ENDING` (`LeaseOps.swift:263-289`) | S | done (`swift_parity::lease_end_release_and_done_follow_the_swift_phases`, mutation-checked) |
 | PA1 | Parts | `PART_MINT`: MintPart only, phase held, bad RID → `INVALID`, charged to lease quota, r1 = rid (`LeaseOps.swift:1297-1341`) | M | todo |
@@ -117,25 +117,27 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |
 | VerticalSliceTests (5) | `vertical_slice_*` | partial (D) |
 
-## Swift reference updates (d9189ad, b017234, 48aa339, b123e03)
+## Swift reference updates (d9189ad .. a1f3ae4)
+
+Ledger last checked against Swift `a1f3ae4`.
 
 The Swift kernel at `../quark` became a git repository with fixes made after the parity audit. The pre-existing Swift tests are unchanged; these are the new ones (`AuditFixTests.swift`, `RollbackTests.swift`) plus one behaviour change with no test. Several deviations below are expected to become parity once these are ported.
 
 | # | Area | Swift test / change | Status |
 |---|---|---|---|
-| SU1 | AuditFix | `unmapRemovesEveryMappingInTheRangeNotJustSixteen` (RG1 now Swift behaviour) | todo |
-| SU2 | AuditFix | `aNoneMappingBecomesAccessibleAfterProtect` (RG3: Swift still installs no PTE for None, but protect re-installs) | todo |
-| SU3 | AuditFix | `protectingACowPageToReadWriteKeepsItReadOnlyInHardware` | todo |
-| SU4 | AuditFix | `aBatchThatStopsOnALaterFaultStillFlushes` (BA6) | todo |
-| SU5 | AuditFix | `framesWaitForAnIncompleteShootdownBeforeReuse` (48aa339 `flushHeld` frames vs C++ draining frames) | todo |
-| SU6 | AuditFix | `aRetiredSchedIsRefundedAndFreedWithItsLastChild` (A retire) | todo |
-| SU7 | AuditFix | `aLongRetiredChainIsFreedEntirely` (A retire, no depth bound) | todo |
-| SU8 | AuditFix | `replyRecvThatTimesOutAfterReplyingReportsRepliedPrior` (IP1) | todo |
-| SU9 | AuditFix | `destroyingAnEndpointDoesNotWakeAnAbandonedCaller` (IP5) | todo |
-| SU10 | AuditFix | `aDisplacedAddrWaitOwnerLosesTheRecord` (PI detach) | todo |
-| SU11 | AuditFix | `aThreadOwningMoreThanFourWaitsKeepsEveryBoost` (b017234: no four-wait limit) | todo |
-| SU12 | AuditFix | `protectingPartOfAMappingSplitsIt` (b017234: REGION_PROTECT splits; one object per new record) | todo |
-| SU13 | AuditFix | `emulateReturnWritesTheReturnRegisters` (`Hw.threadEmulateReturn`) | todo |
+| SU1 | AuditFix | `unmapRemovesEveryMappingInTheRangeNotJustSixteen` (RG1 now Swift behaviour) | done: `af_unmap_removes_every_mapping_in_the_range_not_just_sixteen` |
+| SU2 | AuditFix | `aNoneMappingBecomesAccessibleAfterProtect` (RG3: Swift still installs no PTE for None, but protect re-installs) | done: `af_a_none_mapping_becomes_accessible_after_protect` (REGION_MAP installs no PTE for `None`; protect unmaps and re-installs each page from its backing) |
+| SU3 | AuditFix | `protectingACowPageToReadWriteKeepsItReadOnlyInHardware` | partial: `af_protecting_a_cow_page_to_read_write_keeps_it_read_only_in_hardware`; map and protect install a CoW page read-only, but the assertion is gated on D (MEM_CLONE_COW copies eagerly, so no page is CoW yet) |
+| SU4 | AuditFix | `aBatchThatStopsOnALaterFaultStillFlushes` (BA6) | done: `af_a_batch_that_stops_on_a_later_fault_still_flushes` |
+| SU5 | AuditFix | `framesWaitForAnIncompleteShootdownBeforeReuse` (48aa339 `flushHeld` frames vs C++ draining frames) | done: `af_frames_wait_for_an_incomplete_shootdown_before_reuse` |
+| SU6 | AuditFix | `aRetiredSchedIsRefundedAndFreedWithItsLastChild` (A retire) | done: `af_a_retired_sched_is_refunded_and_freed_with_its_last_child` |
+| SU7 | AuditFix | `aLongRetiredChainIsFreedEntirely` (A retire, no depth bound) | done: `af_a_long_retired_chain_is_freed_entirely` (the free cascade is no longer capped at the 16-level charge depth) |
+| SU8 | AuditFix | `replyRecvThatTimesOutAfterReplyingReportsRepliedPrior` (IP1) | done: `af_reply_recv_that_times_out_after_replying_reports_replied_prior` |
+| SU9 | AuditFix | `destroyingAnEndpointDoesNotWakeAnAbandonedCaller` (IP5) | done: `af_destroying_an_endpoint_does_not_wake_an_abandoned_caller` |
+| SU10 | AuditFix | `aDisplacedAddrWaitOwnerLosesTheRecord` (PI detach) | done: `af_a_displaced_addr_wait_owner_loses_the_record` |
+| SU11 | AuditFix | `aThreadOwningMoreThanFourWaitsKeepsEveryBoost` (b017234: no four-wait limit) | done: `af_a_thread_owning_more_than_four_waits_keeps_every_boost`, `a_handoff_wake_drops_the_old_owners_boost` (ownership lives only on the record; boost recomputed from every record naming the thread) |
+| SU12 | AuditFix | `protectingPartOfAMappingSplitsIt` (b017234: REGION_PROTECT splits; one object per new record) | done: `af_protecting_part_of_a_mapping_splits_it` (straddling mappings split; one object per new record) |
+| SU13 | AuditFix | `emulateReturnWritesTheReturnRegisters` (`Hw.threadEmulateReturn`) | done: `af_emulate_return_writes_the_return_registers` |
 | SU14 | Rollback | `createsIntoAFullCapTableLeaveNothingBehind` | todo |
 | SU15 | Rollback | `domainCreateUndoesTheChildWhenTheCallersHandlesDoNotFit` | todo |
 | SU16 | Rollback | `ipcCallNamingOneMoveHandleTwiceReservesNothingAndRefunds` | todo |
@@ -148,6 +150,9 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | SU23 | Rollback | `dmaAttachIoMapFailureAfterADrainedInvalidateFreesOutright` | todo |
 | SU24 | Rollback | `dmaAttachIoMapFailureWithAPendingInvalidateQuarantines` | todo |
 | SU25 | Rollback | `regionMapHardwareFailurePartWayRollsBack` | todo |
+| SU27 | Objects | `closingTheLastHandleDestroysAnEndpointAndWakesItsReceiver` (c145a81: Swift adopts CA6 for endpoints, signals, WaitSets) | todo |
+| SU28 | Objects | `aCopiedCapInAQueuedCallKeepsItsObjectUntilDelivered` (c145a81: a cap copied into a queued `IPC_CALL` counts as a reference; C++ `ipc.cppm` `CallCapCopied` does not) | todo |
+| SU29 | Objects | `aCopiedCapDiscardedWithItsCallReleasesTheObject` | todo |
 | SU26 | IPC | REPLY_RECV ended by THREAD_SUSPEND / interrupt after replying reports `r1 = 1` (d9189ad; C++ hard-codes 0 in `lifecycle.cppm`) | todo |
 
 ## Deviations (kept deliberately)
@@ -155,23 +160,15 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | C++ behaviour | Swift behaviour | Reason |
 |---|---|---|
 | Full rollback on cap-insert/reserve failure (DOMAIN_CREATE, ENDPOINT/SIGNAL/WAITSET_CREATE, IPC_CALL, REGION_MAP window/hw map, DMA_ATTACH io_map) | Leaks the object and its charge | Swift bug; leaking quota is not behaviour worth matching |
-| `ADDR_WAIT` owner replacement detaches PI from the displaced owner | Leaves the old owner boosted | Swift bug (stale boost) |
 | DenyAndKill teardown runs after dispatch | Inline before the error returns | Same status to the caller; deferral keeps teardown out of handler bodies |
 | DM2: releasing a `Quarantined` loan (failed invalidation) needs a fresh invalidation, issued at or after the stream's latest unmap, to complete first (`hw_caps::release_quarantine_retry_outcomes`, `release_quarantine_does_not_reuse_stale_flush_after_detach`) | `releaseQuarantinedLoans` frees it at once (checked: detach with a failing sync, then release with the sync still failing, frees both frames) | Swift bug: the device may still translate the IOVAs through a stale IOTLB entry and write into frames that are being reused. Awaiting your decision |
 | DM1: a failed invalidation also blocks the device context (`io_block`); the release rebinds it | Leaves the context translating | Fail-closed while the IOTLB state is unknown; no Swift test observes `iommuBlocked`. Awaiting your decision |
 | HO1: a config trap access must stay inside the function's 4 KiB config space; a port access must fit in the trap's range for its whole width | Checks only the bus, and only the start port | Past either limit the access reaches hardware outside the lease. Awaiting your decision |
-| Per-entry draining-frame/loan sweeps and TLB-flush-epoch frame quarantine | Frames return to the free list immediately | C++ hardening (commits `d69333c`, `701e2ef`); no Swift test pins reuse-before-flush |
-| Untagged traps raise a `ForeignTrap` fault into the kernel; arm64 maps an x16 above 32 bits to UNSUPPORTED | HAL prints and powers off; arm64 truncates x16 | C++ follows the ABI spec (`7e4c3e4`) |
-| `FAULT_RESOLVE(EmulateReturn)` writes return registers | Treated as Resume | C++ follows the ABI spec (`cca3177`) |
-| `bad_handle = Kill` enforced | Parsed and stored only | C++ follows the ABI spec (`1a12bfd`) |
+| Per-entry draining-frame/loan sweeps | Swift (48aa339) holds a freed frame until its flush completes, checked on timer entries | C++ hardening (commits `d69333c`, `701e2ef`); same outcome as `framesWaitForAnIncompleteShootdownBeforeReuse` (SU5) |
+| Untagged traps raise a `ForeignTrap` fault into the kernel | HAL prints and powers off | C++ follows the ABI spec (`7e4c3e4`) |
 | No ELF loader in `arch/` | `ElfLoader.swift` compiled but never called | Not functional (no caller) |
 | BA6: one TLB flush per `REGION_UNMAP`/`REGION_PROTECT` item | One flush per batch | Each item's frames record that item's flush epoch before they can be reused; deferring the flush would mean releasing frames before their shootdown. Not visible on the wire |
-| CA6: closing the last handle of an endpoint, signal, WaitSet, window, line, stream or trap destroys it; closing a part (affine, one holder) destroys it | The object persists until `CAP_DESTROY` or owner teardown | With no handles left nobody can `CAP_DESTROY` it, so Swift keeps an unreachable object charged until the owner dies. C++'s refcounted teardown is a deliberate design (57235f1), pinned by `ipc::reproduced_bugs_regression` ("Bug 2"). On last close a blocked caller gets `PEER_DEAD`, watchers get a source-dead event, a blocked WaitSet waiter gets `REVOKED`, and the quota is refunded (since L3, windows, lines, streams, traps and parts refund their lease, not the domain). No kernel path holds one of these objects without a handle (signals are raised only through `SIGNAL_RAISE`, and a handle-less fault endpoint has no receiver), and no Swift test relies on persistence |
-| RG1: `REGION_UNMAP` removes every mapping wholly inside the range | Removes at most 16 and silently leaves the rest mapped while reporting `OK` | Swift bug: the caller is told the range is unmapped when it is not |
-| RG3: `REGION_MAP` with `prot=None` installs PTEs with no access | Installs no PTEs | Swift bug: `hw.protect` only edits existing PTEs, so a `None` mapping could never be made accessible with `REGION_PROTECT` |
-| A: a destroyed context with charged children is retired and freed when its last charged child goes; its quota is refunded at destroy, and the teardown sweep skips it | Kept forever (only revoked) and still counted to its owner | Swift leak: the record is never freed, and after the owner dies it would look owned by whatever domain reuses the owner's slot |
+| CA6: closing the last handle of a window, line, stream or trap destroys it; closing a part (affine, one holder) destroys it (endpoints, signals and WaitSets are Swift behaviour since c145a81, apart from SU28) | The object persists until `CAP_DESTROY` or owner teardown | With no handles left nobody can `CAP_DESTROY` it, so Swift keeps an unreachable object charged until the owner dies. C++'s refcounted teardown is a deliberate design (57235f1), pinned by `ipc::reproduced_bugs_regression` ("Bug 2"). On last close a blocked caller gets `PEER_DEAD`, watchers get a source-dead event, a blocked WaitSet waiter gets `REVOKED`, and the quota is refunded (since L3, windows, lines, streams, traps and parts refund their lease, not the domain). No kernel path holds one of these objects without a handle (signals are raised only through `SIGNAL_RAISE`, and a handle-less fault endpoint has no receiver), and no Swift test relies on persistence |
 | A: throttled-thread scans walk the thread arena, and replenish walks the context arena | Intrusive `th` index of contexts with throttled threads; `quietRunning` fast path | Same order and outcomes; Swift's indices are only an optimisation |
-| IP1: `r1 = 1` (replied_prior) also when a `REPLY_RECV` receive fails asynchronously (timeout, endpoint destroyed) | `r1 = 1` only on the synchronous failure path | Doc 02 §IPC says `r1 = 1` whenever receive fails post-reply; it tells the server its reply was delivered |
 | IP3: `WAITSET_WATCH` also sets initial bits for a lease past `Held` (`lease_quiescing` while Quiescing/Severing, `lease_clear` once Clear/Ended; streams follow Swift: no initial bits) | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
-| IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |
 | `THREAD_SET_TLS` does not store tls0/tls1 in the thread record | Stores them in `Thread.tls0/tls1` | Swift never reads them back (only hashing); the HAL frame holds the values |

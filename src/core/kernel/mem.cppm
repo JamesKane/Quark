@@ -21,6 +21,11 @@ class KernelMemBase : protected KernelStateBase {
   // Memory page table helpers
   // -------------------------------------------------------------------------
   qstd::Optional<SlotIdx<FrameTag>> mem_get_frame(SlotIdx<MemoryTag> mem_idx, u32 page) const noexcept {
+    auto e = mem_get_entry(mem_idx, page);
+    return e ? e->frame : qstd::nullopt;
+  }
+
+  qstd::Optional<PageEntry> mem_get_entry(SlotIdx<MemoryTag> mem_idx, u32 page) const noexcept {
     const auto* m = arenas_.memories.get_idx(mem_idx);
     if (m == nullptr || page >= m->page_count.raw()) return qstd::nullopt;
     auto cur = m->pages_head;
@@ -34,7 +39,8 @@ class KernelMemBase : protected KernelStateBase {
     }
     if (!cur) return qstd::nullopt;
     const auto* c = arenas_.page_chunks.get_idx(*cur);
-    return c ? c->entries[offset].frame : qstd::nullopt;
+    if (c == nullptr) return qstd::nullopt;
+    return c->entries[offset];
   }
 
   template <HwDevice H>
@@ -318,7 +324,8 @@ class KernelMemBase : protected KernelStateBase {
         return qstd::Unexpected{SyscallError{mid_rec.error()}};
       }
       const DeviceAccess dacc = page_prot_is_writable(prot) ? DeviceAccess::ReadWrite : DeviceAccess::ReadOnly;
-      for (u32 i = 0; i < pages.raw(); ++i) {
+      // `None` installs no PTE (Swift): REGION_PROTECT re-installs the pages from the window.
+      for (u32 i = 0; prot != PageProt::None && i < pages.raw(); ++i) {
         const Va page_va{target_range->base.raw + static_cast<u64>(i) * gran};
         const PhysFrame pframe{PhysAddr{win.range.base.raw + byte_off + static_cast<u64>(i) * gran}};
         if (auto mr = hw.map_device(reg_copy.owner.idx, page_va, pframe, dacc); !mr) {
@@ -423,9 +430,11 @@ class KernelMemBase : protected KernelStateBase {
       }
     };
 
-    // Install PTEs in hardware
+    // Install PTEs in hardware. `None` installs none (Swift), but the frames still count the
+    // mapping. A CoW page is read-only in hardware so its first write faults and breaks the share.
     for (u32 i = 0; i < pages.raw(); ++i) {
-      auto frame = mem_get_frame(mres->id.idx, backing_page.raw + i);
+      auto entry = mem_get_entry(mres->id.idx, backing_page.raw + i);
+      auto frame = entry ? entry->frame : qstd::nullopt;
       if (!frame) {
         rollback_installed(i);
         arenas_.mappings.release(mid_rec->idx);
@@ -433,8 +442,11 @@ class KernelMemBase : protected KernelStateBase {
         return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
       }
       const Va page_va{target_range->base.raw + static_cast<u64>(i) * gran};
-      if (auto mr = hw.map(reg_copy.owner.idx, page_va, arenas_.frames.phys_of(*frame), prot,
-                           mem_copy.coherence);
+      const PageProt hw_prot = (entry->cow && prot == PageProt::ReadWrite) ? PageProt::ReadOnly : prot;
+      if (auto mr = prot == PageProt::None
+                        ? qstd::Expected<void, ResourceError>{}
+                        : hw.map(reg_copy.owner.idx, page_va, arenas_.frames.phys_of(*frame), hw_prot,
+                                 mem_copy.coherence);
           !mr) {
         rollback_installed(i);
         arenas_.mappings.release(mid_rec->idx);
@@ -517,8 +529,44 @@ class KernelMemBase : protected KernelStateBase {
       return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
     }
 
-    // Pass 2: apply to the overlapped pages of each mapping. A mapping's recorded prot becomes
-    // `prot` even when only part of it is covered (Swift).
+    // A mapping records one prot for all its pages: split any mapping that straddles an edge of
+    // the range so the part outside keeps its prot (Swift b017234). Each new record is one
+    // object charged to the region's owner.
+    qstd::Optional<SlotIdx<MapRecTag>> straddle_base{};
+    qstd::Optional<SlotIdx<MapRecTag>> straddle_end{};
+    for (auto e = range_first_ending_after(rstore, rres->id.idx, va); e;
+         e = range_entry_next(rstore, *e)) {
+      if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
+      const auto* me = e->get_if<RangeEntryMapping>();
+      if (me == nullptr) continue;
+      const auto* mr = arenas_.mappings.get_idx(me->id);
+      if (mr == nullptr || !mr->va_range.overlaps(*req_range)) continue;
+      if (mr->va_range.base.raw < req_range->base.raw) straddle_base = me->id;
+      if (mr->va_range.end().raw > req_range->end().raw) straddle_end = me->id;
+    }
+    const u32 splits = (straddle_base ? 1u : 0u) + (straddle_end ? 1u : 0u);
+    if (splits > 0) {
+      if (auto c = charge_objects(reg_copy.owner.idx, splits); !c) return qstd::Unexpected{c.error()};
+      u32 done = 0;
+      // The end first: when one mapping straddles both edges, its head keeps the same index.
+      if (straddle_end) {
+        if (auto r = split_mapping(rstore, *straddle_end, req_range->end()); !r) {
+          refund_objects(reg_copy.owner.idx, splits - done);
+          return qstd::Unexpected{r.error()};
+        }
+        ++done;
+      }
+      if (straddle_base) {
+        if (auto r = split_mapping(rstore, *straddle_base, req_range->base); !r) {
+          refund_objects(reg_copy.owner.idx, splits - done);
+          return qstd::Unexpected{r.error()};
+        }
+      }
+    }
+
+    // Pass 2: every mapping now lies inside the range. `None` means no PTE (as REGION_MAP
+    // installs none); otherwise each page is re-installed from its backing, which makes
+    // None -> R/RW reachable and keeps a CoW page read-only in hardware.
     for (auto e = range_first_ending_after(rstore, rres->id.idx, va); e;
          e = range_entry_next(rstore, *e)) {
       if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
@@ -528,21 +576,81 @@ class KernelMemBase : protected KernelStateBase {
       if (mr == nullptr || !mr->va_range.overlaps(*req_range)) continue;
       mr->prot = prot;
       const MappingBacking backing = mr->backing;
-      const u64 start = mr->va_range.base.raw > req_range->base.raw ? mr->va_range.base.raw : req_range->base.raw;
-      const u64 end = mr->va_range.end().raw < req_range->end().raw ? mr->va_range.end().raw : req_range->end().raw;
-      for (u64 pva = start; pva < end; pva += gran) hw.protect(reg_copy.owner.idx, Va{pva}, prot);
-      // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
-      // completes. Record it on the frames so a Failed shootdown keeps them out of reuse.
-      const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
-      if (const auto* mb = backing.get_if<MapBackingMemory>()) {
-        const u64 first = (start - mr->va_range.base.raw) / gran;
-        for (u64 pg = first; pg < first + (end - start) / gran; ++pg) {
-          if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + static_cast<u32>(pg))) {
-            note_frame_flush(hw, *pf, ep);
+      const VaRange mrange = mr->va_range;
+      qstd::Optional<ResourceError> failed{};
+      for (u64 pva = mrange.base.raw; pva < mrange.end().raw && !failed; pva += gran) {
+        hw.unmap(reg_copy.owner.idx, Va{pva});
+        if (prot == PageProt::None) continue;
+        const u32 pg = static_cast<u32>((pva - mrange.base.raw) / gran);
+        if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+          auto entry = mem_get_entry(mb->memory, mb->page_offset.raw + pg);
+          const auto* mem = arenas_.memories.get_idx(mb->memory);
+          if (!entry || !entry->frame || mem == nullptr) continue;
+          const PageProt hw_prot = (entry->cow && prot == PageProt::ReadWrite) ? PageProt::ReadOnly : prot;
+          if (auto r = hw.map(reg_copy.owner.idx, Va{pva}, arenas_.frames.phys_of(*entry->frame), hw_prot,
+                              mem->coherence);
+              !r) {
+            failed = r.error();
           }
+        } else if (const auto* wb = backing.get_if<MapBackingWindow>()) {
+          const auto* win = arenas_.windows.get_idx(wb->window);
+          if (win == nullptr) continue;
+          const PhysFrame pframe{PhysAddr{win->range.base.raw + wb->byte_offset + static_cast<u64>(pg) * gran}};
+          const DeviceAccess dacc = page_prot_is_writable(prot) ? DeviceAccess::ReadWrite : DeviceAccess::ReadOnly;
+          if (auto r = hw.map_device(reg_copy.owner.idx, Va{pva}, pframe, dacc); !r) failed = r.error();
         }
       }
+      // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
+      // completes. Record it on the frames so a Failed shootdown keeps them out of reuse. A
+      // failed re-install still flushes: pages already narrowed or removed must not stay cached.
+      const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+      if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+        const u32 n = static_cast<u32>(mrange.len() / gran);
+        for (u32 pg = 0; pg < n; ++pg) {
+          if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + pg)) note_frame_flush(hw, *pf, ep);
+        }
+      }
+      if (failed) return qstd::Unexpected{SyscallError{*failed}};
     }
+    return {};
+  }
+
+  /// Swift `splitMapping`: mapping `midx` keeps the part below `at` (a granule boundary strictly
+  /// inside it) and a new record in the same region takes the rest, with the same prot and
+  /// ceiling. The caller has charged the new record's object. PTEs and frame refs are unchanged.
+  template <typename Store>
+  qstd::Expected<void, SyscallError> split_mapping(Store& rstore, SlotIdx<MapRecTag> midx, Va at) noexcept {
+    const auto* m = arenas_.mappings.get_idx(midx);
+    if (m == nullptr || !(m->va_range.base.raw < at.raw && at.raw < m->va_range.end().raw)) return {};
+    const MappingRecord rec = *m;
+    const u64 head_len = at.raw - rec.va_range.base.raw;
+    auto head = VaRange::create(rec.va_range.base, head_len);
+    auto tail = VaRange::create(at, rec.va_range.end().raw - at.raw);
+    if (!head || !tail) return {};
+    const u32 head_pages = static_cast<u32>(head_len / granule_bytes(config_.granule));
+    MappingBacking tail_backing = rec.backing;
+    if (auto* mb = tail_backing.get_if<MapBackingMemory>()) {
+      mb->page_offset = MemPage{mb->page_offset.raw + head_pages};
+    } else if (auto* wb = tail_backing.get_if<MapBackingWindow>()) {
+      wb->byte_offset += head_len;
+    }
+    auto t = arenas_.mappings.alloc(MappingRecord{
+        .region = rec.region,
+        .va_range = *tail,
+        .link = RangeLink::empty(),
+        .backing = tail_backing,
+        .prot = rec.prot,
+        .max_ceiling = rec.max_ceiling,
+    });
+    if (!t) return qstd::Unexpected{SyscallError{t.error()}};
+    // The head's base is unchanged, so its tree position still holds.
+    if (auto* hm = arenas_.mappings.get_idx_mut(midx)) hm->va_range = *head;
+    if (const auto* mb = rec.backing.get_if<MapBackingMemory>()) {
+      if (auto* mm = arenas_.memories.get_idx_mut(mb->memory)) ++mm->map_refs;
+    } else if (const auto* wb = rec.backing.get_if<MapBackingWindow>()) {
+      if (auto* wm = arenas_.windows.get_idx_mut(wb->window)) ++wm->map_refs;
+    }
+    range_insert_entry(rstore, rec.region, RangeEntryMapping{t->idx});
     return {};
   }
 

@@ -304,7 +304,6 @@ struct SchedRecord {
 struct PriorityState {
   Priority base{FixedPriority::default_priority().as_priority()};
   Priority boost{0};
-  qstd::Array<qstd::Optional<SlotIdx<AddrRecTag>>, 4> owned_waits{};
 
   constexpr Priority effective() const noexcept {
     return (base > boost) ? base : boost;

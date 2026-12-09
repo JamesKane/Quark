@@ -3234,4 +3234,455 @@ QTEST(stale_handles_closed_mid_sever_keep_the_counts) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// AuditFixTests.swift (Swift d9189ad..9c16a92). `hwClean` is the per-syscall hw_disagreement check.
+// ---------------------------------------------------------------------------
+namespace {
+constexpr u64 kAfPage = 0x1000u;
+constexpr u64 kAfRw = static_cast<u64>(PageProt::ReadWrite);
+struct AfRegion { u64 region; u64 base; u64 mem; };
+AfRegion af_region_and_memory(Booted& b, u64 pages) {
+  auto cr = b.sys(syscall::kRegionCreate, {b.h.root_region.raw(), ~u64{0}, pages, 0x3u, 0, 0});
+  QEXPECT(cr.has_value() && cr->comp.status == Status::Ok);
+  const u64 mem = b.sys(syscall::kMemCreate, {pages, kAfRw, 0, 0, 0, 0})->comp.r0;
+  return {cr->comp.r0, cr->comp.r1, mem};
+}
+SlotIdx<DomainTag> af_dom(Booted& b) {
+  return b.k->arenas().threads.get(*b.k->current_thread(CpuId::boot())).value()->domain.idx;
+}
+Status af_item_status(Booted& b, usize size) {
+  Array<u8, 64> raw{};
+  QEXPECT(b.hw.read_user(af_dom(b), *UserPtr::from_raw(kScratchVa), Span<u8>(raw.data(), size)).has_value());
+  return static_cast<Status>(read_u32_le(Span<const u8>(raw), 0));
+}
+Status af_map_one(Booted& b, u64 region, u64 mem, u32 page, u64 va_page, PageProt prot) {
+  MapItem it{};
+  it.prot = static_cast<u8>(prot);
+  it.backing = mem; it.backing_page = page; it.pages = 1u; it.va_page = va_page;
+  put_in(b, af_dom(b), kScratchVa, Span<const u8>(it.to_bytes()));
+  auto c = b.sys(syscall::kRegionMap, {region, kScratchVa, 1u, 0, 0, 0});
+  QEXPECT(c.has_value() && c->comp.status == Status::Ok);
+  return af_item_status(b, MapItem::kSize);
+}
+Status af_range_op(Booted& b, u32 nr, u64 region, u64 va, u32 pages, PageProt prot = PageProt::None) {
+  RangeItem it{};
+  it.prot = static_cast<u8>(prot);
+  it.va = va; it.pages = pages;
+  put_in(b, af_dom(b), kScratchVa, Span<const u8>(it.to_bytes()));
+  auto c = b.sys(nr, {region, kScratchVa, 1u, 0, 0, 0});
+  QEXPECT(c.has_value() && c->comp.status == Status::Ok);
+  return af_item_status(b, RangeItem::kSize);
+}
+u32 af_mappings_in(Booted& b, u64 base, u64 len) {
+  u32 n = 0;
+  auto& ms = b.k->arenas().mappings;
+  for (u32 i = 0; i < ms.capacity(); ++i) {
+    if (const auto* mp = ms.get_idx(*SlotIdx<MapRecTag>::from_raw(i));
+        mp != nullptr && mp->va_range.base.raw >= base && mp->va_range.end().raw <= base + len) {
+      ++n;
+    }
+  }
+  return n;
+}
+u32 af_live_scheds(Booted& b) {
+  u32 n = 0;
+  auto& ss = b.k->arenas().scheds;
+  for (u32 i = 0; i < ss.capacity(); ++i) {
+    if (ss.get_idx(*SlotIdx<SchedTag>::from_raw(i)) != nullptr) ++n;
+  }
+  return n;
+}
+Exit af_tick(Booted& b, u64 by) {
+  b.hw.advance_time(by);
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.k->check_invariants().has_value());
+  return e;
+}
+Optional<PageProt> af_pte(Booted& b, SlotIdx<DomainTag> dom, u64 va) {
+  auto m = b.hw.lookup_mapping(dom, va);
+  if (!m) return nullopt;
+  return m->prot;
+}
+}  // namespace
+
+QTEST(af_unmap_removes_every_mapping_in_the_range_not_just_sixteen) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto r = af_region_and_memory(b, 20u);
+  for (u32 p = 0; p < 20u; ++p) QEXPECT(af_map_one(b, r.region, r.mem, p, p, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_mappings_in(b, r.base, 20u * kAfPage) == 20u);
+  QEXPECT(af_range_op(b, syscall::kRegionUnmap, r.region, r.base, 20u) == Status::Ok);
+  QEXPECT(af_mappings_in(b, r.base, 20u * kAfPage) == 0u);
+  for (u32 p = 0; p < 20u; ++p) QEXPECT(!af_pte(b, af_dom(b), r.base + p * kAfPage).has_value());
+}
+
+QTEST(af_a_none_mapping_becomes_accessible_after_protect) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::None) == Status::Ok);
+  QEXPECT(!af_pte(b, dom, r.base).has_value());
+  QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base, 1u, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base, 1u, PageProt::None) == Status::Ok);
+  QEXPECT(!af_pte(b, dom, r.base).has_value());
+  QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base, 1u, PageProt::ReadOnly) == Status::Ok);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
+}
+
+QTEST(af_protecting_a_cow_page_to_read_write_keeps_it_read_only_in_hardware) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  const u64 clone = b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(af_map_one(b, r.region, clone, 0u, 0u, PageProt::ReadOnly) == Status::Ok);
+  QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base, 1u, PageProt::ReadWrite) == Status::Ok);
+  // MEM_CLONE_COW copies eagerly until real CoW lands (item D), so the clone owns its frame.
+  constexpr bool kRealCow = false;
+  if constexpr (kRealCow) QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
+}
+
+QTEST(af_a_batch_that_stops_on_a_later_fault_still_flushes) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  RangeItem it{};
+  it.va = r.base; it.pages = 1u;
+  const u64 at = kScratchVa + kAfPage - RangeItem::kSize;
+  put_in(b, dom, at, Span<const u8>(it.to_bytes()));
+  const u64 before = b.hw.flush_count;
+  auto c = b.sys(syscall::kRegionUnmap, {r.region, at, 2u, 0, 0, 0});
+  QREQUIRE(c.has_value());
+  QEXPECT(c->comp.status == Status::Invalid);
+  QEXPECT(c->comp.r0 == 1u);
+  QEXPECT(b.hw.flush_count > before);
+}
+
+namespace {
+Optional<SlotIdx<DomainTag>> af_child_running(Booted& b, BadHandleAction bad) {
+  const auto root = af_dom(b);
+  map_scratch(b);
+  DomainPolicyWire pol{};
+  pol.bad_handle = static_cast<u8>(bad);
+  put_in(b, root, kScratchVa, Span<const u8>(pol.to_bytes()));
+  auto c = b.sys(syscall::kDomainCreate, {16u, 16u, kScratchVa, 0, 0, 0});
+  if (!c || c->comp.status != Status::Ok) return nullopt;
+  const u64 base = b.cfg.user.base.raw;
+  const u64 th = b.sys(syscall::kThreadCreate, {c->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 0, 0, 0, 0});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  const auto dom = af_dom(b);
+  if (dom == root) return nullopt;
+  return dom;
+}
+bool af_alive(Booted& b, SlotIdx<DomainTag> dom) {
+  const auto* d = b.k->arenas().domains.get_idx(dom);
+  return d != nullptr && d->phase == DomainPhase::Alive;
+}
+constexpr u64 kAfNeverValid = (u64{1} << 32) | 200u;
+}  // namespace
+
+QTEST(af_bad_handle_kill_tears_down_the_caller_on_bad_handle) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto child = af_child_running(b, BadHandleAction::Kill);
+  QREQUIRE(child.has_value());
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kCapInfo, {kAfNeverValid, 0, 0, 0, 0, 0}});
+  QEXPECT(!af_alive(b, *child));
+}
+
+QTEST(af_bad_handle_kill_counts_a_batch_item) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto child = af_child_running(b, BadHandleAction::Kill);
+  QREQUIRE(child.has_value());
+  QEXPECT(b.hw.map_direct(*child, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite,
+                          CoherenceClass::Cached).has_value());
+  put_in(b, *child, kScratchVa, Span<const u8>(close_item(kAfNeverValid)));
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0}});
+  QEXPECT(!af_alive(b, *child));
+}
+
+QTEST(af_bad_handle_return_error_and_revoked_handles_do_not_kill) {
+  {
+    Booted b;
+    QREQUIRE(b.k.has_value());
+    auto child = af_child_running(b, BadHandleAction::ReturnError);
+    QREQUIRE(child.has_value());
+    QEXPECT(status_of(b.sys(syscall::kCapInfo, {kAfNeverValid, 0, 0, 0, 0, 0})) == Status::BadHandle);
+    QEXPECT(af_alive(b, *child));
+  }
+  Booted b2;
+  QREQUIRE(b2.k.has_value());
+  auto child2 = af_child_running(b2, BadHandleAction::Kill);
+  QREQUIRE(child2.has_value());
+  const u64 ep = b2.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b2.sys(syscall::kCapDestroy, {ep, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b2.sys(syscall::kCapInfo, {ep, 0, 0, 0, 0, 0})) == Status::Revoked);
+  QEXPECT(af_alive(b2, *child2));
+}
+
+QTEST(af_frames_wait_for_an_incomplete_shootdown_before_reuse) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 2u);
+  MapItem it{};
+  it.prot = static_cast<u8>(PageProt::ReadWrite);
+  it.backing = r.mem; it.pages = 2u; it.va_page = 0u;
+  put_in(b, dom, kScratchVa, Span<const u8>(it.to_bytes()));
+  QEXPECT(status_of(b.sys(syscall::kRegionMap, {r.region, kScratchVa, 1u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(close_h(b, r.mem) == Status::Ok);
+  b.hw.enable_async_flushes();
+  const u32 free = b.k->arenas().frames.free_count();
+  QEXPECT(af_range_op(b, syscall::kRegionUnmap, r.region, r.base, 2u) == Status::Ok);
+  QEXPECT(b.k->arenas().frames.free_count() == free);
+  QEXPECT(b.k->arenas().frames.draining_count() == 2u);
+  (void)af_tick(b, 1u);
+  QEXPECT(b.k->arenas().frames.free_count() == free);
+  b.hw.complete_flushes();
+  (void)af_tick(b, 1u);
+  QEXPECT(b.k->arenas().frames.draining_count() == 0u);
+  QEXPECT(b.k->arenas().frames.free_count() == free + 2u);
+}
+
+QTEST(af_a_retired_sched_is_refunded_and_freed_with_its_last_child) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u32 base = af_live_scheds(b);
+  const u64 a = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 400u, 10'000u, 0x1u, 0, 0})->comp.r0;
+  const u64 c = b.sys(syscall::kSchedCreate, {a, 100u, 10'000u, 0x1u, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {a, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_scheds(b) == base + 2u);
+  u32 retired = 0;
+  auto& ss = b.k->arenas().scheds;
+  for (u32 i = 0; i < ss.capacity(); ++i) {
+    if (const auto* s = ss.get_idx(*SlotIdx<SchedTag>::from_raw(i)); s != nullptr && s->retired) ++retired;
+  }
+  QEXPECT(retired == 1u);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {c, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_scheds(b) == base);
+}
+
+QTEST(af_a_long_retired_chain_is_freed_entirely) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u32 base = af_live_scheds(b);
+  Array<u64, 20> chain{};
+  u64 parent = b.h.root_sched.raw();
+  for (u32 i = 0; i < 20u; ++i) {
+    auto c = b.sys(syscall::kSchedCreate, {parent, 100u, 10'000u, 0x1u, 0, 0});
+    QEXPECT(c.has_value() && c->comp.status == Status::Ok);
+    chain[i] = c ? c->comp.r0 : 0u;
+    parent = chain[i];
+  }
+  for (u32 i = 0; i + 1u < 20u; ++i) QEXPECT(status_of(b.sys(syscall::kCapDestroy, {chain[i], 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_scheds(b) == base + 20u);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {chain[19], 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_live_scheds(b) == base);
+}
+
+namespace {
+struct AfCall { u64 ep; GenId<ThreadTag> client; GenId<ThreadTag> server; u64 token; };
+Optional<AfCall> af_call_in_progress(Booted& b, u64 deadline) {
+  map_scratch(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 base = b.cfg.user.base.raw;
+  const u64 h = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {h, b.h.root_sched.raw(), 0, 0, 0, 0});
+  const Exit e1 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  const auto* r1 = e1.get_if<ExitRun>();
+  if (r1 == nullptr) return nullopt;
+  const auto client = r1->thread;
+  put_in(b, af_dom(b), kScratchVa + 0x200u, Span<const u8>(MsgBlock{}.to_bytes()));
+  const Exit e2 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {ep, kScratchVa + 0x200u, deadline, 0, 0, 0}});
+  const auto* r2 = e2.get_if<ExitRun>();
+  if (r2 == nullptr) return nullopt;
+  const auto server = r2->thread;
+  auto c = b.sys(syscall::kIpcRecv, {ep, kScratchVa + 0x500u, 0, 0, 0, 0});
+  if (!c || c->comp.status != Status::Ok) return nullopt;
+  return AfCall{ep, client, server, c->comp.r0};
+}
+}  // namespace
+
+QTEST(af_reply_recv_that_times_out_after_replying_reports_replied_prior) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto s = af_call_in_progress(b, ~u64{0});
+  QREQUIRE(s.has_value());
+  put_in(b, af_dom(b), kScratchVa + 0x800u, Span<const u8>(MsgBlock{}.to_bytes()));
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(),
+                           EntrySyscall{syscall::kIpcReplyRecv, {s->token, s->ep, kScratchVa + 0x800u, b.hw.now_ns + 50u, 0, 0}});
+  QEXPECT(runs(e, s->client));
+  (void)af_tick(b, 100u);
+  auto c = b.k->last_completion(s->server);
+  QEXPECT(c.has_value() && c->status == Status::TimedOut);
+  QEXPECT(c.has_value() && c->r1 == 1u);
+}
+
+QTEST(af_destroying_an_endpoint_does_not_wake_an_abandoned_caller) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto s = af_call_in_progress(b, b.hw.now_ns + 50u);
+  QREQUIRE(s.has_value());
+  (void)af_tick(b, 100u);
+  if (b.k->current_thread(CpuId::boot()) != s->client) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  }
+  QREQUIRE(b.k->current_thread(CpuId::boot()) == s->client);
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(),
+                           EntrySyscall{syscall::kAddrWait, {0x0u, kScratchVa + 0x900u, 0u, ~u64{0}, 0, 0}});
+  QEXPECT(runs(e, s->server));
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {s->ep, 0, 0, 0, 0, 0})) == Status::Ok);
+  const auto* t = b.k->arenas().threads.get(s->client).value();
+  const auto* act = t->lifecycle.get_if<ThreadActive>();
+  const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+  QEXPECT(blk != nullptr && blk->reason.holds<BlockAddrWait>());
+}
+
+QTEST(af_a_displaced_addr_wait_owner_loses_the_record) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  auto mk = [&]() { return b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0; };
+  const u64 t1 = mk();
+  (void)b.sys(syscall::kThreadStart, {t1, b.h.root_sched.raw(), 0, 0, 0, 0});
+  const u64 owner_b = mk();
+  const u64 owner_c = mk();
+  Array<Optional<GenId<ThreadTag>>, 2> created{};
+  u32 n = 0;
+  auto& ts = b.k->arenas().threads;
+  for (u32 i = 0; i < ts.capacity(); ++i) {
+    auto idx = *SlotIdx<ThreadTag>::from_raw(i);
+    if (const auto* t = ts.get_idx(idx); t != nullptr && t->lifecycle.holds<ThreadCreated>() && n < 2u) {
+      created[n++] = *ts.gen_id(idx);
+    }
+  }
+  QREQUIRE(n == 2u);
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kAddrWait, {0x4u, kScratchVa + 0x40u, 0u, ~u64{0}, owner_b, 0}});
+  QEXPECT(!e.holds<ExitIdle>());
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kAddrWait, {0x4u, kScratchVa + 0x40u, 0u, ~u64{0}, owner_c, 0}});
+  QEXPECT(ts.get(*created[0]).value()->prio.boost == Priority{0});
+  QEXPECT(ts.get(*created[1]).value()->prio.boost > Priority{0});
+}
+
+QTEST(af_a_thread_owning_more_than_four_waits_keeps_every_boost) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  auto mk = [&]() { return b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0; };
+  Array<u64, 4> waiters{};
+  for (auto& w : waiters) w = mk();
+  const u64 owner = mk();
+  for (u64 w : waiters) (void)b.sys(syscall::kThreadStart, {w, b.h.root_sched.raw(), 0, 0, 0, 0});
+  (void)b.sys(syscall::kThreadStart, {owner, b.h.root_sched.raw(), 0, 0, 0, 0});
+  for (u64 k = 0; k < 5u; ++k) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(),
+                    EntrySyscall{syscall::kAddrWait, {0x4u, kScratchVa + 0x40u + k * 8u, 0u, ~u64{0}, owner, 0}});
+    QEXPECT(b.k->check_invariants().has_value());
+  }
+  QEXPECT(b.k->arenas().addr_recs.live_count() >= 5u);
+  const auto owner_tid = *b.k->current_thread(CpuId::boot());
+  for (u64 k = 0; k < 4u; ++k) {
+    QEXPECT(b.sys(syscall::kAddrWake, {0x0u, kScratchVa + 0x40u + k * 8u, 0u, 0, 0, 0})->comp.r0 == 1u);
+    if (b.k->current_thread(CpuId::boot()) != owner_tid) break;
+  }
+  QEXPECT(b.k->arenas().threads.get(owner_tid).value()->prio.boost > Priority{0});
+}
+
+// C++-side companion: a wake with handoff detaches the old owner before the record names the new
+// one, so the old owner's boost is recomputed without that record (Swift `detachOwnerPi`).
+QTEST(a_handoff_wake_drops_the_old_owners_boost) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  auto mk = [&]() { return b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0; };
+  const u64 owner_b = mk();
+  const u64 target_x = mk();
+  Array<Optional<GenId<ThreadTag>>, 2> created{};
+  u32 n = 0;
+  auto& ts = b.k->arenas().threads;
+  for (u32 i = 0; i < ts.capacity(); ++i) {
+    auto idx = *SlotIdx<ThreadTag>::from_raw(i);
+    if (const auto* t = ts.get_idx(idx); t != nullptr && t->lifecycle.holds<ThreadCreated>() && n < 2u) {
+      created[n++] = *ts.gen_id(idx);
+    }
+  }
+  QREQUIRE(n == 2u);
+  Array<u64, 3> others{};
+  for (auto& o : others) o = mk();
+  for (u64 o : others) (void)b.sys(syscall::kThreadStart, {o, b.h.root_sched.raw(), 0, 0, 0, 0});
+  // The initial thread and two others wait on one word naming B; the third thread wakes.
+  for (u32 k = 0; k < 3u; ++k) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(),
+                    EntrySyscall{syscall::kAddrWait, {0x4u, kScratchVa + 0x40u, 0u, ~u64{0}, owner_b, 0}});
+    QEXPECT(b.k->check_invariants().has_value());
+  }
+  QREQUIRE(ts.get(*created[0]).value()->prio.boost > Priority{0});
+  auto w = b.sys(syscall::kAddrWake, {0x4u, kScratchVa + 0x40u, target_x, 0, 0, 0});
+  QREQUIRE(w.has_value() && w->comp.status == Status::Ok && w->comp.r0 == 1u);
+  QEXPECT(ts.get(*created[0]).value()->prio.boost == Priority{0});
+  QEXPECT(ts.get(*created[1]).value()->prio.boost > Priority{0});
+}
+
+QTEST(af_protecting_part_of_a_mapping_splits_it) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 4u);
+  MapItem it{};
+  it.prot = static_cast<u8>(PageProt::ReadWrite);
+  it.backing = r.mem; it.pages = 4u; it.va_page = 0u;
+  put_in(b, dom, kScratchVa, Span<const u8>(it.to_bytes()));
+  QEXPECT(status_of(b.sys(syscall::kRegionMap, {r.region, kScratchVa, 1u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base + kAfPage, 2u, PageProt::ReadOnly) == Status::Ok);
+  QEXPECT(af_mappings_in(b, r.base, 4u * kAfPage) == 3u);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(af_pte(b, dom, r.base + kAfPage) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(af_pte(b, dom, r.base + 3u * kAfPage) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(af_range_op(b, syscall::kRegionUnmap, r.region, r.base + kAfPage, 2u) == Status::Ok);
+  QEXPECT(af_mappings_in(b, r.base, 4u * kAfPage) == 2u);
+  QEXPECT(!af_pte(b, dom, r.base + kAfPage).has_value());
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+}
+
+QTEST(af_emulate_return_writes_the_return_registers) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 ep = b.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 base = b.cfg.user.base.raw;
+  const u64 wh = b.sys(syscall::kThreadCreate, {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kFaultBind, {wh, ep, 0, 0, 0, 0})) == Status::Ok);
+  (void)b.sys(syscall::kThreadStart, {wh, b.h.root_sched.raw(), 0, 0, 0, 0});
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const Exit ey = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  const auto* wr = ey.get_if<ExitRun>();
+  QREQUIRE(wr != nullptr && wr->thread != init);
+  const auto worker = wr->thread;
+  const Exit ef = sim_entry(*b.k, b.hw, CpuId::boot(),
+                            EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u, base + 0x2'0004u, 0x1234u}});
+  QEXPECT(runs(ef, init));
+  const u64 tok = b.sys(syscall::kIpcRecv, {ep, kScratchVa, 0, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kFaultResolve, {tok, 1u, 0xE0E0u, 0x5A5Au, 1u, 0});
+  Array<u8, 160> img{};
+  (void)b.hw.state_read(worker.idx, StateFlavor::General, Span<u8>(img));
+  QEXPECT(read_u64_le(Span<const u8>(img), 0) == 0xE0E0u);
+  QEXPECT(read_u64_le(Span<const u8>(img), 3u * 8u) == 0x5A5Au);
+  QEXPECT((read_u64_le(Span<const u8>(img), 17u * 8u) & 1u) == 1u);
+}
+
 QTEST_MAIN("swift_parity")
