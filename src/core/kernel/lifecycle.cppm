@@ -856,12 +856,13 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             [&](const req::CapClose& r) noexcept {
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * CloseItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, CloseItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchCapClose{}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -870,22 +871,21 @@ class KernelLifecycleBase : protected KernelHwBase {
                   auto cr = sys_cap_close_one(hw, dom.idx, item->get<ItemClose>().h);
                   st = cr ? Status::Ok : cr.error().status();
                 }
-                write_item_status(buf, 0, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::CapCopy& r) noexcept {
               auto dres = resolve_domain(dom.idx, r.dst, DomainRights(DomainRight::Install));
               if (!dres) { err(dres.error()); return; }
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * CopyItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, CopyItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchCapCopy{r.dst}, buf);
                 Status st = Status::Ok;
                 u64 new_h = 0;
@@ -904,26 +904,24 @@ class KernelLifecycleBase : protected KernelHwBase {
                     st = ins.error().status();
                   } else {
                     new_h = ins->raw();
-                    ++done;
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                write_u64_le(buf, 0x10, new_h);
-                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc, 0x10, new_h, 8)) { set_comp(bc.partial()); return; }
                 if (st != Status::Ok) break;
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::CapTransfer& r) noexcept {
               auto dres = resolve_domain(dom.idx, r.dst, DomainRights(DomainRight::Install));
               if (!dres) { err(dres.error()); return; }
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * CopyItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, CopyItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchCapTransfer{r.dst}, buf);
                 Status st = Status::Ok;
                 u64 new_h = 0;
@@ -943,15 +941,12 @@ class KernelLifecycleBase : protected KernelHwBase {
                   } else {
                     (void)cap_take(dom.idx, ci.h);
                     new_h = ins->raw();
-                    ++done;
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                write_u64_le(buf, 0x10, new_h);
-                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc, 0x10, new_h, 8)) { set_comp(bc.partial()); return; }
                 if (st != Status::Ok) break;
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::CapDestroy& r) noexcept {

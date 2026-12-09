@@ -756,12 +756,18 @@ class KernelMemBase : protected KernelStateBase {
             },
 
             [&](const req::RegionMap& r) noexcept {
-              u64 done = 0;
+              // The region handle is resolved before any item (Swift `runBatch`).
+              if (auto pre = resolve_region(dom.idx, r.region, RegionRights::empty()); !pre) {
+                err(pre.error());
+                return;
+              }
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * MapItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, MapItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchRegionMap{r.region}, buf);
                 Status st = Status::Ok;
                 u64 mapped_va = 0;
@@ -775,24 +781,27 @@ class KernelMemBase : protected KernelStateBase {
                     st = mres.error().status();
                   } else {
                     mapped_va = mres->raw;
-                    ++done;
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                write_u64_le(buf, 0x20, mapped_va);
-                (void)hw.write_user(dom.idx, *ptr, buf);
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc, 0x20, mapped_va, 8)) { set_comp(bc.partial()); return; }
                 if (st != Status::Ok) break;
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::RegionUnmap& r) noexcept {
-              u64 done = 0;
+              // The region handle is resolved before any item (Swift `runBatch`).
+              if (auto pre = resolve_region(dom.idx, r.region, RegionRights::empty()); !pre) {
+                err(pre.error());
+                return;
+              }
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RangeItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, RangeItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchRegionUnmap{r.region}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -802,20 +811,24 @@ class KernelMemBase : protected KernelStateBase {
                   auto ures = sys_region_unmap_one(hw, dom, r.region, ui.va, ui.pages);
                   st = ures ? Status::Ok : ures.error().status();
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::RegionProtect& r) noexcept {
-              u64 done = 0;
+              // The region handle is resolved before any item (Swift `runBatch`).
+              if (auto pre = resolve_region(dom.idx, r.region, RegionRights::empty()); !pre) {
+                err(pre.error());
+                return;
+              }
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RangeItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, RangeItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchRegionProtect{r.region}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -825,11 +838,9 @@ class KernelMemBase : protected KernelStateBase {
                   auto pres = sys_region_protect_one(hw, dom, r.region, pi.va, pi.pages, pi.prot);
                   st = pres ? Status::Ok : pres.error().status();
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const auto&) noexcept { handled = false; },

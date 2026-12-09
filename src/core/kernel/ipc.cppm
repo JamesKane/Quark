@@ -1013,12 +1013,13 @@ class KernelIpcBase : protected KernelMemBase {
             },
 
             [&](const req::IpcReply& r) noexcept {
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * ReplyItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, ReplyItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchIpcReply{}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -1028,11 +1029,9 @@ class KernelIpcBase : protected KernelMemBase {
                   auto rr = sys_ipc_reply_one(hw, dom, ri.token, ri.msg);
                   st = rr ? Status::Ok : rr.error().status();
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::IpcReplyRecv& r) noexcept {
@@ -1091,12 +1090,13 @@ class KernelIpcBase : protected KernelMemBase {
             },
 
             [&](const req::SignalRaise& r) noexcept {
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * RaiseItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, RaiseItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchSignalRaise{}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -1113,11 +1113,9 @@ class KernelIpcBase : protected KernelMemBase {
                     notify_source_event(hw, WaitSourceSignal{sres->id}, ri.bits);
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::WaitSetCreate&) noexcept {
@@ -1144,12 +1142,13 @@ class KernelIpcBase : protected KernelMemBase {
             [&](const req::WaitSetWatch& r) noexcept {
               auto wres = resolve_waitset(dom.idx, r.waitset, WaitSetRights(WaitSetRight::WatchCtl));
               if (!wres) { err(wres.error()); return; }
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * WatchItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, WatchItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchWaitSetWatch{r.waitset}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -1243,22 +1242,22 @@ class KernelIpcBase : protected KernelMemBase {
                     }
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
+                if (st != Status::Ok) break;  // WAITSET_WATCH stops at the first failure (Swift)
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::WaitSetUnwatch& r) noexcept {
               auto wres = resolve_waitset(dom.idx, r.waitset, WaitSetRights(WaitSetRight::WatchCtl));
               if (!wres) { err(wres.error()); return; }
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * UnwatchItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, UnwatchItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchWaitSetUnwatch{r.waitset}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -1271,11 +1270,9 @@ class KernelIpcBase : protected KernelMemBase {
                     st = Status::Invalid;
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const req::WaitSetWait& r) noexcept {

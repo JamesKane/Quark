@@ -1341,12 +1341,13 @@ class KernelHwBase : protected KernelIpcBase {
             },
 
             [&](const req::LineAck& r) noexcept {
-              u64 done = 0;
+              BatchCursor bc{};
               for (u8 i = 0; i < r.batch.count.raw(); ++i) {
                 auto ptr = r.batch.items.checked_add(static_cast<u64>(i) * AckItem::kSize);
-                if (!ptr) { err(ValidationError::InvalidRange); return; }
+                if (!ptr) { set_comp(bc.partial()); return; }
                 qstd::Array<u8, AckItem::kSize> buf{};
-                if (!hw.read_user(dom.idx, *ptr, buf)) { err(ValidationError::InvalidRange); return; }
+                if (!hw.read_user(dom.idx, *ptr, buf)) { set_comp(bc.partial()); return; }
+                ++bc.processed;
                 auto item = decode_item(BatchLineAck{}, buf);
                 Status st = Status::Ok;
                 if (!item) {
@@ -1364,11 +1365,9 @@ class KernelHwBase : protected KernelIpcBase {
                     }
                   }
                 }
-                write_item_status(buf, 0x00, st);
-                (void)hw.write_user(dom.idx, *ptr, buf);
-                if (st == Status::Ok) ++done;
+                if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }
-              ok(done);
+              set_comp(bc.done());
             },
 
             [&](const auto&) noexcept { handled = false; },

@@ -56,6 +56,14 @@ A handler emulates the foreign call with `FAULT_RESOLVE(EmulateReturn)`, which w
 
 *(Calls marked `*` are batched calls accepting `1..=64` 8-byte-aligned wire items in `ReadWrite` user memory.)*
 
+Batch results:
+
+- A batch returns `OK` with `r0` = items that succeeded and `r1` = items processed.
+- Each processed item gets its 4-byte status word written. Its output field (the new handle for `cap_copy`/`cap_transfer`, the mapped VA for `region_map`) is written only on success.
+- `cap_copy`, `cap_transfer`, `region_map` and `waitset_watch` stop at the first failed item; the other batches continue.
+- The target (`dst` domain, region, WaitSet) is resolved before any item, so a bad target fails the whole call.
+- A fault reading an item, or writing its status or output, ends the batch with `INVALID`. If it happens on the first item, `r0` and `r1` are both 0; on a later item they carry the counts so far.
+
 ---
 
 ## 3. Single-Source ABI Generator (`tools/gen-abi.py`)

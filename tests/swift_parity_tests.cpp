@@ -526,4 +526,107 @@ QTEST(waitset_destroy_wakes_waiters_with_revoked) {
   QEXPECT(wc->status == Status::Revoked);
 }
 
+// ---------------------------------------------------------------------------
+// Batch syscalls (Swift `runBatch`): (succeeded, processed), partial faults, status-only writes
+// ---------------------------------------------------------------------------
+namespace {
+void put(Booted& b, u64 va, Span<const u8> bytes) {
+  QEXPECT(b.hw.write_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(va), bytes)
+              .has_value());
+}
+Array<u8, CloseItem::kSize> close_item(u64 h) {
+  Array<u8, CloseItem::kSize> it{};
+  write_u64_le(Span<u8>(it), 0x08, h);
+  return it;
+}
+}  // namespace
+
+QTEST(batch_returns_succeeded_and_processed) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  const auto good = close_item(ep->comp.r0);
+  const auto bad = close_item((u64{7} << 32) | 400u);  // never-valid handle
+  put(b, kScratchVa, Span<const u8>(good));
+  put(b, kScratchVa + CloseItem::kSize, Span<const u8>(bad));
+  auto r = b.sys(syscall::kCapClose, {kScratchVa, 2u, 0, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok);
+  QEXPECT(r->comp.r0 == 1u);
+  QEXPECT(r->comp.r1 == 2u);
+}
+
+QTEST(batch_fault_after_the_first_item_reports_partial_counts) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);  // one page at kScratchVa; the next page is unmapped
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  const u64 last = kScratchVa + 0x1000u - CloseItem::kSize;
+  put(b, last, Span<const u8>(close_item(ep->comp.r0)));
+  auto r = b.sys(syscall::kCapClose, {last, 2u, 0, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Invalid);
+  QEXPECT(r->comp.r0 == 1u);
+  QEXPECT(r->comp.r1 == 1u);
+  // Faulting on the very first item is a plain INVALID with no counts.
+  auto r0 = b.sys(syscall::kCapClose, {kScratchVa + 0x1000u, 1u, 0, 0, 0, 0});
+  QREQUIRE(r0.has_value());
+  QEXPECT(r0->comp.status == Status::Invalid && r0->comp.r0 == 0u && r0->comp.r1 == 0u);
+}
+
+QTEST(batch_writes_only_the_status_of_a_failed_item) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  Array<u8, CopyItem::kSize> it{};
+  write_u16_le(Span<u8>(it), 0x04, 0x0001u);
+  write_u64_le(Span<u8>(it), 0x08, (u64{7} << 32) | 400u);
+  write_u64_le(Span<u8>(it), 0x10, 0xDEAD'BEEF'0000'0001ull);  // output field left alone
+  put(b, kScratchVa, Span<const u8>(it));
+  auto r = b.sys(syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(r.has_value() && r->comp.status == Status::Ok);
+  QEXPECT(r->comp.r0 == 0u && r->comp.r1 == 1u);
+  Array<u8, CopyItem::kSize> back{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                          Span<u8>(back)));
+  QEXPECT(read_u32_le(Span<u8>(back), 0x00) == static_cast<u32>(Status::BadHandle));
+  QEXPECT(read_u64_le(Span<u8>(back), 0x10) == 0xDEAD'BEEF'0000'0001ull);
+}
+
+QTEST(region_batch_with_a_bad_region_handle_fails_whole) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  Array<u8, RangeItem::kSize> it{};
+  put(b, kScratchVa, Span<const u8>(it));
+  auto r = b.sys(syscall::kRegionUnmap, {(u64{7} << 32) | 400u, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::BadHandle);
+}
+
+QTEST(waitset_watch_batch_stops_at_the_first_failure) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  auto sg = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && sg.has_value() && sg->comp.status == Status::Ok);
+  Array<u8, WatchItem::kSize> bad{};  // mask 0: INVALID
+  write_u64_le(Span<u8>(bad), 0x08, sg->comp.r0);
+  write_u64_le(Span<u8>(bad), 0x10, 1u);
+  Array<u8, WatchItem::kSize> good{};
+  write_u64_le(Span<u8>(good), 0x08, sg->comp.r0);
+  write_u64_le(Span<u8>(good), 0x10, 2u);
+  write_u64_le(Span<u8>(good), 0x18, 1u);
+  put(b, kScratchVa, Span<const u8>(bad));
+  put(b, kScratchVa + WatchItem::kSize, Span<const u8>(good));
+  auto r = b.sys(syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 2u, 0, 0, 0});
+  QREQUIRE(r.has_value() && r->comp.status == Status::Ok);
+  QEXPECT(r->comp.r0 == 0u);
+  QEXPECT(r->comp.r1 == 1u);
+}
+
 QTEST_MAIN("swift_parity")

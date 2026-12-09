@@ -38,12 +38,12 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 
 | # | Area | Gap (Swift behaviour to adopt) | Size | Status |
 |---|---|---|---|---|
-| BA1 | Batch | All batch ops return `(succeeded, processed, 0)`; C++ leaves r1 = 0 (`Kernel.swift:849`) | S | todo |
-| BA2 | Batch | A fault on a later item (or a failed status write) returns `INVALID` with `r0`=succeeded, `r1`=processed; only a first-item fault is a plain error (`Kernel.swift:774-783, 836`) | S | todo |
-| BA3 | Batch | `count*size` overflow rejected before any handle is resolved (`Kernel.swift:748-753`) | S | todo |
-| BA4 | Batch | `REGION_*` batches resolve the region before the loop: a bad handle fails the call (`Kernel.swift:758-759`) | S | todo |
-| BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | todo |
-| BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | todo |
+| BA1 | Batch | All batch ops return `(succeeded, processed, 0)`; C++ leaves r1 = 0 (`Kernel.swift:849`) | S | done |
+| BA2 | Batch | A fault on a later item (or a failed status write) returns `INVALID` with `r0`=succeeded, `r1`=processed; only a first-item fault is a plain error (`Kernel.swift:774-783, 836`) | S | done |
+| BA3 | Batch | `count*size` overflow rejected before any handle is resolved (`Kernel.swift:748-753`) | S | n/a (count ≤ 64 and items are user pointers: the product cannot overflow) |
+| BA4 | Batch | `REGION_*` batches resolve the region before the loop: a bad handle fails the call (`Kernel.swift:758-759`) | S | done |
+| BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | done |
+| BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | deviation |
 | CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | done |
 | CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights and runs the lease handle-closed logic (`CapOps.swift:589-593`); C++ never decrements `holder_handles` | M | todo |
 | CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | done |
@@ -118,6 +118,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | `FAULT_RESOLVE(EmulateReturn)` writes return registers | Treated as Resume | C++ follows the ABI spec (`cca3177`) |
 | `bad_handle = Kill` enforced | Parsed and stored only | C++ follows the ABI spec (`1a12bfd`) |
 | No ELF loader in `arch/` | `ElfLoader.swift` compiled but never called | Not functional (no caller) |
+| BA6: one TLB flush per `REGION_UNMAP`/`REGION_PROTECT` item | One flush per batch | Each item's frames record that item's flush epoch before they can be reused; deferring the flush would mean releasing frames before their shootdown. Not visible on the wire |
 | IP1: `r1 = 1` (replied_prior) also when a `REPLY_RECV` receive fails asynchronously (timeout, endpoint destroyed) | `r1 = 1` only on the synchronous failure path | Doc 02 §IPC says `r1 = 1` whenever receive fails post-reply; it tells the server its reply was delivered |
 | IP3: `WAITSET_WATCH` also sets initial bits for an Ending/Ended lease and a quarantined stream | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
 | IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |

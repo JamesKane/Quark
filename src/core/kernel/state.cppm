@@ -584,6 +584,39 @@ class KernelStateBase {
     note_status(st);
   }
 
+  /// Progress of a batch syscall (Swift `runBatch`). A batch returns `(succeeded, processed, 0)`;
+  /// a fault reading an item, writing its status or writing its output after the first item
+  /// returns `INVALID` with those counts (on the first item the counts are simply zero).
+  struct BatchCursor {
+    u64 succeeded{0};
+    u64 processed{0};
+    constexpr Completion partial() const noexcept {
+      return Completion{Status::Invalid, succeeded, processed, 0};
+    }
+    constexpr Completion done() const noexcept { return Completion{Status::Ok, succeeded, processed, 0}; }
+  };
+
+  /// Finishes one batch item: on success counts it and writes its `out_len`-byte output field at
+  /// `out_off`; always writes the 4-byte status word (nothing else of the item is rewritten).
+  /// Returns false when a user write faults.
+  template <HwDevice H>
+  bool batch_finish_item(H& hw, SlotIdx<DomainTag> dom, UserPtr item, Status st, BatchCursor& bc,
+                         usize out_off = 0, u64 out_val = 0, usize out_len = 0) noexcept {
+    if (st == Status::Ok) {
+      ++bc.succeeded;
+      if (out_len != 0) {
+        qstd::Array<u8, 8> ob{};
+        write_u64_le(qstd::Span<u8>(ob), 0, out_val);
+        auto optr = item.checked_add(out_off);
+        if (!optr || !hw.write_user(dom, *optr, qstd::Span<const u8>(ob.data(), out_len))) return false;
+      }
+    }
+    note_status(st);
+    qstd::Array<u8, 4> sb{};
+    write_u32_le(qstd::Span<u8>(sb), 0, static_cast<u32>(st));
+    return hw.write_user(dom, item, qstd::Span<const u8>(sb.data(), sb.size())).has_value();
+  }
+
   /// Flush-completion predicate for `FrameTable::dec_*`: only a `Done` epoch lets a frame
   /// with a recorded `pending_flush` go straight back to the free list.
   template <HwDevice H>
