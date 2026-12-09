@@ -41,10 +41,31 @@ static_assert(offsetof(WxProbeTrap, code) == 24);
 static_assert(offsetof(WxProbeTrap, addr) == 32);
 static_assert(offsetof(WxProbeTrap, err) == 40);
 
-constexpr usize kMaxDomains = 4;
-constexpr usize kMaxThreads = 8;
-constexpr usize kMaxFrames = 64;
-constexpr usize kMaxPtPages = 48;
+#ifndef QUARK_GIT_COMMIT
+#define QUARK_GIT_COMMIT "unknown"
+#endif
+#ifndef QUARK_OPT_PROFILE
+#define QUARK_OPT_PROFILE "size"
+#endif
+
+static_assert(HardeningKnobs::is_hardened(),
+              "bench-no-* hardening knobs must stay off in the arm64 image");
+
+// Capacity profile "bench-1" (crossbench arm64 EL0 contract, section 2).
+constexpr usize kMaxDomains = 16;
+constexpr usize kMaxThreads = 64;
+constexpr usize kMaxMemories = 64;
+constexpr usize kMaxPageChunks = 128;   // 512 frames / 16 entries per chunk, plus one per memory
+constexpr usize kMaxRegions = 32;
+constexpr usize kMaxMappings = 128;
+constexpr usize kCapSlotsPerDomain = 512;
+constexpr usize kMaxCapChunks = kMaxDomains * (kCapSlotsPerDomain / kCapChunkSlots);
+constexpr usize kMaxCapDirs = kMaxDomains * 3u;  // radix root + 2 leaves for 17..256 chunks
+constexpr usize kMaxEndpoints = 32;
+constexpr usize kMaxSignals = 32;
+constexpr usize kMaxScheds = 16;
+constexpr usize kMaxFrames = 512;
+constexpr usize kMaxPtPages = 160;  // per domain: L1 + L2 + L3s, with room for sparse layouts
 constexpr u64 kPageSize = 4096ull;
 constexpr u64 kArm64VaLimit = 1ull << 39u;  // Matches TCR_EL1.T0SZ = 25 in boot.S
 // EL0t (0x0) with FIQ masked (bit 6) and IRQ unmasked (bit 7 = 0)
@@ -202,8 +223,10 @@ FaultInfo decode_el0_sync_fault(u64 esr, u64 far, u64 pc) noexcept {
 }
 
 // Static .bss backing for kernel arenas
-constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, 24, 24, 16, 32, 16,
-                                             kMaxDomains, kMaxFrames>
+constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, kMaxMemories,
+                                             kMaxPageChunks, kMaxRegions, kMaxMappings,
+                                             kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints,
+                                             kMaxSignals, kMaxScheds>
     g_arenas{};
 
 // Real 4 KiB-aligned physical RAM pool for FrameTable frames, page tables & bootstrap scratch
@@ -642,6 +665,11 @@ struct Arm64Hw {
   }
   void notify(CpuId) noexcept {}
   void debug_mark(u64 a, u64 b) noexcept {
+    arch_console_write("QMARK ");
+    write_hex16(a);
+    arch_console_write(" ");
+    write_hex16(b);
+    arch_console_write("\n");
     record_smoke_mark(mark_mask, "QUARK-ARM64 EL0", a, b);
   }
 };
@@ -813,28 +841,62 @@ extern "C" [[noreturn]] void arm64_el1_panic(uint64_t esr, uint64_t elr, uint64_
   write_hex64(elr);
   arch_console_write(" FAR=");
   write_hex64(far);
-  arch_console_write("\n");
+  arch_console_write("\nQBENCH FAIL el1 exception\n");
   arch_poweroff(2);
 }
+
+namespace {
+
+// Kernel-side failure: the legacy line (CTest FAIL regex) plus the crossbench `QBENCH FAIL`.
+[[noreturn]] void boot_fail(const char* legacy_line, const char* reason, u8 code) noexcept {
+  arch_console_write(legacy_line);
+  arch_console_write("QBENCH FAIL ");
+  arch_console_write(reason);
+  arch_console_write("\n");
+  arch_poweroff(code);
+}
+
+void print_qbench_banner() noexcept {
+  arch_console_write("QBENCH KERNEL cpp COMMIT " QUARK_GIT_COMMIT " OPT " QUARK_OPT_PROFILE
+                     " FRAMES ");
+  write_dec(kMaxFrames);
+  arch_console_write(" CNTFRQ ");
+  write_dec(arm64_cntfrq());
+  arch_console_write("\nQBENCH CAPACITY DOMAINS ");
+  write_dec(kMaxDomains);
+  arch_console_write(" THREADS ");
+  write_dec(kMaxThreads);
+  arch_console_write(" MEMORIES ");
+  write_dec(kMaxMemories);
+  arch_console_write(" MAPPINGS ");
+  write_dec(kMaxMappings);
+  arch_console_write(" ENDPOINTS ");
+  write_dec(kMaxEndpoints);
+  arch_console_write(" SIGNALS ");
+  write_dec(kMaxSignals);
+  arch_console_write(" CAPSLOTS ");
+  write_dec(kCapSlotsPerDomain);
+  arch_console_write("\n");
+}
+
+}  // namespace
 
 extern "C" [[noreturn]] void kmain(void) {
   BareMetalConsole console{};
   arm64_install_vectors();
   if (!init_and_verify_kernel_wx()) {
-    console.console_write("QUARK-ARM64 KERNEL W^X FAIL\n");
-    console.poweroff(2);
+    boot_fail("QUARK-ARM64 KERNEL W^X FAIL\n", "kernel w^x", 2);
   }
   console.console_write("QUARK-ARM64 KERNEL W^X OK\n");
   if (!run_kernel_wx_probes()) {
-    console.console_write("QUARK-ARM64 KERNEL W^X PROBE FAIL\n");
-    console.poweroff(2);
+    boot_fail("QUARK-ARM64 KERNEL W^X PROBE FAIL\n", "kernel w^x probe", 2);
   }
   console.console_write("QUARK-ARM64 KERNEL W^X PROBE OK\n");
   arm64_timer_disable();
   if (!gic_init()) {
-    console.console_write("QUARK-ARM64 GIC INIT FAIL\n");
-    console.poweroff(2);
+    boot_fail("QUARK-ARM64 GIC INIT FAIL\n", "gic init", 2);
   }
+  print_qbench_banner();
 
   BootConfig cfg{};
   cfg.user_va_limit = kArm64VaLimit;
@@ -845,30 +907,37 @@ extern "C" [[noreturn]] void kmain(void) {
     if (!map_init_image_tracked(k, g_hw, cfg, booted->handles,
                                 arm64_user_smoke_start, arm64_user_smoke_end) ||
         !k.check_invariants().has_value()) {
-      console.console_write("QUARK-ARM64 EL0 FAIL (init map)\n");
-      console.poweroff(1);
+      boot_fail("QUARK-ARM64 EL0 FAIL (init map)\n", "init map", 1);
     }
 
     // Real EL0 execution loop with per-thread completion_pending tracking
     Exit cur_exit = ExitRun{booted->handles.root_thread};
     for (;;) {
       if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
+        const bool invariants_ok = k.check_invariants().has_value();
+#ifdef QUARK_CUSTOM_USER_BLOB
+        // A crossbench blob: the halt code and invariants are the whole verdict.
+        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
+#else
+        // The built-in smoke program: it must also have hit every mark and both timer paths.
         if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
-            g_hw.el0_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u &&
-            k.check_invariants().has_value()) {
+            g_hw.el0_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
           console.console_write("QUARK-ARM64 EL0 OK\n");
           rc = boot_smoke(console);
         } else {
           console.console_write("QUARK-ARM64 EL0 FAIL (halt code=");
           write_hex64(halt->code);
-          console.console_write(")\n");
+          console.console_write(")\nQBENCH FAIL smoke verdict\n");
         }
+#endif
+        console.console_write("QBENCH EXIT ");
+        write_hex16(halt->code);
+        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
         break;
       }
       if (cur_exit.holds<ExitIdle>()) {
         if (!g_hw.timer_armed) {
-          console.console_write("QUARK-ARM64 EL0 FAIL (idle no timer)\n");
-          break;
+          boot_fail("QUARK-ARM64 EL0 FAIL (idle no timer)\n", "idle with no timer armed", 1);
         }
         for (;;) {
           arm64_wfi();
@@ -889,20 +958,17 @@ extern "C" [[noreturn]] void kmain(void) {
 
       const auto* run = cur_exit.get_if<ExitRun>();
       if (run == nullptr) {
-        console.console_write("QUARK-ARM64 EL0 FAIL (exit)\n");
-        break;
+        boot_fail("QUARK-ARM64 EL0 FAIL (exit)\n", "unexpected exit", 1);
       }
 
       const SlotIdx<ThreadTag> tidx = run->thread.idx;
       const auto* trec = k.arenas().threads.get_idx(tidx);
       if (trec == nullptr) {
-        console.console_write("QUARK-ARM64 EL0 FAIL (thread)\n");
-        break;
+        boot_fail("QUARK-ARM64 EL0 FAIL (thread)\n", "no thread record", 1);
       }
       auto ttbr0 = g_hw.ttbr0_for(trec->domain.idx);
       if (!ttbr0) {
-        console.console_write("QUARK-ARM64 EL0 FAIL (no ttbr0)\n");
-        break;
+        boot_fail("QUARK-ARM64 EL0 FAIL (no ttbr0)\n", "no ttbr0", 1);
       }
       Arm64TrapFrame* tf = &g_hw.trap_frames[tidx.index()];
 
@@ -917,8 +983,7 @@ extern "C" [[noreturn]] void kmain(void) {
       }
 
       if (arm64_kernel_ttbr0 == 0u) {
-        console.console_write("QUARK-ARM64 EL0 FAIL (kernel ttbr0 unset)\n");
-        break;
+        boot_fail("QUARK-ARM64 EL0 FAIL (kernel ttbr0 unset)\n", "kernel ttbr0 unset", 1);
       }
       Arm64TrapResult tr{};
       arm64_enter_el0(tf, *ttbr0, &tr);
@@ -965,7 +1030,7 @@ extern "C" [[noreturn]] void kmain(void) {
       cur_exit = k.entry(g_hw, CpuId::boot(), ev);
     }
   } else {
-    console.console_write("QUARK-ARM64 EL0 FAIL (boot)\n");
+    boot_fail("QUARK-ARM64 EL0 FAIL (boot)\n", "kernel boot", 1);
   }
   console.poweroff(rc);
   for (;;) {
