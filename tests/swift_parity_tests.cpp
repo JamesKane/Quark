@@ -2243,4 +2243,226 @@ QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_s
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// HwAndAddrTests (DMA) and IoFaultsTests. `boot_hold` stands in for Swift's
+// `m.boot.bootLeaseHold` (C++ boot hands out the lease's manage handle only, Q7).
+// ---------------------------------------------------------------------------
+namespace {
+u64 boot_hold(Booted& b) {
+  const u16 mask = (LeaseRights::all().without(LeaseRight::Manage)).bits;
+  auto g = b.sys(syscall::kLeaseGrant, {b.h.root_lease.raw(), mask, 0, 0, 0, 0});
+  QEXPECT(g.has_value() && g->comp.status == Status::Ok);
+  return g ? g->comp.r0 : 0u;
+}
+u32 free_frames(Booted& b) { return b.k->arenas().frames.free_count(); }
+usize iommu_count(Booted& b, u32 ctx) {
+  auto it = b.hw.iommu_maps.find(ctx);
+  return it == b.hw.iommu_maps.end() ? 0u : it->second.size();
+}
+Status close_h(Booted& b, u64 h) {
+  put(b, kScratchVa, Span<const u8>(close_item(h)));
+  auto r = b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  return (r && r->comp.r0 == 1u) ? Status::Ok : Status::Invalid;
+}
+struct Loaned { u64 stream; u64 mem; u64 loan; u32 free; };
+Loaned loaned_stream(Booted& b) {
+  map_scratch(b);
+  const u64 hold = boot_hold(b);
+  const u64 stream = b.sys(syscall::kHwMint, {hold, 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  auto at = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 0u});
+  QEXPECT(at.has_value() && at->comp.status == Status::Ok);
+  return Loaned{stream, mem, at ? at->comp.r0 : 0u, free_frames(b)};
+}
+}  // namespace
+
+QTEST(dma_attach_detach_and_fail_closed_quarantine) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 clone = b.sys(syscall::kMemCloneCow, {mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
+  const u32 before = free_frames(b);
+  auto at = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 1u});
+  QREQUIRE(at.has_value() && at->comp.status == Status::Ok);
+  // Swift attach breaks CoW on the shared pages (2 new frames). C++ clones copy eagerly until
+  // ledger item D (real CoW), so the attach takes no frames here. Flip this when D lands.
+  constexpr bool kRealCow = false;
+  if constexpr (kRealCow) QEXPECT(free_frames(b) == before - 2u);
+  else QEXPECT(free_frames(b) == before);
+  QEXPECT(iommu_count(b, 0u) == 2u);
+  QEXPECT(close_h(b, at->comp.r0) == Status::Ok);
+  QEXPECT(iommu_count(b, 0u) == 0u);
+  const u32 quarantined = free_frames(b);
+  (void)close_h(b, mem);
+  QEXPECT(free_frames(b) == quarantined);  // pinned until the quarantine is released
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {stream, clone, 0u, 0x200u, 1u, 0u})) == Status::Quarantined);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(free_frames(b) == quarantined + 2u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(dma_detach_keeps_pins_until_invalidation_drains) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {l.mem, 0, 0, 0, 0, 0})) == Status::Ok);
+  b.hw.pending_io_sync = true;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(iommu_count(b, 0u) == 0u);
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(b.k->check_invariants().has_value());
+  b.hw.pending_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(free_frames(b) == l.free + 2u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(quarantine_release_waits_for_invalidation_drain) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  b.hw.pending_io_sync = true;
+  QEXPECT(close_h(b, l.loan) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {l.stream, 1u, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(b.k->check_invariants().has_value());
+  b.hw.pending_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {l.stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(loaned_pages_are_never_shared_with_clone) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  const u64 clone = b.sys(syscall::kMemCloneCow, {l.mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(free_frames(b) == l.free - 2u);
+  for (u64 h : {clone, l.mem}) QEXPECT(status_of(b.sys(syscall::kCapDestroy, {h, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(free_frames(b) == l.free + 2u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// DM3 (outcomes checked against the Swift kernel): attach needs the memory's Read right, Write
+// for a writable access, and an IOVA range clear of every loan on the stream in any state.
+QTEST(dma_attach_rights_and_overlap_with_a_detaching_loan) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  const u64 ro = b.sys(syscall::kMemCreate, {1u, static_cast<u64>(PageProt::ReadOnly), 0, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {l.stream, ro, 0u, 0x300u, 1u, 1u})) == Status::NoRights);
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {l.stream, ro, 0u, 0x300u, 1u, 0u})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kCapAttenuate,  // in place
+                          {l.mem, (MemoryRights(MemoryRight::Dma) | MemoryRights(MemoryRight::Write)).bits, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {l.stream, l.mem, 0u, 0x400u, 1u, 0u})) == Status::NoRights);
+  // A loan whose detach is still pending keeps its IOVA range.
+  b.hw.pending_io_sync = true;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Busy);
+  const u64 m2 = b.sys(syscall::kMemCreate, {2u, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {l.stream, m2, 0u, 0x101u, 1u, 0u})) == Status::Conflict);
+  b.hw.pending_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {l.stream, m2, 0u, 0x101u, 1u, 0u})) == Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// The per-entry sweep never finishes a polled detach, even while it is walking other loans (here
+// a closed loan, which counts as draining).
+QTEST(the_sweep_leaves_a_polled_detach_to_its_caller) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  const u64 m2 = b.sys(syscall::kMemCreate, {1u, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  auto other = b.sys(syscall::kDmaAttach, {l.stream, m2, 0u, 0x200u, 1u, 0u});
+  QREQUIRE(other.has_value() && other->comp.status == Status::Ok);
+  b.hw.pending_io_sync = true;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(close_h(b, other->comp.r0) == Status::Ok);
+  b.hw.pending_io_sync = false;
+  QREQUIRE(status_of(b.sys(syscall::kTimeNow, {})) == Status::Ok);
+  QEXPECT(b.k->arenas().loans.live_count() == 2u);
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {l.loan, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->arenas().loans.live_count() == 1u);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {l.stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->arenas().loans.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+namespace {
+struct IoRig { u64 stream; u64 waitset; SlotIdx<DeviceCtxTag> ctx; };
+IoRig make_io_rig(Booted& b) {
+  map_scratch(b);
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x1000'0000ull;
+  sw.mmio_len[0] = 0x4000u;
+  sw.rid_lo = 0x0100u; sw.rid_hi = 0x0100u;
+  sw.bus_lo = 1u; sw.bus_hi = 1u;
+  sw.msi_budget = 4u;
+  sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus;
+  sw.object_quota = 16u;
+  put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+  const u64 manage = b.sys(syscall::kLeaseMint, {boot_hold(b), kScratchVa, 0, 0, 0, 0})->comp.r0;
+  const u64 hold = b.sys(syscall::kLeaseGrant, {manage, LeaseRights(LeaseRight::Dma).bits, 0, 0, 0, 0})->comp.r0;
+  const u64 stream = b.sys(syscall::kHwMint, {hold, 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 ws = b.sys(syscall::kWaitSetCreate, {})->comp.r0;
+  WatchItem w{};
+  w.source = stream; w.key = 77u; w.mask = EventBits::stream_fault().raw;
+  put(b, kScratchVa, Span<const u8>(w.to_bytes()));
+  QEXPECT(b.sys(syscall::kWaitSetWatch, {ws, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  SlotIdx<DeviceCtxTag> ctx = *SlotIdx<DeviceCtxTag>::from_raw(0);
+  for (u32 i = 0; i < b.k->arenas().streams.capacity(); ++i) {
+    if (const auto* s = b.k->arenas().streams.get_idx(*SlotIdx<StreamTag>::from_raw(i))) { ctx = s->device_ctx; break; }
+  }
+  return IoRig{stream, ws, ctx};
+}
+Completion squery(Booted& b, u64 s, u64 sel) {
+  auto r = b.sys(syscall::kStreamQuery, {s, sel, 0, 0, 0, 0});
+  return r ? r->comp : Completion{Status::Invalid, 0, 0, 0};
+}
+}  // namespace
+
+QTEST(io_fault_is_counted_reported_and_signalled) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const IoRig r = make_io_rig(b);
+  b.hw.io_faults.push_back(IoFault{r.ctx, Iova{0xDEAD'0000ull}, Direction::Write, 7u});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
+  const Completion f1 = squery(b, r.stream, 0);
+  QEXPECT(f1.r0 == 1u && f1.r1 == 0xDEAD'0000ull && f1.r2 == (u64{1} << 32));
+  QEXPECT(squery(b, r.stream, 1).r0 == 7u);
+  auto wv = b.sys(syscall::kWaitSetWait, {r.waitset, kScratchVa, 8u, 0u, 0, 0});
+  QREQUIRE(wv.has_value() && wv->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> raw{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa), raw).has_value());
+  const EventRecord ev = EventRecord::from_bytes(raw);
+  QEXPECT(ev.key == 77u && ev.bits == EventBits::stream_fault().raw);
+  b.hw.io_faults.push_back(IoFault{r.ctx, Iova{0x1000u}, Direction::Read, 9u});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
+  const Completion f2 = squery(b, r.stream, 0);
+  QEXPECT(f2.r0 == 2u && f2.r1 == 0x1000u && f2.r2 == 0u);
+}
+
+QTEST(io_fault_burst_taken_a_bounded_amount_at_a_time) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const IoRig r = make_io_rig(b);
+  for (u64 i = 0; i < 10u; ++i) b.hw.io_faults.push_back(IoFault{r.ctx, Iova{0x1000u * (i + 1u)}, Direction::Read, 1u});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
+  QEXPECT(squery(b, r.stream, 0).r0 == 4u);  // workK
+  QEXPECT(b.hw.notified > 0u);
+  while (!b.hw.io_faults.empty()) (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
+  const Completion f = squery(b, r.stream, 0);
+  QEXPECT(f.r0 == 10u && f.r1 == 0x1000u * 10u);
+}
+
+QTEST(io_fault_for_unknown_context_is_dropped) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const IoRig r = make_io_rig(b);
+  b.hw.io_faults.push_back(IoFault{*SlotIdx<DeviceCtxTag>::from_raw(40), Iova{0x5000u}, Direction::Write, 3u});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
+  QEXPECT(squery(b, r.stream, 0).r0 == 0u);
+}
+
 QTEST_MAIN("swift_parity")

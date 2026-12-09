@@ -25,9 +25,9 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | D | Memory | Real copy-on-write: frame sharing, CoW write-fault break, loaned pages copied, source write-protect + flush, `DMA_ATTACH` breaks CoW | L | todo |
 | E | Memory | K-bounded step machines (`startMemCloneOp`, `startMemBreakOp`, `startRegionInstallOp`): library API only, no syscall uses them in Swift | M | todo |
 | L1 | Hardware | Six-state lease lifecycle with ordered resumable sever steps and `hardwareStalled` fail-closed; timer-driven quiesce/sever | L | todo |
-| L2 | Hardware | `LEASE_QUERY` / `STREAM_QUERY` result layouts | S | todo |
+| L2 | Hardware | `LEASE_QUERY` / `STREAM_QUERY` result layouts | S | STREAM_QUERY done (with L4); LEASE_QUERY 1-7 done; selector 0 and 5 wait on L1/LX5 |
 | L3 | Hardware | Hardware object charging to lease quota only; `LEASE_MINT` charges parent `quota+1`, not the domain | S | todo |
-| L4 | Hardware | IOMMU fault entry: at most 4 faults per entry, direction recorded, all matching streams, `hw.notify` to continue | S-M | todo |
+| L4 | Hardware | IOMMU fault entry: at most 4 faults per entry, direction recorded, all matching streams, `hw.notify` to continue | S-M | done (`swift_parity::io_fault_*` (3), `hw_caps::dma_attach_detach_and_io_fault_quarantine`; mutation-checked) |
 | G | Tooling | BFS model checker over cloneable, hashable kernel states | M-L | todo |
 | H | Tooling | HW-agreement check: core translation views vs SimHw page tables | M | done (`sim::hw_disagreement`; checked after every syscall in `swift_parity` and `hw_caps`) |
 | I | Tooling | `quark_bench` with a counting HW wrapper, JSON percentiles | M | todo |
@@ -72,15 +72,15 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | PA2 | Parts | `PART_CLAIM` creates a child lease (rid, msi, quota 8), consumes the Part handle, returns the lease handle, FunctionMode decode, lease policy check (`LeaseOps.swift:1343-1408`) | L | todo |
 | PA3 | Parts | `PART_REVOKE`: MintPart right, first match, ends the child lease, OK or `INVALID` (`LeaseOps.swift:1411-1434`) | M | todo |
 | HO1 | HW_OP | Trap read/write: config space checks the bus range (`INVALID`); ports require rid 0, start port only; Firmware `UNSUPPORTED` (`LeaseOps.swift:1126-1163`) | S | done except Firmware traps (no C++ trap class); config reads bounded to 4 KiB and ports checked over the whole width (kept deviations, awaiting your decision) (`hw_caps::hw_window_mmio_and_traps`, `hw_bugs_regression_and_pending_io_sync`) |
-| DM1 | DMA | `DMA_DETACH` is polled: `BUSY` while the IOTLB sync is pending (handle kept); a failed sync quarantines, revokes and returns `BUSY` (`LeaseOps.swift:1577-1615`) | M | todo |
-| DM2 | DMA | Closing a loan handle without detaching fails closed: quarantines the stream (`LeaseOps.swift:1618-1651`) | M | todo |
-| DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | todo |
+| DM1 | DMA | `DMA_DETACH` is polled: `BUSY` while the IOTLB sync is pending (handle kept); a failed sync quarantines, revokes and returns `BUSY` (`LeaseOps.swift:1577-1615`) | M | done (`swift_parity::dma_detach_keeps_pins_until_invalidation_drains`, `hw_caps::release_quarantine_retry_outcomes`; mutation-checked). `io_block` on failure kept (deviation, awaiting your decision) |
+| DM2 | DMA | Closing a loan handle without detaching fails closed: quarantines the stream (`LeaseOps.swift:1618-1651`) | M | done (`swift_parity::dma_attach_detach_and_fail_closed_quarantine`, `quarantine_release_waits_for_invalidation_drain`, `hw_caps::dma_attach_detach_and_io_fault_quarantine`; mutation-checked). Release of a failed loan needs a fresh flush (deviation, awaiting your decision) |
+| DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | done except the busy stream (Swift never sets `busy`) (`swift_parity::dma_attach_rights_and_overlap_with_a_detaching_loan`; checked against the Swift kernel). The `max_prot` rule is implemented but unreachable from memory handles today: a read-only memory lacks `Write`. Missing frame → `NO_MEMORY` |
 | LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | again and +4 done (`hw_caps::interrupt_lines_entry_line_and_ack`); `LEASE_ENDING` while draining waits on the lease phases (L3) |
 | EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | todo |
 | LX1 | Leases | `OUT_OF_RANGE` → `INVALID` wherever Swift rejects with `invalidRange` (LEASE_MINT containment, HW_MINT, PART_MINT, trap ops, LEASE_QUERY) (`swift-lease-spec.md` §2.1, §4, §5, §8) | S | partly: HW_MINT, trap ops and LEASE_QUERY done; LEASE_MINT and PART_MINT come with LX5 and PA |
 | LX2 | HW_MINT | Stream: `UNSUPPORTED` before the rid check, `functionControl(.decodeAndMaster)`, r1 = iovaBits, r2 = granule; port trap r1 = 1; MSI r1 = r2 = 0; budget after validity (§4) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
 | LX3 | Traps | Config traps scoped by bus range: mint needs `spec.bus`, TRAP_QUERY returns the bus range, reads check `rid.bus` (§4.5, §5.2, §7.3) | S | done (`hw_caps::hw_window_mmio_and_traps`, mutation-checked) |
-| LX4 | HW_MINT | C++-only `CONFLICT` checks (MSI (rid, index), wire, stream rid, part rid) and the MSI index bound: keep only if an escape test justifies them (§4, §8.1) | S | done: HW_MINT conflict checks and the MSI index bound removed (all backend routing is a stub, so no escape test exists; `hw_caps::cross_lease_same_msi_is_allowed`); the part-RID conflict is left for PA |
+| LX4 | HW_MINT | C++-only `CONFLICT` checks (MSI (rid, index), wire, stream rid, part rid) and the MSI index bound: keep only if an escape test justifies them (§4, §8.1) | S | done: the MSI and wire conflict checks and the MSI index bound are removed (every backend's routing is a stub, so no escape test exists; `hw_caps::cross_lease_same_msi_is_allowed`). Stream RIDs follow Swift: one device context per stream, no uniqueness check. The part-RID conflict is left for PA |
 | LX5 | Leases | LEASE_MINT: returns `copy\|manage\|watch`, `grantable` from the parent handle, parent must be held, quota `+1`, `len == 0 && base != 0` rejected, overlap before budgets; `LEASE_QUERY` 5 answers `(holder, manager, 0)` (§2.1) | M | todo |
 | LX6 | Teardown | A dying domain's leases end only through handle close; reaping does not wait on leases or streams (§11) | M | todo |
 | LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
@@ -98,8 +98,8 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | done (`swift_parity`) |
 | HwAgreementTests (5) | | done (`swift_parity`) |
-| HwAndAddrTests (6) | | todo (D, L1) |
-| IoFaultsTests (3) | | todo (L4) |
+| HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | partial: four DMA tests ported and passing (one assertion gated on D, real CoW); `leaseTreeContainmentAndOrderedSever` and `leaseHardwareStalledFailClosed` wait on L1 |
+| IoFaultsTests (3) | `swift_parity::io_fault_*` | done (`boot_hold` stands in for `bootLeaseHold` until Q7) |
 | IpcValidationTests (4) | | done (`swift_parity`: three ports; the lease-handle-count case waits on Q7) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
 | ModelCheckTests (2) | | todo (G) |
@@ -123,6 +123,9 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | Full rollback on cap-insert/reserve failure (DOMAIN_CREATE, ENDPOINT/SIGNAL/WAITSET_CREATE, IPC_CALL, REGION_MAP window/hw map, DMA_ATTACH io_map) | Leaks the object and its charge | Swift bug; leaking quota is not behaviour worth matching |
 | `ADDR_WAIT` owner replacement detaches PI from the displaced owner | Leaves the old owner boosted | Swift bug (stale boost) |
 | DenyAndKill teardown runs after dispatch | Inline before the error returns | Same status to the caller; deferral keeps teardown out of handler bodies |
+| DM2: releasing a `Quarantined` loan (failed invalidation) needs a fresh invalidation, issued at or after the stream's latest unmap, to complete first (`hw_caps::release_quarantine_retry_outcomes`, `release_quarantine_does_not_reuse_stale_flush_after_detach`) | `releaseQuarantinedLoans` frees it at once (checked: detach with a failing sync, then release with the sync still failing, frees both frames) | Swift bug: the device may still translate the IOVAs through a stale IOTLB entry and write into frames that are being reused. Awaiting your decision |
+| DM1: a failed invalidation also blocks the device context (`io_block`); the release rebinds it | Leaves the context translating | Fail-closed while the IOTLB state is unknown; no Swift test observes `iommuBlocked`. Awaiting your decision |
+| HO1: a config trap access must stay inside the function's 4 KiB config space; a port access must fit in the trap's range for its whole width | Checks only the bus, and only the start port | Past either limit the access reaches hardware outside the lease. Awaiting your decision |
 | Per-entry draining-frame/loan sweeps and TLB-flush-epoch frame quarantine | Frames return to the free list immediately | C++ hardening (commits `d69333c`, `701e2ef`); no Swift test pins reuse-before-flush |
 | Untagged traps raise a `ForeignTrap` fault into the kernel; arm64 maps an x16 above 32 bits to UNSUPPORTED | HAL prints and powers off; arm64 truncates x16 | C++ follows the ABI spec (`7e4c3e4`) |
 | `FAULT_RESOLVE(EmulateReturn)` writes return registers | Treated as Resume | C++ follows the ABI spec (`cca3177`) |

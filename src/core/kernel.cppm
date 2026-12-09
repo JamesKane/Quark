@@ -73,7 +73,7 @@ class Kernel : protected KernelInvariantsBase {
               }
             },
             [&](const EntryLine& l) noexcept { handle_line_entry(hw, l.line); },
-            [&](const EntryIoFault&) noexcept { handle_io_fault_entry(hw); },
+            [&](const EntryIoFault&) noexcept { handle_io_fault_entry(hw, cpu); },
         },
         event);
 

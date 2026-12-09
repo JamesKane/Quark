@@ -75,7 +75,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       if (stream == nullptr) continue;
       for (u32 p = 0; p < loan->pages.raw(); ++p) {
         IoTranslation t{stream->device_ctx, IoPage{loan->iova_page.raw + p}, qstd::nullopt, loan->access,
-                        !loan->pending_sync.has_value() && !loan->sync_failed};
+                        loan->state == LoanState::Active};
         if (auto f = mem_get_frame(loan->memory, loan->mem_page.raw + p)) t.frame = arenas_.frames.phys_of(*f);
         body(t);
       }
@@ -773,11 +773,16 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         if (!arenas_.memories.get_idx(ln->memory) || !arenas_.domains.names(ln->owner)) {
           return qstd::Unexpected{InvariantError::DmaLoanMismatch};
         }
-        if (ln->pending_sync.has_value() && ln->sync_failed) {
+        // The state agrees with the token and failure fields.
+        const bool want_token = ln->state == LoanState::Detaching ||
+                                ln->state == LoanState::Quarantining ||
+                                ln->state == LoanState::Draining;
+        if (ln->pending_sync.has_value() != want_token ||
+            ln->sync_failed != (ln->state == LoanState::Quarantined)) {
           return qstd::Unexpected{InvariantError::DmaLoanMismatch};
         }
-        if (ln->pending_sync.has_value()) ++actual_draining_loans;
-        if (ln->sync_failed) ++actual_failed_loans;
+        if (ln->state == LoanState::Quarantining || ln->state == LoanState::Draining) ++actual_draining_loans;
+        if (ln->state == LoanState::Quarantined) ++actual_failed_loans;
       }
     }
     if (actual_draining_loans != draining_loans_ || actual_failed_loans != failed_loans_) {

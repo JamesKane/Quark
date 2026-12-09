@@ -804,7 +804,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     } else if (const auto* fc = cap.get_if<FaultCap>()) {
       close_fault_token(hw, fc->id);
     } else if (const auto* lnc = cap.get_if<LoanCap>()) {
-      if (arenas_.loans.names(lnc->id)) detach_dma_loan(hw, lnc->id.idx);
+      if (arenas_.loans.names(lnc->id)) close_loan_token(hw, lnc->id.idx);
     } else if (const auto* pc = cap.get_if<PartCap>()) {
       if (arenas_.parts.names(pc->id)) destroy_part(hw, pc->id.idx);
     } else if (const auto* lc = cap.get_if<LeaseCap>()) {

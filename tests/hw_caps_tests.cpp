@@ -77,6 +77,16 @@ Optional<u64> grant_full_holder(Kernel& k, SimHw& hw, u64 mgr_lease_h) {
   return lg->comp.r0;
 }
 
+// Close one handle through CAP_CLOSE (a loan closed this way, without a detach, fails closed).
+bool close_handle(Kernel& k, SimHw& hw, u64 h) {
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  Array<u8, CloseItem::kSize> cl{};
+  write_u64_le(Span<u8>(cl), 0x08, h);
+  if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), cl).has_value()) return false;
+  auto r = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  return r.has_value() && r->comp.status == Status::Ok && r->comp.r0 == 1u;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -404,7 +414,7 @@ QTEST(dma_attach_detach_and_io_fault_quarantine) {
   QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})
                ->comp.status == Status::Ok);
 
-  // Inject IoFault + EntryIoFault -> quarantines stream & wakes WaitSet!
+  // An IOMMU fault is recorded and signalled; it does not quarantine the stream (Swift).
   hw.io_faults.push_back(IoFault{
       *SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
   (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
@@ -412,25 +422,30 @@ QTEST(dma_attach_detach_and_io_fault_quarantine) {
 
   auto sq0 = invoke_syscall(k, hw, syscall::kStreamQuery, {stream_h, 0u, 0, 0, 0, 0});
   QREQUIRE(sq0.has_value() && sq0->comp.status == Status::Ok);
-  QEXPECT(sq0->comp.r0 == 1u && sq0->comp.r1 == 1u && sq0->comp.r2 == 1u);
+  QEXPECT(sq0->comp.r0 == 1u && sq0->comp.r1 == 0xDEAD'0000ull && sq0->comp.r2 == (1u | (u64{1} << 32)));
 
   auto sq1 = invoke_syscall(k, hw, syscall::kStreamQuery, {stream_h, 1u, 0, 0, 0, 0});
-  QEXPECT(sq1->comp.r0 == 0x13u && sq1->comp.r1 == 0xDEAD'0000ull);
+  QEXPECT(sq1->comp.r0 == 0x13u && sq1->comp.r1 == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kStreamQuery, {stream_h, 2u, 0, 0, 0, 0})->comp.status == Status::Ok);
 
   auto wv = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, kScratchVa2, 4u, kDeadlinePoll, 0, 0});
   QREQUIRE(wv.has_value() && wv->comp.status == Status::Ok && wv->comp.r0 == 1u);
 
-  // New DmaAttach while quarantined must fail with Quarantined!
+  // Closing the loan without a detach unmaps it and quarantines the stream: a new attach fails
+  // with QUARANTINED until HW_OP(ReleaseQuarantine) frees the loan.
+  QREQUIRE(close_handle(k, hw, loan_h));
+  QEXPECT(hw.iommu_maps[0u].empty());
+  QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(invoke_syscall(k, hw, syscall::kDmaAttach,
                          {stream_h, mem_h, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
               ->comp.status == Status::Quarantined);
-
-  // Release quarantine (HwOp op=1) -> quarantined == 0, then DmaDetach unmaps IOVA!
   QREQUIRE(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})
                ->comp.status == Status::Ok);
-  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan_h, 0, 0, 0, 0, 0})
-               ->comp.status == Status::Ok);
-  QEXPECT(hw.iommu_maps[0u].empty());
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaAttach,
+                         {stream_h, mem_h, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+              ->comp.status == Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -716,17 +731,21 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   QEXPECT(k.arenas().memories.live_count() == mems_with_dma);
   QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma);
 
-  // Detach while IOMMU invalidate is Pending -> memory & frame MUST STILL be pinned!
+  // Detach while IOMMU invalidate is Pending -> BUSY, memory & frame MUST STILL be pinned!
   hw.pending_io_sync = true;
   QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan->comp.r0, 0, 0, 0, 0, 0})
-               ->comp.status == Status::Ok);
+               ->comp.status == Status::Busy);
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(k.arenas().memories.live_count() == mems_with_dma);
   QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma);
-
-  // Complete IOMMU invalidate -> next kernel entry sweeps draining loan, freeing memory & frame!
+  // Another entry does not finish a polled detach (Swift: only the caller's poll does).
   hw.pending_io_sync = false;
   QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+
+  // Poll again once the invalidation completes -> memory & frame freed!
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan->comp.r0, 0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
   QEXPECT(k.arenas().loans.live_count() == 0u);
   QEXPECT(k.arenas().memories.live_count() == mems_with_dma - 1u);
   QEXPECT(k.arenas().frames.free_count() == free_frames_with_dma + 1u);
@@ -746,10 +765,14 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   QREQUIRE(loan2_nodetach.has_value() && loan2_nodetach->comp.status == Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kDmaDetach, {loan2->comp.r0, 0, 0, 0, 0, 0})
               ->comp.status == Status::NoRights);
-  // Closing loan2 with fail_io_sync=true keeps loan & frame pinned and blocks/quarantines stream!
+  // Closing loan2 without a detach (fail_io_sync=true) keeps loan & frame pinned and quarantines
+  // the stream. The failure surfaces at the release, which then blocks the device (C++ deviation).
   const u32 free_before_fail = k.arenas().frames.free_count();
   hw.fail_io_sync = true;
   QREQUIRE(close_one(loan2->comp.r0));
+  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().frames.free_count() == free_before_fail);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(k.arenas().frames.free_count() == free_before_fail);
   QEXPECT(hw.iommu_blocked[0u] == true);
@@ -1194,25 +1217,28 @@ QTEST(release_quarantine_retry_outcomes) {
       {stream_h, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
   QREQUIRE(loan1.has_value() && loan1->comp.status == Status::Ok);
   hw.fail_io_sync = true;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan1->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  // Swift: a failed invalidation quarantines the loan and stream and answers BUSY.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan1->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaDetach, {loan1->comp.r0, 0, 0, 0, 0, 0})->comp.status != Status::Ok);
 
-  // Outcome 1: still failed -> Busy
+  // Outcome 1 (C++ deviation: Swift frees the frames here): still failed -> Busy
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(k.arenas().loans.live_count() == 1u);
 
-  // Outcome 2: Pending -> Busy (moves to draining_loans_)
+  // Outcome 2: the fresh flush is Pending -> Busy; the stream keeps its token
   hw.fail_io_sync = false;
   hw.pending_io_sync = true;
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(k.arenas().loans.live_count() == 1u);
   QREQUIRE(k.check_invariants().has_value());
 
-  // Finish pending drain -> ReleaseQuarantine now succeeds (Done)!
+  // The flush completes: other entries leave the loan pinned, the next release frees it.
   hw.pending_io_sync = false;
   QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
-  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().loans.live_count() == 1u);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
 
   // Case B: Direct Failed -> Done recovery in one ReleaseQuarantine call
   auto loan2 = invoke_syscall(
@@ -1220,7 +1246,7 @@ QTEST(release_quarantine_retry_outcomes) {
       {stream_h, mem->comp.r0, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
   QREQUIRE(loan2.has_value() && loan2->comp.status == Status::Ok);
   hw.fail_io_sync = true;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {loan2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Busy);
   hw.fail_io_sync = false;
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
   QEXPECT(k.arenas().loans.live_count() == 0u);
@@ -1466,17 +1492,43 @@ QTEST(release_quarantine_async_pending_token_progress) {
   QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
   const u64 stream_h = sm->comp.r0;
 
-  // Trigger quarantine via IO fault (no failed loans on stream)
-  hw.io_faults.push_back(
-      IoFault{*SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
-  (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+  auto mem = invoke_syscall(
+      k, hw, syscall::kMemCreate,
+      {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  auto attach = [&](u64 iova) {
+    auto l = invoke_syscall(k, hw, syscall::kDmaAttach,
+                            {stream_h, mem->comp.r0, 0u, iova, 1u, static_cast<u64>(DeviceAccess::ReadOnly)});
+    return (l && l->comp.status == Status::Ok) ? l->comp.r0 : 0u;
+  };
 
-  // Each new io_invalidate token stays Pending for 2 sync_status polls before Done!
-  // Without per-stream pending_release_sync storage, retrying would restart and stay Busy forever.
+  // Each new io_invalidate token stays Pending for 2 sync_status polls before Done.
+  hw.io_sync_pending_polls = 2u;
+
+  // Case A: a loan closed without a detach keeps its own invalidation token; releases poll it
+  // rather than restarting it.
+  const u64 l1 = attach(0x10u);
+  QREQUIRE(l1 != 0u);
+  QREQUIRE(close_handle(k, hw, l1));
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Case B (C++ deviation): a loan whose invalidation failed needs a fresh flush. The stream keeps
+  // that flush's token (pending_release_sync), so retrying does not restart it and stay Busy forever.
+  const u64 l2 = attach(0x20u);
+  QREQUIRE(l2 != 0u);
+  hw.io_sync_pending_polls = 0u;
+  hw.fail_io_sync = true;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {l2, 0, 0, 0, 0, 0})->comp.status == Status::Busy);
+  hw.fail_io_sync = false;
   hw.io_sync_pending_polls = 2u;
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
   QREQUIRE(k.check_invariants().has_value());
 }
 
@@ -1561,49 +1613,54 @@ QTEST(release_quarantine_does_not_reuse_stale_flush_after_detach) {
       k, hw, syscall::kMemCreate,
       {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
   QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  auto l1 = invoke_syscall(
+      k, hw, syscall::kDmaAttach,
+      {stream_h, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(l1.has_value() && l1->comp.status == Status::Ok);
   auto l2 = invoke_syscall(
       k, hw, syscall::kDmaAttach,
       {stream_h, mem->comp.r0, 0u, 0x20u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
   QREQUIRE(l2.has_value() && l2->comp.status == Status::Ok);
 
-  // 1. Quarantine stream via IO fault. First ReleaseQuarantine starts flush T1 (Pending for 1 poll).
-  hw.io_faults.push_back(
-      IoFault{*SlotIdx<DeviceCtxTag>::from_raw(0u), Iova{0xDEAD'0000ull}, Direction::Write, 0x13u});
-  (void)sim_entry(k, hw, CpuId::boot(), EntryIoFault{});
+  // 1. L1's detach fails: L1 and the stream are quarantined and the device blocked. The first
+  //    ReleaseQuarantine starts a fresh flush T1 (Pending for 1 poll).
+  hw.fail_io_sync = true;
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaDetach, {l1->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Busy);
+  hw.fail_io_sync = false;
   QEXPECT(hw.iommu_blocked[0u]);
-
   hw.io_sync_pending_polls = 1u;
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   const u64 seq_after_t1 = hw.next_io_sync_seq;
 
-  // 2. While T1 is pending, DmaDetach(L2) unmaps L2's pages and its flush T2 fails -> L2 sync_failed!
+  // 2. While T1 is pending, DmaDetach(L2) unmaps L2's pages and its flush T2 fails.
   hw.io_sync_pending_polls = 0u;
   hw.fail_io_sync = true;
-  QREQUIRE(invoke_syscall(k, hw, syscall::kDmaDetach, {l2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
-  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDmaDetach, {l2->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Busy);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
   QEXPECT(hw.iommu_blocked[0u]);
 
-  // 3. Even though T1 would now report Done if reused, ReleaseQuarantine MUST NOT reuse T1!
-  //    With fail_io_sync still true, a fresh flush T3 must be issued and fail -> Busy, L2 still pinned,
-  //    and device MUST remain blocked in the IOMMU!
+  // 3. T1 would now report Done if reused, but it started before L2's unmap: ReleaseQuarantine
+  //    MUST NOT reuse it. With fail_io_sync still true, a fresh flush T3 fails -> Busy, both loans
+  //    still pinned and the device still blocked.
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
   QEXPECT(hw.next_io_sync_seq > seq_after_t1 + 1u);  // T2 + T3 both issued
-  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
   QEXPECT(hw.iommu_blocked[0u]);
   QREQUIRE(k.check_invariants().has_value());
 
-  // 4. Now even with a fresh Pending flush T4 (1 poll), L2 stays pinned until T4 completes!
+  // 4. A fresh Pending flush T4 (1 poll) keeps both loans pinned until it completes.
   hw.fail_io_sync = false;
   hw.io_sync_pending_polls = 1u;
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Busy);
-  QEXPECT(k.arenas().loans.live_count() == 1u);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
   QEXPECT(hw.iommu_blocked[0u]);
 
-  // 5. T4 finishes on next poll (via TimeNow drain sweep), then ReleaseQuarantine unblocks device!
+  // 5. Other entries leave them pinned; the next release reuses T4, frees both and unblocks.
   hw.io_sync_pending_polls = 0u;
   QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
-  QEXPECT(k.arenas().loans.live_count() == 0u);
+  QEXPECT(k.arenas().loans.live_count() == 2u);
   QEXPECT(invoke_syscall(k, hw, syscall::kHwOp, {stream_h, 1u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(k.arenas().loans.live_count() == 0u);
   QEXPECT(!hw.iommu_blocked[0u]);
   QREQUIRE(k.check_invariants().has_value());
 }

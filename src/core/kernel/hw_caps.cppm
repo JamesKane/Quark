@@ -112,43 +112,100 @@ class KernelHwBase : protected KernelIpcBase {
     try_reap_dead_domain(rec.owner.idx);
   }
 
+  // Unmap a loan's IOVA pages and start an invalidation. Advancing `unmap_epoch` and dropping any
+  // earlier ReleaseQuarantine token means a flush started before this unmap is never mistaken for
+  // one covering these pages.
+  template <HwDevice H>
+  qstd::Optional<IoSyncToken> unmap_loan_pages(H& hw, const LoanRecord& rec) noexcept {
+    auto* st = arenas_.streams.named_mut(rec.stream);
+    if (st == nullptr) return qstd::nullopt;
+    for (u32 i = 0; i < rec.pages.raw(); ++i) {
+      hw.io_unmap(st->device_ctx, IoPage{rec.iova_page.raw + i});
+    }
+    ++st->unmap_epoch;
+    st->pending_release_sync.reset();
+    return hw.io_invalidate(st->device_ctx);
+  }
+
+  // A failed invalidation: the loan is quarantined (pinned until a fresh flush succeeds) and so is
+  // its stream. C++ also blocks the device context (deviation: Swift leaves it translating).
+  template <HwDevice H>
+  void quarantine_failed_loan(H& hw, SlotIdx<LoanTag> lidx) noexcept {
+    auto* lr = arenas_.loans.get_idx_mut(lidx);
+    if (lr == nullptr) return;
+    if (lr->state == LoanState::Quarantining || lr->state == LoanState::Draining) {
+      if (draining_loans_ > 0) --draining_loans_;
+    }
+    lr->pending_sync.reset();
+    lr->sync_failed = true;
+    lr->state = LoanState::Quarantined;
+    ++failed_loans_;
+    arenas_.loans.revoke_handles(lidx);
+    if (auto* st = arenas_.streams.named_mut(lr->stream)) {
+      st->quarantined = true;
+      (void)hw.io_block(st->device_ctx);
+    }
+  }
+
+  // Drain a loan in the background: its stream is being revoked, or an attach is rolled back.
   template <HwDevice H>
   void detach_dma_loan(H& hw, SlotIdx<LoanTag> lidx) noexcept {
     auto* lr = arenas_.loans.get_idx_mut(lidx);
-    if (lr == nullptr || lr->pending_sync.has_value() || lr->sync_failed) return;
-    const LoanRecord rec = *lr;
-
-    qstd::Optional<IoSyncToken> sync_tok{};
-    if (auto* st = arenas_.streams.named_mut(rec.stream)) {
-      for (u32 i = 0; i < rec.pages.raw(); ++i) {
-        hw.io_unmap(st->device_ctx, IoPage{rec.iova_page.raw + i});
-      }
-      // Advance unmap_epoch & drop any earlier ReleaseQuarantine token so a flush started
-      // before this unmap can never be mistaken for covering these newly unmapped IOVAs.
-      ++st->unmap_epoch;
-      st->pending_release_sync.reset();
-      sync_tok = hw.io_invalidate(st->device_ctx);
+    if (lr == nullptr) return;
+    switch (lr->state) {
+      case LoanState::Quarantined:
+      case LoanState::Draining:
+        return;
+      case LoanState::Quarantining:
+        lr->state = LoanState::Draining;  // already counted in draining_loans_
+        return;
+      case LoanState::Detaching:
+        lr->state = LoanState::Draining;
+        ++draining_loans_;
+        arenas_.loans.revoke_handles(lidx);
+        return;
+      case LoanState::Active:
+        break;
     }
-    if (sync_tok) {
-      const SyncStatus ss = hw.sync_status(*sync_tok);
+    const LoanRecord rec = *lr;
+    if (auto tok = unmap_loan_pages(hw, rec)) {
+      const SyncStatus ss = hw.sync_status(*tok);
       if (ss == SyncStatus::Pending) {
-        lr->pending_sync = *sync_tok;
+        lr->pending_sync = *tok;
+        lr->state = LoanState::Draining;
         arenas_.loans.revoke_handles(lidx);
         ++draining_loans_;
         return;
       }
       if (ss == SyncStatus::Failed) {
-        lr->sync_failed = true;
-        ++failed_loans_;
-        arenas_.loans.revoke_handles(lidx);
-        if (auto* st = arenas_.streams.named_mut(rec.stream)) {
-          st->quarantined = true;
-          (void)hw.io_block(st->device_ctx);
-        }
+        quarantine_failed_loan(hw, lidx);
         return;
       }
     }
     finish_detach_loan(hw, lidx);
+  }
+
+  // Swift `closeLoanToken`: a loan handle closed without a detach fails closed. The pages are
+  // unmapped (an ongoing detach keeps its token), the loan stays pinned until HW_OP
+  // ReleaseQuarantine, and the stream is quarantined.
+  template <HwDevice H>
+  void close_loan_token(H& hw, SlotIdx<LoanTag> lidx) noexcept {
+    auto* lr = arenas_.loans.get_idx_mut(lidx);
+    if (lr == nullptr) return;
+    if (lr->state != LoanState::Active && lr->state != LoanState::Detaching) return;
+    qstd::Optional<IoSyncToken> tok = lr->pending_sync;
+    if (lr->state == LoanState::Active) tok = unmap_loan_pages(hw, *lr);
+    lr = arenas_.loans.get_idx_mut(lidx);
+    if (lr == nullptr) return;
+    if (!tok) {  // no stream left: nothing can still translate these pages
+      finish_detach_loan(hw, lidx);
+      return;
+    }
+    lr->pending_sync = *tok;
+    lr->state = LoanState::Quarantining;
+    ++draining_loans_;
+    if (auto* st = arenas_.streams.named_mut(lr->stream)) st->quarantined = true;
+    arenas_.loans.revoke_handles(lidx);
   }
 
   template <HwDevice H>
@@ -159,21 +216,21 @@ class KernelHwBase : protected KernelIpcBase {
         auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
         auto* lr = arenas_.loans.get_idx_mut(lidx);
         if (lr == nullptr || !lr->pending_sync) continue;
+        if (lr->state == LoanState::Detaching) continue;  // the caller polls DMA_DETACH
+        if (lr->state == LoanState::Quarantining) {
+          // Released by HW_OP(ReleaseQuarantine), unless nobody is left to release it.
+          const auto* st = arenas_.streams.named_mut(lr->stream);
+          const auto* owner_d = arenas_.domains.get_idx(lr->owner.idx);
+          const bool owner_dead = (owner_d == nullptr || owner_d->phase != DomainPhase::Alive);
+          if (st != nullptr && !st->revoked && !owner_dead) continue;
+        }
         const SyncStatus ss = hw.sync_status(*lr->pending_sync);
         if (ss == SyncStatus::Done) {
           if (draining_loans_ > 0) --draining_loans_;
           finish_detach_loan(hw, lidx);
           if (draining_loans_ == 0) break;
         } else if (ss == SyncStatus::Failed) {
-          if (draining_loans_ > 0) --draining_loans_;
-          const GenId<StreamTag> stream_id = lr->stream;
-          lr->pending_sync.reset();
-          lr->sync_failed = true;
-          ++failed_loans_;
-          if (auto* st = arenas_.streams.named_mut(stream_id)) {
-            st->quarantined = true;
-            (void)hw.io_block(st->device_ctx);
-          }
+          quarantine_failed_loan(hw, lidx);
           if (draining_loans_ == 0) break;
         }
       }
@@ -225,6 +282,7 @@ class KernelHwBase : protected KernelIpcBase {
             finish_detach_loan(hw, jidx);
           } else {
             ln->pending_sync = tok;
+            ln->state = LoanState::Draining;
             ++draining_loans_;
           }
         }
@@ -472,24 +530,29 @@ class KernelHwBase : protected KernelIpcBase {
     }
   }
 
+  // Swift `handleIoFaults`: at most kIoFaultsPerEntry faults per entry, then `hw.notify` to come
+  // back for the rest. A fault is recorded on every stream of its context and signalled; it does
+  // not quarantine the stream.
+  static constexpr u32 kIoFaultsPerEntry = 4;  // Swift `workK`
   template <HwDevice H>
-  void handle_io_fault_entry(H& hw) noexcept {
-    while (auto f = hw.io_next_fault()) {
+  void handle_io_fault_entry(H& hw, CpuId cpu) noexcept {
+    for (u32 n = 0; n < kIoFaultsPerEntry; ++n) {
+      auto f = hw.io_next_fault();
+      if (!f) return;
       for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
         auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
         auto* sr = arenas_.streams.get_idx_mut(sidx);
         if (sr == nullptr || sr->device_ctx != f->context) continue;
-        sr->quarantined = true;
-        ++sr->fault_count;
+        if (sr->fault_count != ~u64{0}) ++sr->fault_count;
         sr->last_fault_reason = f->reason;
         sr->last_fault_iova = f->iova.raw;
-        (void)hw.io_block(sr->device_ctx);
+        sr->last_fault_write = f->direction == Direction::Write;
         if (auto sid = arenas_.streams.gen_id(sidx)) {
           notify_source_event(hw, WaitSource{WaitSourceStream{*sid}}, EventBits::stream_fault());
         }
-        break;
       }
     }
+    hw.notify(cpu);
   }
 
   template <HwDevice H>
@@ -1096,48 +1159,64 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!sres) { err(sres.error()); return; }
                         auto* sr = arenas_.streams.get_idx_mut(sres->id.idx);
                         if (sr == nullptr || sr->revoked) { err(CapError::Revoked); return; }
-                        // Reuse a pending release invalidation token ONLY if it was issued at the
-                        // stream's current unmap_epoch (no new pages unmapped since it started).
-                        const u64 cur_epoch = sr->unmap_epoch;
-                        const bool reuse_pending =
-                            sr->pending_release_sync.has_value() &&
-                            sr->pending_release_sync->unmap_epoch == cur_epoch;
-                        const IoSyncToken inv_tok =
-                            reuse_pending ? sr->pending_release_sync->token
-                                          : hw.io_invalidate(sr->device_ctx);
-                        const SyncStatus ss = hw.sync_status(inv_tok);
-                        if (ss == SyncStatus::Pending) {
-                          sr->pending_release_sync = PendingReleaseSync{inv_tok, cur_epoch};
-                        } else {
-                          sr->pending_release_sync.reset();
-                        }
-                        bool has_unsettled_loans = false;
+                        // Swift `releaseQuarantinedLoans`: a closed loan is freed once its own
+                        // invalidation is done.
+                        bool unsettled = false;
+                        bool any_failed = false;
                         for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
                           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
                           auto* ln = arenas_.loans.get_idx_mut(lidx);
                           if (ln == nullptr || ln->stream != sres->id) continue;
-                          if (ln->pending_sync.has_value()) {
-                            has_unsettled_loans = true;
-                          } else if (ln->sync_failed) {
+                          if (ln->state == LoanState::Quarantining) {
+                            const SyncStatus ss = hw.sync_status(*ln->pending_sync);
                             if (ss == SyncStatus::Done) {
+                              if (draining_loans_ > 0) --draining_loans_;
+                              finish_detach_loan(hw, lidx);
+                            } else {
+                              if (ss == SyncStatus::Failed) quarantine_failed_loan(hw, lidx);
+                              unsettled = true;
+                            }
+                          } else if (ln->state == LoanState::Quarantined) {
+                            any_failed = true;
+                          } else if (ln->state == LoanState::Draining) {
+                            unsettled = true;
+                          }
+                        }
+                        // C++ deviation: Swift frees a loan whose invalidation failed straight
+                        // away, while the IOTLB may still hold its pages. C++ first needs a
+                        // fresh invalidation, issued at or after the stream's latest unmap, to
+                        // complete. A pending one is kept and polled on the next release.
+                        if (any_failed) {
+                          sr = arenas_.streams.get_idx_mut(sres->id.idx);
+                          if (sr == nullptr) { err(CapError::Revoked); return; }
+                          const u64 cur_epoch = sr->unmap_epoch;
+                          const bool reuse_pending = sr->pending_release_sync.has_value() &&
+                                                     sr->pending_release_sync->unmap_epoch == cur_epoch;
+                          const IoSyncToken inv_tok =
+                              reuse_pending ? sr->pending_release_sync->token : hw.io_invalidate(sr->device_ctx);
+                          const SyncStatus ss = hw.sync_status(inv_tok);
+                          if (ss == SyncStatus::Pending) {
+                            sr->pending_release_sync = PendingReleaseSync{inv_tok, cur_epoch};
+                            unsettled = true;
+                          } else {
+                            sr->pending_release_sync.reset();
+                            if (ss == SyncStatus::Failed) unsettled = true;
+                          }
+                          if (ss == SyncStatus::Done) {
+                            for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
+                              auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
+                              auto* ln = arenas_.loans.get_idx_mut(lidx);
+                              if (ln == nullptr || ln->stream != sres->id || ln->state != LoanState::Quarantined) continue;
                               ln->sync_failed = false;
                               if (failed_loans_ > 0) --failed_loans_;
                               finish_detach_loan(hw, lidx);
-                            } else if (ss == SyncStatus::Pending) {
-                              ln->sync_failed = false;
-                              if (failed_loans_ > 0) --failed_loans_;
-                              ln->pending_sync = inv_tok;
-                              ++draining_loans_;
-                              has_unsettled_loans = true;
-                            } else {
-                              has_unsettled_loans = true;
                             }
                           }
                         }
-                        if (ss != SyncStatus::Done || has_unsettled_loans) {
-                          err(StateError::Busy); return;
-                        }
-                        if (auto rb = hw.io_bind(sr->device_ctx, sr->rid); !rb) {
+                        if (unsettled) { err(StateError::Busy); return; }
+                        sr = arenas_.streams.get_idx_mut(sres->id.idx);
+                        if (sr == nullptr) { err(CapError::Revoked); return; }
+                        if (auto rb = hw.io_bind(sr->device_ctx, sr->rid); !rb) {  // undo any io_block
                           err(rb.error()); return;
                         }
                         sr->quarantined = false;
@@ -1204,7 +1283,7 @@ class KernelHwBase : protected KernelIpcBase {
                   lr == nullptr || lr->state != LeaseState::Active) {
                 err(StateError::LeaseEnding); return;
               }
-              MemoryRights mreq = MemoryRights(MemoryRight::Dma);
+              MemoryRights mreq = MemoryRights(MemoryRight::Dma) | MemoryRights(MemoryRight::Read);
               if (r.access == DeviceAccess::ReadWrite) {
                 mreq = mreq | MemoryRights(MemoryRight::Write);
               }
@@ -1212,6 +1291,9 @@ class KernelHwBase : protected KernelIpcBase {
               if (!mres) { err(mres.error()); return; }
               auto m_ptr = arenas_.memories.get(mres->id);
               if (!m_ptr) { err(CapError::Revoked); return; }
+              if (r.access == DeviceAccess::ReadWrite && (*m_ptr)->max_prot != PageProt::ReadWrite) {
+                err(ValidationError::WxViolation); return;
+              }
               u32 end_pg = 0;
               if (qstd::add_overflow(r.page.raw, r.pages.raw(), end_pg) ||
                   end_pg > (*m_ptr)->page_count.raw()) {
@@ -1221,14 +1303,11 @@ class KernelHwBase : protected KernelIpcBase {
               if (qstd::add_overflow(r.iova_page.raw, static_cast<u64>(r.pages.raw()), iova_end)) {
                 err(ValidationError::InvalidRange); return;
               }
-              // Reject overlapping IOVA ranges on the same stream
+              // Reject IOVA ranges overlapping any loan still on the stream, in any state (Swift)
               for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
                 auto eidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
                 const auto* ex = arenas_.loans.get_idx(eidx);
-                if (ex == nullptr || ex->stream != sres->id || ex->pending_sync.has_value() ||
-                    ex->sync_failed) {
-                  continue;
-                }
+                if (ex == nullptr || ex->stream != sres->id) continue;
                 const u64 ex_end = ex->iova_page.raw + static_cast<u64>(ex->pages.raw());
                 if (r.iova_page.raw < ex_end && ex->iova_page.raw < iova_end) {
                   err(ValidationError::Conflict); return;
@@ -1268,7 +1347,7 @@ class KernelHwBase : protected KernelIpcBase {
                 auto f = mem_get_frame(mres->id.idx, r.page.raw + i);
                 if (!f) {
                   rollback_via_drain(i);
-                  err(ValidationError::InvalidRange); return;
+                  err(ResourceError::ArenaExhausted); return;  // Swift: NO_MEMORY
                 }
                 if (!arenas_.frames.inc_dma_loan(*f)) {
                   rollback_via_drain(i);
@@ -1294,11 +1373,43 @@ class KernelHwBase : protected KernelIpcBase {
             },
 
             [&](const req::DmaDetach& r) noexcept {
+              // Swift `sysDmaDetach`: polled. The first call unmaps and starts an invalidation;
+              // while it is pending the call answers BUSY and the handle stays live. Once it is
+              // done the handle is consumed and the frames unpinned. If it fails, the loan and
+              // stream are quarantined, the handle revoked, and the call answers BUSY.
               auto lres = resolve_loan(dom.idx, r.loan, LoanRights(LoanRight::Detach));
               if (!lres) { err(lres.error()); return; }
-              (void)cap_take(dom.idx, r.loan);
-              detach_dma_loan(hw, lres->id.idx);
-              ok();
+              auto* ln = arenas_.loans.get_idx_mut(lres->id.idx);
+              if (ln == nullptr || arenas_.streams.named_mut(ln->stream) == nullptr) {
+                err(CapError::Revoked); return;
+              }
+              IoSyncToken tok{0};
+              if (ln->state == LoanState::Active) {
+                auto t = unmap_loan_pages(hw, *ln);
+                ln = arenas_.loans.get_idx_mut(lres->id.idx);
+                if (!t || ln == nullptr) { err(CapError::Revoked); return; }
+                ln->state = LoanState::Detaching;
+                ln->pending_sync = *t;
+                tok = *t;
+              } else if (ln->state == LoanState::Detaching) {
+                tok = *ln->pending_sync;
+              } else {
+                err(StateError::Busy); return;
+              }
+              switch (hw.sync_status(tok)) {
+                case SyncStatus::Done:
+                  (void)cap_take(dom.idx, r.loan);
+                  finish_detach_loan(hw, lres->id.idx);
+                  ok();
+                  return;
+                case SyncStatus::Pending:
+                  err(StateError::Busy);
+                  return;
+                case SyncStatus::Failed:
+                  quarantine_failed_loan(hw, lres->id.idx);
+                  err(StateError::Busy);
+                  return;
+              }
             },
 
             [&](const req::StreamQueryReq& r) noexcept {
@@ -1309,15 +1420,13 @@ class KernelHwBase : protected KernelIpcBase {
               const StreamRecord& sr = **s_ptr;
               qstd::visit(
                   qstd::Overloaded{
+                      // Swift layouts: r2 = loans on the stream in any state | write-fault bit 32.
                       [&](const StreamQueryFaults&) noexcept {
-                        ok(sr.fault_count, sr.quarantined ? 1u : 0u, sr.dma_loans);
+                        ok(sr.fault_count, sr.last_fault_iova,
+                           u64{sr.dma_loans} | (u64{sr.last_fault_write ? 1u : 0u} << 32u));
                       },
-                      [&](const StreamQueryLastFaultReason&) noexcept {
-                        ok(sr.last_fault_reason, sr.last_fault_iova);
-                      },
-                      [&](const StreamQueryReservedRange&) noexcept {
-                        err(ValidationError::OutOfRange);
-                      },
+                      [&](const StreamQueryLastFaultReason&) noexcept { ok(sr.last_fault_reason); },
+                      [&](const StreamQueryReservedRange&) noexcept { ok(); },
                   },
                   r.query);
             },

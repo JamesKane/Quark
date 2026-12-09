@@ -798,15 +798,25 @@ struct StreamRecord {
   SlotIdx<DeviceCtxTag> device_ctx;
   bool quarantined{false};
   bool revoked{false};
-  u32 fault_count{0};
+  u64 fault_count{0};  // saturating (Swift u64)
   u32 last_fault_reason{0};
   u64 last_fault_iova{0};
+  bool last_fault_write{false};
   u32 dma_loans{0};
   u32 handle_refs{0};
   u64 unmap_epoch{0};
   qstd::Optional<PendingReleaseSync> pending_release_sync{};
   constexpr bool operator==(const StreamRecord&) const noexcept = default;
 };
+
+// Swift `LoanState`, plus the C++-only `Draining` (a loan whose stream was revoked, or an attach
+// rolled back, finished by the per-entry sweep once its invalidation completes).
+//   Active        mapped; `pending_sync` empty, `sync_failed` false
+//   Detaching     DMA_DETACH started; the handle stays live and the caller polls `pending_sync`
+//   Quarantining  closed without a detach; pinned until HW_OP(ReleaseQuarantine) sees `pending_sync` done
+//   Quarantined   an invalidation failed (`sync_failed`); released only after a fresh flush succeeds
+//   Draining      `pending_sync` drained in the background
+enum class LoanState : u8 { Active, Detaching, Quarantining, Quarantined, Draining };
 
 struct LoanRecord {
   GenId<StreamTag> stream;
@@ -818,6 +828,7 @@ struct LoanRecord {
   DeviceAccess access{DeviceAccess::ReadOnly};
   qstd::Optional<IoSyncToken> pending_sync{};
   bool sync_failed{false};
+  LoanState state{LoanState::Active};
   constexpr bool operator==(const LoanRecord&) const noexcept = default;
 };
 
