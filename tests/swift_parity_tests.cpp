@@ -5957,4 +5957,265 @@ QTEST(a_killed_domain_tears_down_eight_units_per_entry) {
   (void)root;
 }
 
+// TD1, every step's unit cost: a killed domain that owns threads, endpoints, signals, WaitSets,
+// scheds and memories, has cap dirs, and whose objects stay referenced from root (so the drain
+// does not reap them first). The counts are chosen so that entries end inside every step,
+// one of them exactly on `Finalize`. Expected states are Swift a1f3ae4's for the same calls.
+namespace {
+u32 owned_len(const KernelArenas& a, const DomainRecord& d, int which) {
+  u32 n = 0;
+  auto walk = [&](auto head, const auto& arena) {
+    for (auto c = head; c && n < 1000u; ++n) {
+      const auto* r = arena.get_idx(*c);
+      if (r == nullptr) break;
+      c = r->owner_link.next;
+    }
+  };
+  switch (which) {
+    case 0: walk(d.owned.threads, a.threads); break;
+    case 1: walk(d.owned.endpoints, a.endpoints); break;
+    case 2: walk(d.owned.signals, a.signals); break;
+    case 3: walk(d.owned.waitsets, a.waitsets); break;
+    case 4: walk(d.owned.scheds, a.scheds); break;
+    default: walk(d.owned.memories, a.memories); break;
+  }
+  return n;
+}
+std::vector<u64> copy_many(Booted& b, SlotIdx<DomainTag> from, CpuId cpu, u64 dst, const std::vector<std::pair<u64, u16>>& items) {
+  std::vector<u8> bytes{};
+  for (const auto& [h, mask] : items) {
+    CopyItem it{};
+    it.mask = mask;
+    it.h = h;
+    for (u8 x : it.to_bytes()) bytes.push_back(x);
+  }
+  put_in(b, from, kScratchVa, Span<const u8>(bytes.data(), bytes.size()));
+  auto r = sys_on(b, cpu, syscall::kCapCopy, {dst, kScratchVa, items.size(), 0, 0, 0});
+  QEXPECT(r && r->comp.status == Status::Ok && r->comp.r0 == items.size());
+  std::vector<u8> out(bytes.size());
+  QEXPECT(b.hw.read_user(from, *UserPtr::from_raw(kScratchVa), Span<u8>(out.data(), out.size())).has_value());
+  std::vector<u64> hs{};
+  for (usize k = 0; k < items.size(); ++k) hs.push_back(read_u64_le(Span<const u8>(out.data(), out.size()), k * CopyItem::kSize + 16u));
+  return hs;
+}
+}  // namespace
+
+QTEST(a_killed_domain_spends_swifts_units_on_every_teardown_step) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const CpuId c1{1};
+  map_scratch(b);
+  const u64 base = b.cfg.user.base.raw;
+  const u64 a_h = b.sys(syscall::kDomainCreate, {64u, 64u, 0, 0, 0, 0})->comp.r0;
+  const u64 th = b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 2u, 0, 0, 0})) == Status::Ok);
+  QREQUIRE(sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>());
+  const SlotIdx<DomainTag> a_dom = b.k->arenas().threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
+  QREQUIRE(b.hw.map_direct(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite,
+                           CoherenceClass::Cached));
+  const u64 a_sched = copy_many(b, kRootDom, CpuId::boot(), a_h, {{b.h.root_sched.raw(), SchedRights::all().bits}})[0];
+  const u64 ep = b.sys(syscall::kEndpointCreate)->comp.r0;
+  (void)copy_many(b, kRootDom, CpuId::boot(), a_h, std::vector<std::pair<u64, u16>>(40u, {ep, EndpointRights::all().bits}));
+  std::vector<std::pair<u64, u16>> objs{};
+  auto make = [&](u32 num, Array<u64, 6> args, u16 mask) {
+    auto r = sys_on(b, c1, num, args);
+    QREQUIRE(r && r->comp.status == Status::Ok);
+    objs.push_back({r->comp.r0, mask});
+  };
+  for (int i = 0; i < 3; ++i) make(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0}, EndpointRights::all().bits);
+  for (int i = 0; i < 3; ++i) make(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0}, SignalRights::all().bits);
+  for (int i = 0; i < 3; ++i) make(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0}, WaitSetRights::all().bits);
+  for (int i = 0; i < 2; ++i) make(syscall::kSchedCreate, {a_sched, 100u, 10'000u, 1u, 0, 0}, SchedRights::all().bits);
+  for (int i = 0; i < 11; ++i) make(syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0, 0, 0, 0}, MemoryRights::all().bits);
+  const u64 root_in_a = copy_many(b, kRootDom, CpuId::boot(), a_h, {{HandleId::self_handle().raw(), DomainRights::all().bits}})[0];
+  (void)copy_many(b, a_dom, c1, root_in_a, objs);
+  for (int i = 0; i < 5; ++i) (void)b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0});
+
+  const auto& ar = b.k->arenas();
+  const DomainRecord* a0 = ar.domains.get_idx(a_dom);
+  QREQUIRE(a0 != nullptr);
+  const u32 before[6] = {6u, 3u, 3u, 3u, 2u, 11u};
+  for (int w = 0; w < 6; ++w) QEXPECT(owned_len(ar, *a0, w) == before[w]);
+  QEXPECT(ar.cap_dirs.live_count() == 2u);
+  QREQUIRE(status_of(b.sys(syscall::kDomainKill, {a_h, 0, 0, 0, 0, 0})) == Status::Ok);
+
+  struct Want {
+    TeardownStepKind kind;
+    i32 chunk;  // -1: none
+    u16 slot;
+    u32 owned[6];
+    u32 dirs_live;
+  };
+  using K = TeardownStepKind;
+  const Want want[] = {
+      {K::CloseEndpoints, -1, 0, {0, 1, 3, 3, 2, 11}, 2},  // after the kill's own entry
+      {K::DrainCapTable, 1, 7, {0, 0, 3, 3, 2, 11}, 2},  {K::DrainCapTable, 1, 15, {0, 0, 3, 3, 2, 11}, 2},
+      {K::DrainCapTable, 2, 7, {0, 0, 3, 3, 2, 11}, 2},  {K::DrainCapTable, 2, 15, {0, 0, 3, 3, 2, 11}, 2},
+      {K::DrainCapTable, 3, 7, {0, 0, 3, 3, 2, 11}, 2},  {K::DrainCapTable, 3, 15, {0, 0, 3, 3, 2, 11}, 2},
+      {K::DrainCapTable, 4, 7, {0, 0, 3, 3, 2, 11}, 2},  {K::DrainCapTable, 4, 15, {0, 0, 3, 3, 2, 11}, 2},
+      {K::DestroyWaitables, -1, 0, {0, 0, 0, 1, 2, 11}, 1}, {K::ReleaseMemory, -1, 0, {0, 0, 0, 0, 0, 7}, 1},
+      {K::Finalize, -1, 0, {0, 0, 0, 0, 0, 0}, 1},
+  };
+  for (const Want& w : want) {
+    const DomainRecord* d = ar.domains.get_idx(a_dom);
+    QREQUIRE(d != nullptr);
+    QEXPECT(d->phase == DomainPhase::Dying);
+    QEXPECT(d->teardown.kind == w.kind);
+    if (w.chunk >= 0) {
+      QEXPECT(d->teardown.chunk && d->teardown.chunk->raw() == static_cast<u32>(w.chunk));
+      QEXPECT(d->teardown.slot == w.slot);
+    }
+    for (int k = 0; k < 6; ++k) QEXPECT(owned_len(ar, *d, k) == w.owned[k]);
+    QEXPECT(ar.cap_dirs.live_count() == w.dirs_live);
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+    QEXPECT(b.k->check_invariants().has_value());
+  }
+  QEXPECT(ar.domains.get_idx(a_dom) == nullptr);
+}
+
+// RQ2: a ready thread parked by THREAD_SUSPEND keeps its run-queue entry (Swift drops it
+// lazily). Every way the thread or its sched can go must cope with that stale entry. Statuses are
+// Swift a1f3ae4's for the same calls.
+namespace {
+struct StaleRq {
+  std::unique_ptr<SimMachine> m = SimMachine::boot();
+  u64 sched{0}, worker{0}, token{0}, child{0};
+  SlotIdx<ThreadTag> widx = *SlotIdx<ThreadTag>::from_raw(0u);
+  bool linked_while_stopped() const {
+    const auto* t = m->k->arenas().threads.get_idx(widx);
+    if (t == nullptr || !t->rq.level) return false;
+    const auto* a = t->lifecycle.get_if<ThreadActive>();
+    const auto* blk = a ? a->exec.get_if<ExecBlocked>() : nullptr;
+    return blk != nullptr && blk->reason.holds<BlockStopped>();
+  }
+  // `in_child`: the worker belongs to a new child domain, else to root.
+  explicit StaleRq(bool in_child = false) {
+    mc_map_scratch(*m);
+    if (in_child) child = mc_sys(*m, syscall::kDomainCreate, {16u, 32u, 0, 0, 0, 0})->r0;
+    const u64 dom_h = in_child ? child : HandleId::self_handle().raw();
+    sched = mc_sys(*m, syscall::kSchedCreate, {m->h.root_sched.raw(), 100u, 10'000u, 1u, 0, 0})->r0;
+    worker = mc_sys(*m, syscall::kThreadCreate, {dom_h, 0x20000u, 0x30000u, 0, 0, 0})->r0;
+    QEXPECT(mc_sys(*m, syscall::kThreadStart, {worker, sched, 0, 0, 0, 0})->status == Status::Ok);
+    for (u32 i = 0; i < m->k->arenas().threads.high_water(); ++i) {
+      const auto idx = *SlotIdx<ThreadTag>::from_raw(i);
+      if (m->k->arenas().threads.get_idx(idx) != nullptr && idx != m->k->current_thread(CpuId::boot())->idx) widx = idx;
+    }
+    auto s = mc_sys(*m, syscall::kThreadSuspend, {worker, 0, 0, 0, 0, 0});
+    QEXPECT(s && s->status == Status::Ok);
+    token = s ? s->r0 : 0u;
+  }
+  void check() const { QEXPECT(m->check_all() == qstd::nullopt); }
+};
+}  // namespace
+
+QTEST(a_suspended_ready_threads_stale_run_queue_entry_survives_every_release) {
+  // A thread handle has no destroy right (NO_RIGHTS in Swift too); the thread is killed by its
+  // domain's teardown in the last case.
+  {  // destroy its sched, then try the thread
+    StaleRq r;
+    QREQUIRE(r.linked_while_stopped());
+    QEXPECT(mc_sys(*r.m, syscall::kCapDestroy, {r.sched, 0, 0, 0, 0, 0})->status == Status::Ok);
+    r.check();
+    QEXPECT(mc_sys(*r.m, syscall::kCapDestroy, {r.worker, 0, 0, 0, 0, 0})->status == Status::NoRights);
+    r.check();
+    (void)r.m->enter(EntryTimer{});
+    r.check();
+  }
+  {  // close the token of a thread whose sched is intact
+    StaleRq r;
+    QREQUIRE(r.linked_while_stopped());
+    QEXPECT(mc_sys(*r.m, syscall::kCapDestroy, {r.worker, 0, 0, 0, 0, 0})->status == Status::NoRights);
+    r.check();
+    mc_close(*r.m, r.token);
+    r.check();
+  }
+  {  // resume: the stale entry is replaced, not duplicated
+    StaleRq r;
+    QREQUIRE(r.linked_while_stopped());
+    mc_close(*r.m, r.token);
+    r.check();
+    (void)mc_sys(*r.m, syscall::kThreadYield);
+    r.check();
+    QEXPECT(r.m->k->current_thread(CpuId::boot())->idx == r.widx);
+  }
+  {  // kill the domain that owns the thread; teardown runs over the following entries
+    StaleRq r(true);
+    QREQUIRE(r.linked_while_stopped());
+    QEXPECT(mc_sys(*r.m, syscall::kDomainKill, {r.child, 0, 0, 0, 0, 0})->status == Status::Ok);
+    r.check();
+    for (int i = 0; i < 4; ++i) {
+      (void)r.m->enter(EntryTimer{});
+      r.check();
+    }
+    QEXPECT(r.m->k->arenas().threads.get_idx(r.widx) == nullptr);
+  }
+}
+
+// TD2 with the parent still holding a handle (Swift a1f3ae4, probed): the orphan keeps its
+// handle count, A's handle still works, the unmap does not free it, and closing the handle does.
+QTEST(an_orphaned_memory_with_a_live_handle_is_freed_when_the_handle_closes) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const CpuId c1{1};
+  map_scratch(b);
+  auto ca = b.sys(syscall::kDomainCreate, {16u, 32u, 0u, 0, 0, 0});
+  QREQUIRE(ca.has_value() && ca->comp.status == Status::Ok);
+  const u64 a_h = ca->comp.r0, a_region = ca->comp.r1;
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 2u, 0, 0, 0});
+  QREQUIRE(sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>());
+  const u64 a_own_region = km_copy(b, kRootDom, a_h, a_region, static_cast<u16>(RegionRights::all().bits & ~u16(RegionRight::Destroy)));
+  const auto a_dom = b.k->arenas().threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
+  QEXPECT(b.hw.map_direct(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
+              .has_value());
+
+  auto cb = sys_on(b, c1, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(cb.has_value() && cb->comp.status == Status::Ok);
+  const u64 b_h = cb->comp.r0;
+  auto cm = sys_on(b, c1, syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0u, b_h, 0, 0});
+  QREQUIRE(cm.has_value() && cm->comp.status == Status::Ok);
+  const u64 mem_h = cm->comp.r0;
+  MapItem mi{};
+  mi.prot = u8(PageProt::ReadWrite);
+  mi.backing = mem_h;
+  mi.pages = 2u;
+  mi.va_page = 0x4000u;
+  put_in(b, a_dom, kScratchVa, Span<const u8>(mi.to_bytes()));
+  auto cmap = sys_on(b, c1, syscall::kRegionMap, {a_own_region, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cmap.has_value() && cmap->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> out{};
+  QREQUIRE(b.hw.read_user(a_dom, *UserPtr::from_raw(kScratchVa), Span<u8>(out)).has_value());
+  const u64 mapped_va = read_u64_le(Span<const u8>(out), 0x20);
+  (void)sys_on(b, c1, syscall::kDomainKill, {b_h, 0, 0, 0, 0, 0});
+  for (u32 i = 0; i < 50u; ++i) (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.k->check_invariants().has_value());
+  auto orphan = [&]() -> const MemoryRecord* {
+    auto& ms = b.k->arenas().memories;
+    for (u32 i = 0; i < ms.capacity(); ++i) {
+      const auto* m = ms.get_idx(SlotIdx<MemoryTag>::from_raw(i).value());
+      if (m != nullptr && m->owner == a_dom) return m;
+    }
+    return nullptr;
+  };
+  QREQUIRE(orphan() != nullptr);
+  QEXPECT(orphan()->handle_refs == 1u && orphan()->map_refs == 1u);
+  QEXPECT(status_of(sys_on(b, c1, syscall::kCapInfo, {mem_h, 0, 0, 0, 0, 0})) == Status::Ok);
+  RangeItem ri{};
+  ri.va = mapped_va;
+  ri.pages = 2u;
+  put_in(b, a_dom, kScratchVa, Span<const u8>(ri.to_bytes()));
+  auto cun = sys_on(b, c1, syscall::kRegionUnmap, {a_own_region, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cun.has_value() && cun->comp.r0 == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+  QREQUIRE(orphan() != nullptr);
+  QEXPECT(orphan()->handle_refs == 1u);
+  put_in(b, a_dom, kScratchVa, Span<const u8>(close_item(mem_h)));
+  auto ccl = sys_on(b, c1, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(ccl.has_value() && ccl->comp.r0 == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(orphan() == nullptr);
+}
+
 QTEST_MAIN("swift_parity")
