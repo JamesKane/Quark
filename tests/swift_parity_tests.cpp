@@ -2684,7 +2684,8 @@ QTEST(lease_handle_counts_track_manager_handles) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
-// L3: leases and their hardware objects charge the lease, never the minting domain.
+// L3: leases and their hardware objects charge the lease, never the minting domain; the lease's
+// own use (recounted by the invariant) goes up and back down.
 QTEST(lease_objects_do_not_charge_the_domain) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -2696,15 +2697,106 @@ QTEST(lease_objects_do_not_charge_the_domain) {
   const u32 before = used();
   LeaseSpecWire sw{};
   sw.mmio_base[0] = 0x1000'0000u; sw.mmio_len[0] = 0x4000u;
-  sw.object_quota = 4u;
+  sw.rid_lo = 0x0100u; sw.rid_hi = 0x0103u;
+  sw.bus_lo = 1u; sw.bus_hi = 1u;
+  sw.msi_budget = 2u;
+  sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus;
+  sw.object_quota = 8u;
   put_in(b, w->child, kScratchVa, Span<const u8>(sw.to_bytes()));
   auto lm = b.sys(syscall::kLeaseMint, {hold_c, kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto g = b.sys(syscall::kLeaseGrant, {lm->comp.r0, 0x3FFu, 0, 0, 0, 0});
   QREQUIRE(g.has_value() && g->comp.status == Status::Ok);
-  auto win = b.sys(syscall::kHwMint, {g->comp.r0, 0u, 0x1000'0000u, 0x1000u, 0, 0});
-  QREQUIRE(win.has_value() && win->comp.status == Status::Ok);
+  const u64 l = g->comp.r0;
+  auto lq = [&](u64 sel) { return b.sys(syscall::kLeaseQuery, {l, sel, 0, 0, 0, 0})->comp; };
+  Array<u64, 5> hs{};
+  usize nh = 0;
+  auto mint = [&](u32 n, u64 a1, u64 a2 = 0, u64 a3 = 0, u64 a4 = 0) {
+    auto r = b.sys(n, {l, a1, a2, a3, a4, 0});
+    QEXPECT(r.has_value() && r->comp.status == Status::Ok);
+    if (r && nh < hs.size()) hs[nh++] = r->comp.r0;
+  };
+  mint(syscall::kHwMint, 0u, 0x1000'0000u, 0x1000u);  // window
+  mint(syscall::kHwMint, 1u, 0u);                       // MSI line
+  mint(syscall::kHwMint, 3u, 0x0101u);                  // stream
+  mint(syscall::kHwMint, 4u);                           // config trap
+  mint(syscall::kPartMint, 0x0102u, 0x3u, 1u);          // part
   QEXPECT(used() == before);
+  QEXPECT(lq(4).r0 == 1u);  // one MSI left
+  QEXPECT(b.k->check_invariants().has_value());
+  for (usize i = 0; i < nh; ++i) {
+    put_in(b, w->child, kScratchVa, Span<const u8>(close_item(hs[i])));
+    auto r = b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+    QEXPECT(r.has_value() && r->comp.r0 == 1u);
+  }
+  QEXPECT(lq(4).r0 == 2u);
+  QEXPECT(used() == before);
+  QEXPECT(b.k->check_invariants().has_value());
+  mint(syscall::kHwMint, 1u, 0u);
+  km_kill_and_drain(b, *w);
+  QEXPECT(b.k->check_invariants().has_value());
+  const auto* boot = b.k->arenas().leases.get_idx(*SlotIdx<LeaseTag>::from_raw(0));
+  QREQUIRE(boot != nullptr);
+  QEXPECT(boot->objects_used == 0u && boot->msi_used == 0u);  // the child's quota + 1 came back
+}
+
+// LEASE_MINT decode rejections are all INVALID (checked against the Swift kernel).
+QTEST(lease_mint_decode_rejections_are_invalid) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto try_spec = [&](LeaseSpecWire sw) {
+    put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+    return status_of(b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0}));
+  };
+  LeaseSpecWire base{};
+  base.object_quota = 1u;
+  LeaseSpecWire a = base; a.mmio_base[0] = 0x1000'0000u;                         // len 0, base set
+  QEXPECT(try_spec(a) == Status::Invalid);
+  a = base; a.mmio_base[0] = 0x1000'0800u; a.mmio_len[0] = 0x1000u;              // unaligned
+  QEXPECT(try_spec(a) == Status::Invalid);
+  a = base; a.flags = 0x40u;                                                     // unknown flag
+  QEXPECT(try_spec(a) == Status::Invalid);
+  a = base; a.reserved = 1u;
+  QEXPECT(try_spec(a) == Status::Invalid);
+  a = base; a.flags = LeaseSpecWire::kFlagHasRid; a.rid_lo = 5u; a.rid_hi = 4u;   // lo > hi
+  QEXPECT(try_spec(a) == Status::Invalid);
+  QEXPECT(try_spec(base) == Status::Ok);
+}
+
+// C++ deviation (LX9): a LEASE_MINT or LEASE_GRANT whose handle insert fails is rolled back.
+// Swift leaves the child linked and charged with no handle (a retry answers CONFLICT) and leaves
+// a failed grant held with no holder (a retry answers LEASE_ENDING).
+QTEST(lease_mint_and_grant_roll_back_when_the_table_is_full) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  LeaseSpecWire sw{};
+  sw.flags = LeaseSpecWire::kFlagHasRid;
+  sw.rid_lo = 1u; sw.rid_hi = 1u;
+  sw.object_quota = 2u;
+  put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+  auto pre = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(pre.has_value() && pre->comp.status == Status::Ok);
+  const u64 spare1 = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 spare2 = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  CopyItem it{};
+  it.mask = 0x3FBu;
+  it.h = b.h.lease_hold.raw();
+  for (u32 i = 0; i < 100'000u; ++i) {
+    put(b, kScratchVa + 0x900u, Span<const u8>(it.to_bytes()));
+    auto r = b.sys(syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa + 0x900u, 1u, 0, 0, 0});
+    if (!r || r->comp.status != Status::Ok || r->comp.r0 != 1u) break;
+  }
+  sw.rid_lo = 5u; sw.rid_hi = 5u;
+  put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+  QEXPECT(status_of(b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})) != Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {pre->comp.r0, 0x3FFu, 0, 0, 0, 0})) != Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {spare1, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})) == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {spare2, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kLeaseGrant, {pre->comp.r0, 0x3FFu, 0, 0, 0, 0})) == Status::Ok);
   QEXPECT(b.k->check_invariants().has_value());
 }
 

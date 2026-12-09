@@ -700,6 +700,47 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           }
         }
         if (actual_children != lr->children) return qstd::Unexpected{InvariantError::LeaseMalformed};
+        // The lease's quota use: quota + 1 per child lease plus one per window, line, stream,
+        // trap and part minted from it; MSI use: each child's MSI budget plus its MSI lines.
+        u64 actual_used = 0;
+        u32 actual_msi = 0;
+        for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
+          auto cidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ch = arenas_.leases.get_idx(cidx); ch != nullptr && ch->parent == idx) {
+            actual_used += u64{ch->object_quota} + 1u;
+            actual_msi += ch->msi_budget;
+          }
+        }
+        for (usize j = 0; j < arenas_.windows.high_water(); ++j) {
+          auto oidx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(j));
+          if (const auto* o = arenas_.windows.get_idx(oidx); o != nullptr && o->lease == idx) ++actual_used;
+        }
+        for (usize j = 0; j < arenas_.lines.high_water(); ++j) {
+          auto oidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(j));
+          if (const auto* o = arenas_.lines.get_idx(oidx); o != nullptr && o->lease == idx) ++actual_used;
+        }
+        for (usize j = 0; j < arenas_.streams.high_water(); ++j) {
+          auto oidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(j));
+          if (const auto* o = arenas_.streams.get_idx(oidx); o != nullptr && o->lease == idx) ++actual_used;
+        }
+        for (usize j = 0; j < arenas_.traps.high_water(); ++j) {
+          auto oidx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(j));
+          if (const auto* o = arenas_.traps.get_idx(oidx); o != nullptr && o->lease == idx) ++actual_used;
+        }
+        for (usize j = 0; j < arenas_.parts.high_water(); ++j) {
+          auto oidx = *SlotIdx<PartTag>::from_raw(static_cast<u32>(j));
+          if (const auto* o = arenas_.parts.get_idx(oidx); o != nullptr && o->lease == idx) ++actual_used;
+        }
+        for (usize j = 0; j < arenas_.lines.high_water(); ++j) {
+          auto lidx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(j));
+          if (const auto* ln = arenas_.lines.get_idx(lidx);
+              ln != nullptr && ln->lease == idx && ln->kind == LineKind::Msi) {
+            ++actual_msi;
+          }
+        }
+        if (actual_used != lr->objects_used || actual_msi != lr->msi_used) {
+          return qstd::Unexpected{InvariantError::LeaseMalformed};
+        }
         const u32 actual_total = count_cap_refs([&](const Capability& cap) noexcept {
           const auto* lc = cap.get_if<LeaseCap>();
           return lc != nullptr && lc->id.idx == idx && arenas_.leases.names(lc->id);

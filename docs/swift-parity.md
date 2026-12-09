@@ -85,6 +85,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | LX6 | Teardown | A dying domain's leases end only through handle close; reaping does not wait on leases or streams (§11) | M | todo |
 | LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
 | LX8 | Boot | Init's root table holds a handle to the init thread before the lease handles (`ThreadOps.swift:127`) | S | done (`swift_parity::boot_handles_follow_the_swift_root_table_order`) |
+| LX9 | Leases | LEASE_MINT / LEASE_GRANT when the handle insert fails: Swift keeps the charged child (retry answers `CONFLICT`) and the held phase (retry answers `LEASE_ENDING`) | S | deviation (`swift_parity::lease_mint_and_grant_roll_back_when_the_table_is_full`, mutation-checked) |
 | EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | done (syscall with no current thread already returned without dispatch) |
 
 ## Swift test → C++ coverage
@@ -141,3 +142,4 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | IP3: `WAITSET_WATCH` also sets initial bits for an Ending/Ended lease (streams now follow Swift: no initial bits) | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
 | IP5: endpoint destroy wakes only InProgress serving callers | Wakes every serving caller, including callers of Abandoned calls | Swift bug: an abandoned call's caller has timed out and may be blocked on something else; waking it would corrupt that wait |
 | `THREAD_SET_TLS` does not store tls0/tls1 in the thread record | Stores them in `Thread.tls0/tls1` | Swift never reads them back (only hashing); the HAL frame holds the values |
+| LX9: a LEASE_MINT or LEASE_GRANT whose handle insert fails is rolled back (child released, quota returned; lease back to `Minted`) | The child stays linked and charged with no handle, so a retry answers `CONFLICT` and the quota is lost until the parent ends; a failed grant leaves the lease `Held` with no holder, so a retry answers `LEASE_ENDING` | Checked in the Swift copy with a full handle table. Both are leaks of an unreachable state, not behaviour a caller can use |
