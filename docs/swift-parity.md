@@ -32,7 +32,51 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | I | Tooling | `quark_bench` with a counting HW wrapper, JSON percentiles | M | todo |
 | J | Invariants | cpuNotKicked, schedulingInversion, stoppingWithoutKick, budgetViolation, liveAboveHighWater, mappingExceedsCeiling, danglingBlockReason, recomputed objectQuotaMismatch | M | todo |
 
-Second comparison pass (CapOps, DomainOps, AddrOps, IPC, remaining lease/DMA ops, regions, entry events, `arch/`, reverse direction): pending.
+### Second pass (CapOps, DomainOps, AddrOps, IPC, regions, lease/Part/DMA, entry, `arch/`)
+
+Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
+
+| # | Area | Gap (Swift behaviour to adopt) | Size | Status |
+|---|---|---|---|---|
+| BA1 | Batch | All batch ops return `(succeeded, processed, 0)`; C++ leaves r1 = 0 (`Kernel.swift:849`) | S | todo |
+| BA2 | Batch | A fault on a later item (or a failed status write) returns `INVALID` with `r0`=succeeded, `r1`=processed; only a first-item fault is a plain error (`Kernel.swift:774-783, 836`) | S | todo |
+| BA3 | Batch | `count*size` overflow rejected before any handle is resolved (`Kernel.swift:748-753`) | S | todo |
+| BA4 | Batch | `REGION_*` batches resolve the region before the loop: a bad handle fails the call (`Kernel.swift:758-759`) | S | todo |
+| BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | todo |
+| BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | todo |
+| CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | todo |
+| CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights and runs the lease handle-closed logic (`CapOps.swift:589-593`); C++ never decrements `holder_handles` | M | todo |
+| CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | todo |
+| CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | todo |
+| CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | todo |
+| CA6 | Caps | Closing the last handle destroys nothing except memory reap, loan, lease, reply, fault and suspend tokens; endpoints, signals, waitsets, windows, lines, streams, traps and parts persist until `CAP_DESTROY` or domain death (`CapOps.swift:522-532`) | M | todo |
+| CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | todo |
+| DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | todo |
+| TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | todo |
+| TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | todo |
+| TH3 | Threads | `THREAD_START` checks the pinned-CPU range before `AlreadyStarted`; floating home is the boot CPU (`ThreadOps.swift:165-185`) | S | todo |
+| TH4 | Threads | Killing a thread keeps SuspendRecords until their token is closed (C++ frees them, leaving dangling SuspendCaps) | S | todo |
+| IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | todo |
+| IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | todo |
+| IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | todo |
+| IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | todo |
+| IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | todo |
+| AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | todo |
+| RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | todo |
+| RG2 | Regions | `REGION_PROTECT` spans several mappings: `OUT_OF_RANGE` for holes, `INVALID` for subregions (`MemOps.swift:816-864`) | M | todo |
+| RG3 | Regions | `REGION_MAP`: a Window lacking map rights → `KIND_MISMATCH`; rights before exec check; no PTEs for `prot=None` (`MemOps.swift:619, 651, 714`) | S | todo |
+| LE1 | Leases | `LEASE_GRANT` once, only while minted; grants `copy\|hold\|watch \| (grantable & mask)` (`LeaseOps.swift:221-241`) | M | todo |
+| LE2 | Leases | `LEASE_DONE` right depends on phase (Hold while quiescing, Manage when clear); wrong phase → `LEASE_ENDING` (`LeaseOps.swift:263-289`) | S | todo |
+| PA1 | Parts | `PART_MINT`: MintPart only, phase held, bad RID → `INVALID`, charged to lease quota, r1 = rid (`LeaseOps.swift:1297-1341`) | M | todo |
+| PA2 | Parts | `PART_CLAIM` creates a child lease (rid, msi, quota 8), consumes the Part handle, returns the lease handle, FunctionMode decode, lease policy check (`LeaseOps.swift:1343-1408`) | L | todo |
+| PA3 | Parts | `PART_REVOKE`: MintPart right, first match, ends the child lease, OK or `INVALID` (`LeaseOps.swift:1411-1434`) | M | todo |
+| HO1 | HW_OP | Trap read/write: config space checks the bus range (`INVALID`); ports require rid 0, start port only; Firmware `UNSUPPORTED` (`LeaseOps.swift:1126-1163`) | S | todo |
+| DM1 | DMA | `DMA_DETACH` is polled: `BUSY` while the IOTLB sync is pending (handle kept); a failed sync quarantines, revokes and returns `BUSY` (`LeaseOps.swift:1577-1615`) | M | todo |
+| DM2 | DMA | Closing a loan handle without detaching fails closed: quarantines the stream (`LeaseOps.swift:1618-1651`) | M | todo |
+| DM3 | DMA | `DMA_ATTACH` requires memory Read, `WX` for writable access unless `maxProt==RW`, `BUSY` on a busy stream (`LeaseOps.swift:1452-1469`) | S | todo |
+| LN1 | Lines | `LINE_ACK` tracks re-pending (`again`), writes r at +4, `LEASE_ENDING` while draining; IRQ latches `again` (`LeaseOps.swift:1167-1199`) | S | todo |
+| EN1 | Entry | Timer entry also expires quiescing leases, steps restarting threads, advances severing leases (with L1, E) | S | todo |
+| EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | todo |
 
 ## Swift test → C++ coverage
 
@@ -66,4 +110,12 @@ Second comparison pass (CapOps, DomainOps, AddrOps, IPC, remaining lease/DMA ops
 
 | C++ behaviour | Swift behaviour | Reason |
 |---|---|---|
+| Full rollback on cap-insert/reserve failure (DOMAIN_CREATE, ENDPOINT/SIGNAL/WAITSET_CREATE, IPC_CALL, REGION_MAP window/hw map, DMA_ATTACH io_map) | Leaks the object and its charge | Swift bug; leaking quota is not behaviour worth matching |
+| `ADDR_WAIT` owner replacement detaches PI from the displaced owner | Leaves the old owner boosted | Swift bug (stale boost) |
+| DenyAndKill teardown runs after dispatch | Inline before the error returns | Same status to the caller; deferral keeps teardown out of handler bodies |
+| Per-entry draining-frame/loan sweeps and TLB-flush-epoch frame quarantine | Frames return to the free list immediately | C++ hardening (commits `d69333c`, `701e2ef`); no Swift test pins reuse-before-flush |
+| Untagged traps raise a `ForeignTrap` fault into the kernel; arm64 maps an x16 above 32 bits to UNSUPPORTED | HAL prints and powers off; arm64 truncates x16 | C++ follows the ABI spec (`7e4c3e4`) |
+| `FAULT_RESOLVE(EmulateReturn)` writes return registers | Treated as Resume | C++ follows the ABI spec (`cca3177`) |
+| `bad_handle = Kill` enforced | Parsed and stored only | C++ follows the ABI spec (`1a12bfd`) |
+| No ELF loader in `arch/` | `ElfLoader.swift` compiled but never called | Not functional (no caller) |
 | `THREAD_SET_TLS` does not store tls0/tls1 in the thread record | Stores them in `Thread.tls0/tls1` | Swift never reads them back (only hashing); the HAL frame holds the values |
