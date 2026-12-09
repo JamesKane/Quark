@@ -98,7 +98,7 @@ class KernelHwBase : protected KernelIpcBase {
     }
     for (u32 i = 0; i < rec.pages.raw(); ++i) {
       if (auto f = mem_get_frame(rec.memory, rec.mem_page.raw + i)) {
-        arenas_.frames.dec_dma_loan(*f);
+        arenas_.frames.dec_dma_loan(*f, flush_done_fn(hw));
       }
     }
     if (auto* m = arenas_.memories.get_idx_mut(rec.memory); m && m->dma_loans > 0) {
@@ -1287,7 +1287,7 @@ class KernelHwBase : protected KernelIpcBase {
                 if (auto im = hw.io_map(scopy.device_ctx, IoPage{r.iova_page.raw + i},
                                         arenas_.frames.phys_of(*f), r.access);
                     !im) {
-                  arenas_.frames.dec_dma_loan(*f);
+                  arenas_.frames.dec_dma_loan(*f, flush_done_fn(hw));
                   rollback_via_drain(i);
                   err(im.error()); return;
                 }

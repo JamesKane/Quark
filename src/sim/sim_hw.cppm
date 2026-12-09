@@ -7,6 +7,7 @@ module;
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -253,6 +254,8 @@ class SimHw {
   qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
   u64 completed_flush_epoch{0xFFFF'FFFF'FFFF'FFFFull};
+  bool fail_flushes{false};               // flush() epochs issued while set report Failed
+  std::set<u64> failed_flush_epochs{};
   qstd::Optional<u32> fail_map_after{};
   std::vector<qstd::Optional<Instant>> timers{};
   std::map<std::pair<u32, u8>, std::vector<u8>> frames{};
@@ -360,10 +363,12 @@ class SimHw {
   FlushEpoch flush(SlotIdx<DomainTag> space) {
     ++flush_count;
     flushed.push_back(space.raw());
+    if (fail_flushes) failed_flush_epochs.insert(next_epoch);
     return FlushEpoch{next_epoch++};
   }
 
   SyncStatus flush_status(FlushEpoch epoch) const noexcept {
+    if (failed_flush_epochs.count(epoch.raw) != 0u) return SyncStatus::Failed;
     return (epoch.raw <= completed_flush_epoch) ? SyncStatus::Done : SyncStatus::Pending;
   }
 

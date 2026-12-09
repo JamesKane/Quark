@@ -132,4 +132,49 @@ QTEST(frame_table_drain_transitions_and_corruption_detection) {
   }
 }
 
+// Every zero-ref transition (sharer, map ref, DMA loan) is fail-closed: a frame with a
+// recorded pending_flush drains unless the caller proves the epoch Done.
+QTEST(zero_ref_with_pending_flush_drains_unless_done) {
+  const auto never = FlushNeverKnownDone{};
+  const auto always = [](FlushEpoch) noexcept { return true; };
+  for (int kind = 0; kind < 3; ++kind) {
+    for (int proven_done = 0; proven_done < 2; ++proven_done) {
+      qstd::Array<FrameView, 2> backing{};
+      auto ft = FrameTable::init(backing, Granule::K4);
+      const auto f = ft.alloc();
+      QREQUIRE(f.has_value());
+      // Pin with the reference under test, drop the Memory sharer, then record an epoch.
+      if (kind == 1) QREQUIRE(ft.inc_map_ref(*f));
+      if (kind == 2) QREQUIRE(ft.inc_dma_loan(*f));
+      if (kind != 0) ft.dec_sharer(*f);
+      ft.record_pending_flush(*f, FlushEpoch{7u});
+      const auto drop = [&](auto done) {
+        if (kind == 0) ft.dec_sharer(*f, done);
+        if (kind == 1) ft.dec_map_ref(*f, done);
+        if (kind == 2) ft.dec_dma_loan(*f, done);
+      };
+      if (proven_done != 0) drop(always); else drop(never);
+      QEXPECT(ft.check_invariants());
+      const auto view = ft.get(*f);
+      QREQUIRE(view.has_value());
+      if (proven_done != 0) {
+        QEXPECT(view->holds<FrameFree>());
+        QEXPECT(ft.free_count() == 2u && ft.draining_count() == 0u);
+      } else {
+        const auto* dr = view->get_if<FrameDraining>();
+        QREQUIRE(dr != nullptr);
+        QEXPECT(dr->flush_epoch.raw == 7u);
+        QEXPECT(ft.free_count() == 1u && ft.draining_count() == 1u);
+      }
+    }
+  }
+  // Default predicate, no recorded epoch -> freed immediately (never-mapped frames).
+  qstd::Array<FrameView, 1> backing{};
+  auto ft = FrameTable::init(backing, Granule::K4);
+  const auto f = ft.alloc();
+  QREQUIRE(f.has_value());
+  ft.dec_sharer(*f);
+  QEXPECT(ft.free_count() == 1u && ft.draining_count() == 0u);
+}
+
 QTEST_MAIN("quark_frames_tests")

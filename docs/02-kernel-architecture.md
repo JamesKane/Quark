@@ -57,11 +57,12 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 - **Strict `W^X` Memory Objects:** `mem_create` accepts only `ReadOnly` or `ReadWrite` (the decoder rejects `ReadExec` and `None` with `WxViolation`). Executable memory is minted exclusively via `mem_clone_cow` with `ReadExec`, which requires the `Read` right and `DomainPolicy.exec_mint == PolicyRule::Allow`. The clone copies frames and calls `hw.sync_instructions(frame)` on each. A memory's `max_prot` bounds every mapping of it, and `check_invariants()` re-verifies this (`WxViolation`).
 - **Hierarchical `Region` AVL Tree (`range_tree.cppm`):** Each region tracks child subregions and mappings in an intrusive AVL tree augmented with `max_gap` for O(log N) first-fit kernel placement.
-- **Deferred Frame Reuse After TLB Flush:** Region unmap and protect call `hw.flush(space)` and record the returned `FlushEpoch` as each affected frame's `pending_flush`. When a `Memory` is destroyed and a frame's last sharer drops while `hw.flush_status(pending_flush) == SyncStatus::Pending`, the frame enters `FrameDraining{ flush_epoch }`. Each `Kernel::entry` sweeps draining frames back to `FrameFree` only once the epoch reports `Done`, so a later `Failed` keeps the frame out of circulation. Two paths free a frame immediately without consulting the epoch:
-  - the frame's epoch had **already** reported `Failed` when the `Memory` was destroyed;
-  - the frame's last reference is a mapping dropped by `dec_map_ref` after its `Memory` is gone.
+- **Fail-Closed Frame Reuse After TLB Flush:** Every path that removes live PTEs of pool frames calls `hw.flush(space)` and records the returned `FlushEpoch` as each affected frame's `pending_flush`:
+  - region unmap and region destroy (`unmap_and_free_mapping`);
+  - a partially installed `REGION_MAP` that is rolled back.
 
-  Both are fail-open gaps today.
+  An epoch that has already reported `Failed` is sticky; a later epoch never overwrites it (`note_frame_flush`). `FrameTable` has a single zero-reference transition, shared by dropping the last sharer, map ref or DMA loan. A frame with a `pending_flush` that `hw.flush_status` does not report `Done` enters `FrameDraining{ flush_epoch }` instead of the free list. `Kernel::entry` (and `MEM_CREATE`) sweeps draining frames back to `FrameFree` once the epoch reports `Done`. A `Failed` epoch keeps the frame quarantined permanently. The `HwDevice` contract requires strictly increasing epochs that complete in issue order, with `Failed` terminal.
+  - `REGION_PROTECT` flushes but does not track its epoch. It never frees frames, but a failed permission-downgrade shootdown is not yet detected.
 - *Not yet implemented:* resumable `K`-page step machines. CoW clone and bulk region map/unmap/protect currently complete within one entry, bounded only by the 64-item batch limit and arena/frame capacities.
 
 ---

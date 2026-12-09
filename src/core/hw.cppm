@@ -156,6 +156,9 @@ concept HwDevice = requires(H& hw,
   { hw.map_device(space, va, frame, access) } -> qstd::SameAs<qstd::Expected<void, ResourceError>>;
   { hw.unmap(space, va) };
   { hw.protect(space, va, prot) };
+  // TLB shootdown contract: `flush` returns strictly increasing epochs, and epochs complete in
+  // issue order (once epoch n is `Done`, every earlier epoch is `Done` or `Failed`). `Failed`
+  // is terminal. Frames whose last recorded epoch is not `Done` are never reused.
   { hw.flush(space) } -> qstd::SameAs<FlushEpoch>;
   { chw.flush_status(epoch) } -> qstd::SameAs<SyncStatus>;
 

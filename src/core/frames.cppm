@@ -40,6 +40,13 @@ struct FrameDraining {
 
 using FrameView = qstd::Variant<FrameReserved, FrameFree, FrameAllocated, FrameDraining>;
 
+/// Default flush-completion predicate for `FrameTable::dec_*`: no epoch is ever known `Done`,
+/// so any frame with a recorded `pending_flush` drains rather than being freed (fail-closed).
+/// The kernel passes `[&](FlushEpoch e) { return hw.flush_status(e) == SyncStatus::Done; }`.
+struct FlushNeverKnownDone {
+  constexpr bool operator()(FlushEpoch) const noexcept { return false; }
+};
+
 static_assert(qstd::is_trivially_destructible_v<FrameView>);
 static_assert(qstd::is_trivially_copyable_v<FrameView>);
 
@@ -167,29 +174,6 @@ class FrameTable {
     return true;
   }
 
-  /// Decrements sharers; if this was the last reference (sharers==1, dma_loans==0, map_refs==0)
-  /// and `drain_epoch` is set, transitions into `FrameDraining{*drain_epoch}` instead of freeing.
-  constexpr void dec_sharer_or_drain(
-      SlotIdx<FrameTag> idx, qstd::Optional<FlushEpoch> drain_epoch) noexcept {
-    const usize i = idx.index();
-    if (i >= frames_.size()) return;
-    auto* a = frames_[i].get_if<FrameAllocated>();
-    if (a == nullptr) return;
-    const u16 next_sharers = (a->sharers > 0) ? static_cast<u16>(a->sharers - 1u) : u16{0};
-    if (next_sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
-      if (drain_epoch) {
-        frames_[i] = FrameDraining{*drain_epoch};
-        ++draining_count_;
-      } else {
-        frames_[i] = FrameFree{free_head_};
-        free_head_ = idx;
-        ++free_count_;
-      }
-    } else {
-      a->sharers = next_sharers;
-    }
-  }
-
   constexpr bool inc_sharer(SlotIdx<FrameTag> idx) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return false;
@@ -201,16 +185,16 @@ class FrameTable {
     return true;
   }
 
-  constexpr void dec_sharer(SlotIdx<FrameTag> idx) noexcept {
+  /// Drops one sharer (a Memory page entry). See `release_last_ref` for the zero-ref transition.
+  template <typename DoneFn = FlushNeverKnownDone>
+  constexpr void dec_sharer(SlotIdx<FrameTag> idx, DoneFn done = {}) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return;
     auto* a = frames_[i].get_if<FrameAllocated>();
     if (a == nullptr) return;
     const u16 next_sharers = (a->sharers > 0) ? static_cast<u16>(a->sharers - 1u) : u16{0};
     if (next_sharers == 0 && a->dma_loans == 0 && a->map_refs == 0) {
-      frames_[i] = FrameFree{free_head_};
-      free_head_ = idx;
-      ++free_count_;
+      release_last_ref(idx, a->pending_flush, done);
     } else {
       a->sharers = next_sharers;
     }
@@ -227,16 +211,15 @@ class FrameTable {
     return true;
   }
 
-  constexpr void dec_dma_loan(SlotIdx<FrameTag> idx) noexcept {
+  template <typename DoneFn = FlushNeverKnownDone>
+  constexpr void dec_dma_loan(SlotIdx<FrameTag> idx, DoneFn done = {}) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return;
     auto* a = frames_[i].get_if<FrameAllocated>();
     if (a == nullptr) return;
     const u16 next_loans = (a->dma_loans > 0) ? static_cast<u16>(a->dma_loans - 1u) : u16{0};
     if (a->sharers == 0 && next_loans == 0 && a->map_refs == 0) {
-      frames_[i] = FrameFree{free_head_};
-      free_head_ = idx;
-      ++free_count_;
+      release_last_ref(idx, a->pending_flush, done);
     } else {
       a->dma_loans = next_loans;
     }
@@ -253,16 +236,15 @@ class FrameTable {
     return true;
   }
 
-  constexpr void dec_map_ref(SlotIdx<FrameTag> idx) noexcept {
+  template <typename DoneFn = FlushNeverKnownDone>
+  constexpr void dec_map_ref(SlotIdx<FrameTag> idx, DoneFn done = {}) noexcept {
     const usize i = idx.index();
     if (i >= frames_.size()) return;
     auto* a = frames_[i].get_if<FrameAllocated>();
     if (a == nullptr) return;
     const u16 next_maps = (a->map_refs > 0) ? static_cast<u16>(a->map_refs - 1u) : u16{0};
     if (a->sharers == 0 && a->dma_loans == 0 && next_maps == 0) {
-      frames_[i] = FrameFree{free_head_};
-      free_head_ = idx;
-      ++free_count_;
+      release_last_ref(idx, a->pending_flush, done);
     } else {
       a->map_refs = next_maps;
     }
@@ -307,6 +289,25 @@ class FrameTable {
   }
 
  private:
+  /// Single zero-reference transition shared by every `dec_*` (fail-closed TLB shootdown):
+  /// a frame whose last recorded unmap/protect flush epoch is not known `Done` enters
+  /// `FrameDraining` instead of the free list. `Kernel::sweep_draining_frames` frees it once the
+  /// epoch reports `Done`; a `Failed` epoch keeps it out of circulation permanently.
+  template <typename DoneFn>
+  constexpr void release_last_ref(SlotIdx<FrameTag> idx,
+                                  qstd::Optional<FlushEpoch> pending,
+                                  DoneFn& done) noexcept {
+    const usize i = idx.index();
+    if (pending && !done(*pending)) {
+      frames_[i] = FrameDraining{*pending};
+      ++draining_count_;
+    } else {
+      frames_[i] = FrameFree{free_head_};
+      free_head_ = idx;
+      ++free_count_;
+    }
+  }
+
   constexpr FrameTable(qstd::Span<FrameView> frames,
                        qstd::Optional<SlotIdx<FrameTag>> free_head,
                        u32 free_count,

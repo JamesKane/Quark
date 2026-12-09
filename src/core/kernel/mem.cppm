@@ -52,16 +52,7 @@ class KernelMemBase : protected KernelStateBase {
         next = chunk->next;
         for (usize i = 0; i < kPageChunkEntries; ++i) {
           if (chunk->entries[i].frame) {
-            const SlotIdx<FrameTag> fidx = *chunk->entries[i].frame;
-            qstd::Optional<FlushEpoch> drain_ep{};
-            if (auto view = arenas_.frames.get(fidx)) {
-              if (const auto* a = view->get_if<FrameAllocated>();
-                  a != nullptr && a->pending_flush &&
-                  hw.flush_status(*a->pending_flush) == SyncStatus::Pending) {
-                drain_ep = *a->pending_flush;
-              }
-            }
-            arenas_.frames.dec_sharer_or_drain(fidx, drain_ep);
+            arenas_.frames.dec_sharer(*chunk->entries[i].frame, flush_done_fn(hw));
           }
         }
       }
@@ -335,6 +326,7 @@ class KernelMemBase : protected KernelStateBase {
           for (u32 j = 0; j < i; ++j) {
             hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
           }
+          if (i > 0) (void)hw.flush(reg_copy.owner.idx);  // Device MMIO: no pool frames to drain
           arenas_.mappings.release(mid_rec->idx);
           refund_objects(reg_copy.owner.idx, 1u);
           return qstd::Unexpected{SyscallError{mr.error()}};
@@ -416,16 +408,27 @@ class KernelMemBase : protected KernelStateBase {
       return qstd::Unexpected{SyscallError{mid_rec.error()}};
     }
 
+    // Undo the first `installed` PTEs. They were live, so another CPU may already cache them:
+    // flush and record the epoch on each frame before dropping its map ref.
+    auto rollback_installed = [&](u32 installed) noexcept {
+      if (installed == 0) return;
+      for (u32 j = 0; j < installed; ++j) {
+        hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
+      }
+      const FlushEpoch rb_ep = hw.flush(reg_copy.owner.idx);
+      for (u32 j = 0; j < installed; ++j) {
+        if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
+          note_frame_flush(hw, *pf, rb_ep);
+          arenas_.frames.dec_map_ref(*pf, flush_done_fn(hw));
+        }
+      }
+    };
+
     // Install PTEs in hardware
     for (u32 i = 0; i < pages.raw(); ++i) {
       auto frame = mem_get_frame(mres->id.idx, backing_page.raw + i);
       if (!frame) {
-        for (u32 j = 0; j < i; ++j) {
-          hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
-          if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
-            arenas_.frames.dec_map_ref(*pf);
-          }
-        }
+        rollback_installed(i);
         arenas_.mappings.release(mid_rec->idx);
         refund_objects(reg_copy.owner.idx, 1u);
         return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
@@ -434,12 +437,7 @@ class KernelMemBase : protected KernelStateBase {
       if (auto mr = hw.map(reg_copy.owner.idx, page_va, arenas_.frames.phys_of(*frame), prot,
                            mem_copy.coherence);
           !mr) {
-        for (u32 j = 0; j < i; ++j) {
-          hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
-          if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
-            arenas_.frames.dec_map_ref(*pf);
-          }
-        }
+        rollback_installed(i);
         arenas_.mappings.release(mid_rec->idx);
         refund_objects(reg_copy.owner.idx, 1u);
         return qstd::Unexpected{SyscallError{mr.error()}};
@@ -555,8 +553,8 @@ class KernelMemBase : protected KernelStateBase {
     if (const auto* mb = backing.get_if<MapBackingMemory>()) {
       for (u32 i = 0; i < pages.raw(); ++i) {
         if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
-          arenas_.frames.record_pending_flush(*pf, ep);
-          arenas_.frames.dec_map_ref(*pf);
+          note_frame_flush(hw, *pf, ep);
+          arenas_.frames.dec_map_ref(*pf, flush_done_fn(hw));
         }
       }
     }
@@ -593,8 +591,8 @@ class KernelMemBase : protected KernelStateBase {
     if (const auto* mb = backing.get_if<MapBackingMemory>()) {
       for (u32 i = 0; i < pages; ++i) {
         if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
-          arenas_.frames.record_pending_flush(*pf, ep);
-          arenas_.frames.dec_map_ref(*pf);
+          note_frame_flush(hw, *pf, ep);
+          arenas_.frames.dec_map_ref(*pf, flush_done_fn(hw));
         }
       }
     }

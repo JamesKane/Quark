@@ -485,6 +485,28 @@ class KernelStateBase {
     return RegionRights(RegionRight::MapRo);
   }
 
+  /// Flush-completion predicate for `FrameTable::dec_*`: only a `Done` epoch lets a frame
+  /// with a recorded `pending_flush` go straight back to the free list.
+  template <HwDevice H>
+  static constexpr auto flush_done_fn(const H& hw) noexcept {
+    return [&hw](FlushEpoch e) noexcept { return hw.flush_status(e) == SyncStatus::Done; };
+  }
+
+  /// Records `ep` as the frame's pending TLB-flush epoch. A recorded epoch that has already
+  /// reported `Failed` is sticky: a later epoch never overwrites it, so the frame cannot be
+  /// freed on the strength of a newer, successful flush that did not cover the failed one.
+  template <HwDevice H>
+  void note_frame_flush(const H& hw, SlotIdx<FrameTag> fidx, FlushEpoch ep) noexcept {
+    if (auto view = arenas_.frames.get(fidx)) {
+      if (const auto* a = view->get_if<FrameAllocated>();
+          a != nullptr && a->pending_flush &&
+          hw.flush_status(*a->pending_flush) == SyncStatus::Failed) {
+        return;
+      }
+    }
+    arenas_.frames.record_pending_flush(fidx, ep);
+  }
+
   template <HwDevice H>
   void sweep_draining_frames(const H& hw) noexcept {
     if (arenas_.frames.draining_count() == 0) return;

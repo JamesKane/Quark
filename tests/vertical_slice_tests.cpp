@@ -943,4 +943,123 @@ QTEST(cap_insert_exhaustion_rollback) {
   QEXPECT(k.arenas().memories.live_count() == live_mems_before);
 }
 
+// ---------------------------------------------------------------------------
+// Fail-closed frame reuse: a Failed TLB-flush epoch quarantines the frame forever,
+// and a Failed epoch is never overwritten by a later successful flush.
+// ---------------------------------------------------------------------------
+namespace {
+struct FlushFixture {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  Optional<Kernel> k{};
+  BootHandles h{};
+  SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  UserPtr scratch = UserPtr::from_raw(kScratchVa).value();
+
+  bool boot() {
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!booted.has_value()) return false;
+    k = Optional<Kernel>{move(booted->kernel)};
+    h = booted->handles;
+    install_scratch_page(hw, root_dom);
+    return true;
+  }
+  Optional<u64> mem_create() {
+    auto r = invoke_syscall(*k, hw, syscall::kMemCreate,
+        {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+    if (!r || r->comp.status != Status::Ok) return nullopt;
+    return r->comp.r0;
+  }
+  Optional<u64> map(u64 mem_h) {
+    Array<u8, MapItem::kSize> buf{};
+    Span<u8> mi(buf);
+    mi[0x04] = static_cast<u8>(PageProt::ReadWrite);
+    write_u64_le(mi, 0x08, mem_h);
+    write_u32_le(mi, 0x14, 1u);
+    write_u64_le(mi, 0x18, 0xFFFF'FFFF'FFFF'FFFFull);  // Any VA
+    if (!hw.write_user(root_dom, scratch, mi).has_value()) return nullopt;
+    auto r = invoke_syscall(*k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    if (!r || r->comp.r0 != 1u || !hw.read_user(root_dom, scratch, mi).has_value()) return nullopt;
+    return read_u64_le(mi, 0x20);
+  }
+  bool unmap(u64 va) {
+    Array<u8, RangeItem::kSize> buf{};
+    write_u64_le(Span<u8>(buf), 0x08, va);
+    write_u32_le(Span<u8>(buf), 0x10, 1u);
+    if (!hw.write_user(root_dom, scratch, buf).has_value()) return false;
+    auto r = invoke_syscall(*k, hw, syscall::kRegionUnmap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    return r && r->comp.r0 == 1u;
+  }
+  bool close(u64 hid) {
+    Array<u8, CloseItem::kSize> buf{};
+    write_u64_le(Span<u8>(buf), 0x08, hid);
+    if (!hw.write_user(root_dom, scratch, buf).has_value()) return false;
+    auto r = invoke_syscall(*k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+    return r && r->comp.r0 == 1u;
+  }
+  bool tick() { return invoke_syscall(*k, hw, syscall::kTimeNow).has_value(); }
+  u32 free_count() const { return k->arenas().frames.free_count(); }
+  u32 draining() const { return k->arenas().frames.draining_count(); }
+};
+}  // namespace
+
+QTEST(failed_flush_quarantines_frame) {
+  FlushFixture fx{};
+  QREQUIRE(fx.boot());
+  const u32 free_before = fx.free_count();
+  const auto mem = fx.mem_create();
+  QREQUIRE(mem.has_value());
+  const auto va = fx.map(*mem);
+  QREQUIRE(va.has_value());
+
+  fx.hw.fail_flushes = true;  // The unmap's TLB shootdown fails
+  QREQUIRE(fx.unmap(*va));
+  fx.hw.fail_flushes = false;
+  QREQUIRE(fx.close(*mem));  // Last sharer gone: frame must NOT return to the free list
+  QEXPECT(fx.free_count() == free_before - 1u);
+  QEXPECT(fx.draining() == 1u);
+
+  // Later successful flushes and sweeps never release it
+  fx.hw.complete_flushes();
+  QREQUIRE(fx.tick());
+  QREQUIRE(fx.tick());
+  QEXPECT(fx.free_count() == free_before - 1u);
+  QEXPECT(fx.draining() == 1u);
+}
+
+QTEST(failed_flush_epoch_is_sticky_across_later_flushes) {
+  FlushFixture fx{};
+  QREQUIRE(fx.boot());
+  const u32 free_before = fx.free_count();
+  const auto mem = fx.mem_create();
+  QREQUIRE(mem.has_value());
+  const auto va1 = fx.map(*mem);
+  const auto va2 = fx.map(*mem);  // Same frame mapped twice
+  QREQUIRE(va1.has_value() && va2.has_value() && *va1 != *va2);
+
+  fx.hw.fail_flushes = true;
+  QREQUIRE(fx.unmap(*va1));  // Failed epoch recorded on the frame
+  fx.hw.fail_flushes = false;
+  QREQUIRE(fx.unmap(*va2));  // Newer, successful epoch must not overwrite the failed one
+  QREQUIRE(fx.close(*mem));
+  QREQUIRE(fx.tick());
+  QEXPECT(fx.free_count() == free_before - 1u);
+  QEXPECT(fx.draining() == 1u);
+}
+
+QTEST(done_flush_frees_frame_immediately) {
+  FlushFixture fx{};
+  QREQUIRE(fx.boot());
+  const u32 free_before = fx.free_count();
+  const auto mem = fx.mem_create();
+  QREQUIRE(mem.has_value());
+  const auto va = fx.map(*mem);
+  QREQUIRE(va.has_value());
+  QREQUIRE(fx.unmap(*va));
+  QREQUIRE(fx.close(*mem));
+  QEXPECT(fx.free_count() == free_before);
+  QEXPECT(fx.draining() == 0u);
+}
+
 QTEST_MAIN("vertical_slice")
