@@ -3,7 +3,8 @@
 //   1. BootInfo + TimeNow + MemCreate + RegionMap + EL0 MMU RW (MARK 0x1337/0xCAFE)
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain ASID/nG TLB isolation (same VA 0x1_0005_0000) + FP/SIMD isolation (MARK ASID+FP)
-//   4. Real EL0 Data Abort + FaultBind + demand-map + FaultResolve(Resume) (MARK FAULT)
+//   4. Real EL0 Data Abort + FaultBind + demand-map + FaultResolve(Resume), then a legacy
+//      `svc #0` reflected as ForeignTrap + FaultResolve(Resume) (MARK FAULT)
 //   5. Real GICv2 + CNTV timer IRQ + ExitIdle WFI wakeup via timed IpcRecv (MARK TIMER)
     .arch armv8-a+fp+simd
     .section .rodata.user_smoke, "a"
@@ -33,26 +34,26 @@ arm64_user_smoke_start:
     ldr  x21, [x19, #0x38]    // x21 = root_sched
 
     // TimeNow (0x38)
-    mov  x8, #0x38
+    mov  x16, #0x38
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     cbz  x1, .Lfail
 
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
-    mov  x8, #0x18
+    mov  x16, #0x18
     mov  x0, #1
     mov  x1, #2               // PageProt::ReadWrite
     mov  x2, #0               // CoherenceClass::Cached
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x9, x1               // x9 = root_priv_mem
 
@@ -86,38 +87,38 @@ arm64_user_smoke_start:
     // 2. Create child domain, map child code (W^X MemCloneCow), stack, private page
     // -----------------------------------------------------------------------
     // DomainCreate (0x06): frames=16, objects=32, policy=0
-    mov  x8, #0x06
+    mov  x16, #0x06
     mov  x0, #16
     mov  x1, #32
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x22, x1              // x22 = child_dom
 
     // DomainRootRegion (0x3B): x23 = child_root_region
-    mov  x8, #0x3B
+    mov  x16, #0x3B
     mov  x0, x22
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x23, x1              // x23 = child_root_region
 
     // Create RW staging page for child code, map at root va_page=0x51 (0x0001_0005_1000)
-    mov  x8, #0x18
+    mov  x16, #0x18
     mov  x0, #1
     mov  x1, #2               // ReadWrite
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x28, x1              // x28 = tmp_code_mem
 
@@ -144,14 +145,14 @@ arm64_user_smoke_start:
 .Lcopy_child_done:
 
     // MemCloneCow (0x19): clone tmp_code_mem as ReadExec (3) -> child_code_mem
-    mov  x8, #0x19
+    mov  x16, #0x19
     mov  x0, x28
     mov  x1, #3               // PageProt::ReadExec
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x9, x1               // x9 = child_code_mem
 
@@ -164,14 +165,14 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
 
     // Create & map child stack at child va_page=0x20 (0x0001_0002_0000, RW)
-    mov  x8, #0x18
+    mov  x16, #0x18
     mov  x0, #1
     mov  x1, #2
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x0, x23
     mov  x2, #2
@@ -180,14 +181,14 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
 
     // Create & map child private data page at SAME VA 0x0001_0005_0000 (va_page=0x50, RW)
-    mov  x8, #0x18
+    mov  x16, #0x18
     mov  x0, #1
     mov  x1, #2
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x0, x23
     mov  x2, #2
@@ -196,25 +197,25 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
 
     // EndpointCreate (0x1F): x24 = ipc_ep, x25 = fault_ep
-    mov  x8, #0x1F
+    mov  x16, #0x1F
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x24, x1
 
-    mov  x8, #0x1F
+    mov  x16, #0x1F
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x25, x1
 
@@ -225,30 +226,30 @@ arm64_user_smoke_start:
     mov  w10, #0x0006         // Call | Recv
     strh w10, [x9, #0x04]
     str  x24, [x9, #0x08]     // h = ipc_ep
-    mov  x8, #0x03
+    mov  x16, #0x03
     mov  x0, x22              // dst_domain = child_dom
     mov  x1, x9               // items_va
     mov  x2, #1               // count = 1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     ldr  x26, [x9, #0x10]     // x26 = child_ep
 
     // FaultBind (0x12): bind fault_ep to child_dom
-    mov  x8, #0x12
+    mov  x16, #0x12
     mov  x0, x22              // target = child_dom
     mov  x1, x25              // endpoint = fault_ep
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
 
     // ThreadCreate (0x0A): child_dom, pc=0x0001_0001_0000, sp=0x0001_0002_1000, arg=child_ep
-    mov  x8, #0x0A
+    mov  x16, #0x0A
     mov  x0, x22
     movz x1, #0x0000
     movk x1, #0x0001, lsl #16
@@ -259,19 +260,19 @@ arm64_user_smoke_start:
     mov  x3, x26
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x27, x1              // x27 = child_thread
 
     // ThreadStart (0x0B): child_thread, root_sched, cpu=0 (floating)
-    mov  x8, #0x0B
+    mov  x16, #0x0B
     mov  x0, x27
     mov  x1, x21
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
 
     // -----------------------------------------------------------------------
@@ -307,14 +308,14 @@ arm64_user_smoke_start:
     str  x9, [sp, #0]
 
     // IpcCall (0x20): ep=ipc_ep, msg=sp, deadline=-1 (DeadlineNever)
-    mov  x8, #0x20
+    mov  x16, #0x20
     mov  x0, x24
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
 
     // Verify child replied with tag == 0x142
@@ -366,14 +367,14 @@ arm64_user_smoke_start:
     // 4. Real EL0 Data Abort + FaultBind + Demand-Map + FaultResolve(Resume)
     // -----------------------------------------------------------------------
     // IpcRecv (0x21) on fault_ep (x25), deadline = -1
-    mov  x8, #0x21
+    mov  x16, #0x21
     mov  x0, x25
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x28, x1              // x28 = fault_token
 
@@ -394,14 +395,14 @@ arm64_user_smoke_start:
     b.ne .Lfail
 
     // Allocate 1 RW page and demand-map it into child_root_region at va_page=0x60
-    mov  x8, #0x18
+    mov  x16, #0x18
     mov  x0, #1
     mov  x1, #2
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x0, x23
     mov  x2, #2
@@ -410,25 +411,63 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
 
     // FaultResolve (0x13): token=x28, disposition=0 (FaultResume)
-    mov  x8, #0x13
+    mov  x16, #0x13
     mov  x0, x28
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
+    cbnz x0, .Lfail
+
+    // Second fault: child issues a legacy `svc #0` (not the Quark ABI's `svc #0x510`), which
+    // the kernel MUST reflect as FaultClass::ForeignTrap (4) instead of executing a syscall.
+    mov  x16, #0x21
+    mov  x0, x25
+    mov  x1, sp
+    mov  x2, #-1
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    mov  x28, x1              // x28 = fault_token
+    ldr  w9, [sp, #0x30]      // fault_class == 4 (ForeignTrap)
+    cmp  w9, #4
+    b.ne .Lfail
+    ldr  x9, [sp, #0x48]      // code = ESR: EC == 0x15 (SVC64), imm16 == 0
+    lsr  x10, x9, #26
+    and  x10, x10, #0x3F
+    cmp  x10, #0x15
+    b.ne .Lfail
+    and  x10, x9, #0xFFFF
+    cbnz x10, .Lfail
+    ldr  x9, [sp, #0x40]      // pc = the svc itself, inside child text page 0x0001_0001_0000
+    lsr  x9, x9, #12
+    movz x10, #0x0010
+    movk x10, #0x0010, lsl #16 // 0x0001_0001_0000 >> 12 = 0x10_0010
+    cmp  x9, x10
+    b.ne .Lfail
+    mov  x16, #0x13           // FaultResolve(token, FaultResume) -> child continues after svc
+    mov  x0, x28
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
     cbnz x0, .Lfail
 
     // Wait for child's confirmation IpcCall on ipc_ep (tag == 0xFA17)
-    mov  x8, #0x21
+    mov  x16, #0x21
     mov  x0, x24
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     mov  x28, x1              // x28 = reply_token
     ldr  x9, [sp, #0]
@@ -442,14 +481,14 @@ arm64_user_smoke_start:
     str  x28, [x9, #0x08]     // token
     mov  x10, sp
     str  x10, [x9, #0x10]     // msg
-    mov  x8, #0x22
+    mov  x16, #0x22
     mov  x0, x9
     mov  x1, #1
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
 
     // MARK 3: FAULT
@@ -458,14 +497,14 @@ arm64_user_smoke_start:
     bl   .Ldebug_mark
 
     // Yield once so child enters timed IpcRecv (1 ms) -> arms CNTV_CVAL_EL0 while root runs in EL0!
-    mov  x8, #0x0D
+    mov  x16, #0x0D
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
 
     // Spin in EL0 (exercising el0_irq_handler kind==1 when child's 1 ms timer fires!)
     // then yield so child can run once its timer wakes it and send IpcCall(tag = 0x71E5).
@@ -474,22 +513,22 @@ arm64_user_smoke_start:
 .Lspin_el0:
     subs x9, x9, #1
     b.ne .Lspin_el0
-    mov  x8, #0x0D            // ThreadYield
+    mov  x16, #0x0D            // ThreadYield
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
-    mov  x8, #0x21            // IpcRecv(ipc_ep, sp, DeadlinePoll=0)
+    svc  #0x510
+    mov  x16, #0x21            // IpcRecv(ipc_ep, sp, DeadlinePoll=0)
     mov  x0, x24
     mov  x1, sp
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cmp  x0, #0x07            // Status::WouldBlock
     b.eq .Lwait_el0_irq
     cbnz x0, .Lfail_step5
@@ -504,39 +543,39 @@ arm64_user_smoke_start:
     str  x28, [x9, #0x08]
     mov  x10, sp
     str  x10, [x9, #0x10]
-    mov  x8, #0x22
+    mov  x16, #0x22
     mov  x0, x9
     mov  x1, #1
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail_step5
 
     // DomainKill (0x07) child_dom -> exercises space_retire() while EL1 runs on boot_l1_table!
-    mov  x8, #0x07
+    mov  x16, #0x07
     mov  x0, x22
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail_step5
 
     // -----------------------------------------------------------------------
     // 5. Real Hardware Timer IRQ + ExitIdle WFI via timed IpcRecv
     // -----------------------------------------------------------------------
     // t0 = TimeNow()
-    mov  x8, #0x38
+    mov  x16, #0x38
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail_step5
     mov  x28, x1              // x28 = t0
 
@@ -546,26 +585,26 @@ arm64_user_smoke_start:
     add  x28, x28, x9
 
     // IpcRecv (0x21) on ipc_ep with deadline -> MUST return Status::TimedOut (0x08)!
-    mov  x8, #0x21
+    mov  x16, #0x21
     mov  x0, x24
     mov  x1, sp
     mov  x2, x28
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cmp  x0, #0x08            // Status::TimedOut
     b.ne .Lfail_step5
 
     // t1 = TimeNow(); verify t1 >= deadline
-    mov  x8, #0x38
+    mov  x16, #0x38
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail_step5
     cmp  x1, x28
     b.lo .Lfail_step5
@@ -576,14 +615,14 @@ arm64_user_smoke_start:
     bl   .Ldebug_mark
 
     // DebugOp(finish=1, code=0) -> clean ExitHalt{0}!
-    mov  x8, #0x39
+    mov  x16, #0x39
     mov  x0, #1
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
 
 .Lfail_step5:
     mov  x1, #5
@@ -591,13 +630,13 @@ arm64_user_smoke_start:
 .Lfail:
     mov  x1, #1
 .Lfail_code:
-    mov  x8, #0x39
+    mov  x16, #0x39
     mov  x0, #1
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     b    .Lfail_code
 
 // Helper: .Lmap_one(x0=region, x1=mem, x2=prot, x3=va_page) -> x0=status
@@ -611,23 +650,23 @@ arm64_user_smoke_start:
     mov  w10, #1
     str  w10, [x9, #0x14]     // pages = 1
     str  x3,  [x9, #0x18]     // va_page
-    mov  x8, #0x1C
+    mov  x16, #0x1C
     mov  x1, x9               // items_va
     mov  x2, #1               // count = 1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     ret
 
 // Helper: .Ldebug_mark(x1=a, x2=b)
 .Ldebug_mark:
-    mov  x8, #0x39
+    mov  x16, #0x39
     mov  x0, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lfail
     ret
 
@@ -663,14 +702,14 @@ arm64_user_smoke_start:
     ins  v0.d[1], x13
 
     // IpcRecv (0x21) from root on child_ep
-    mov  x8, #0x21
+    mov  x16, #0x21
     mov  x0, x19
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lchild_fail
     mov  x20, x1              // x20 = reply_token
 
@@ -717,14 +756,14 @@ arm64_user_smoke_start:
     str  x20, [x9, #0x08]     // token
     mov  x10, sp
     str  x10, [x9, #0x10]     // msg
-    mov  x8, #0x22
+    mov  x16, #0x22
     mov  x0, x9
     mov  x1, #1
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lchild_fail
 
     // Trigger real EL0 Data Abort by writing to unmapped VA 0x0001_0006_0000!
@@ -740,42 +779,51 @@ arm64_user_smoke_start:
     cmp  x11, x12
     b.ne .Lchild_fail
 
+    // Legacy pre-ABI trap (`svc #0`, number in x8): MUST NOT run TimeNow. The kernel reflects it
+    // as ForeignTrap; root resumes us after the svc with x0 untouched (no syscall completion).
+    movz x0, #0xBEEF
+    mov  x8, #0x38
+    svc  #0
+    movz x9, #0xBEEF
+    cmp  x0, x9
+    b.ne .Lchild_fail
+
     // Confirm fault recovery to root via IpcCall(tag = 0xFA17)
     stp  xzr, xzr, [sp, #0]
     stp  xzr, xzr, [sp, #16]
     stp  xzr, xzr, [sp, #32]
     movz x9, #0xFA17
     str  x9, [sp, #0]
-    mov  x8, #0x20
+    mov  x16, #0x20
     mov  x0, x19
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lchild_fail
 
     // Sleep 1 ms via timed IpcRecv while root spins in EL0 (exercises el0_irq_handler!)
-    mov  x8, #0x38            // TimeNow
+    mov  x16, #0x38            // TimeNow
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lchild_fail
     movz x9, #0x4240
     movk x9, #0x000F, lsl #16 // 1,000,000 ns (1 ms)
     add  x2, x1, x9
-    mov  x8, #0x21            // IpcRecv(child_ep, sp, t0 + 1ms) -> TimedOut (0x08)
+    mov  x16, #0x21            // IpcRecv(child_ep, sp, t0 + 1ms) -> TimedOut (0x08)
     mov  x0, x19
     mov  x1, sp
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cmp  x0, #0x08
     b.ne .Lchild_fail
 
@@ -785,36 +833,36 @@ arm64_user_smoke_start:
     stp  xzr, xzr, [sp, #32]
     movz x9, #0x71E5
     str  x9, [sp, #0]
-    mov  x8, #0x20
+    mov  x16, #0x20
     mov  x0, x19
     mov  x1, sp
     mov  x2, #-1
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     cbnz x0, .Lchild_fail
 
     // ThreadExit (0x0C) cleanly
-    mov  x8, #0x0C
+    mov  x16, #0x0C
     mov  x0, #0
     mov  x1, #0
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
 
     // Confirm child failure immediately via DebugOp(finish=1, code=9) instead of hanging root
 .Lchild_fail:
-    mov  x8, #0x39
+    mov  x16, #0x39
     mov  x0, #1
     mov  x1, #9
     mov  x2, #0
     mov  x3, #0
     mov  x4, #0
     mov  x5, #0
-    svc  #0
+    svc  #0x510
     b    .Lchild_fail
     .balign 16
 .Lchild_worker_end:

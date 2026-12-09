@@ -1,6 +1,6 @@
 # 03. Wire ABI v1, Codegen & Benchmarking
 
-Quark C++26 defines **wire compatibility** with Quark ABI v1 (`abi/v1.abi`) across all three target architectures. The decoder, wire structs and generated headers implement it fully; the bare-metal kernels' trap-side decoding of the call number does not yet conform (§1.1).
+Quark C++26 defines **wire compatibility** with Quark ABI v1 (`abi/v1.abi`) across all three target architectures. The decoder, wire structs, generated headers and bare-metal trap decoding implement it (§1.1 lists the one remaining deviation, amd64 `tls1`).
 
 ---
 
@@ -21,17 +21,24 @@ See [rv64-abi.md](rv64-abi.md) for the normative RV64 register-image layouts.
 
 ### 1.1 Bare-Metal Conformance Status
 
-The table above is normative, and the generated `include/quark/syscall.h` wrappers (`quark_syscall6`) follow it. **The bare-metal kernels in `arch/*/main.cpp` do not yet decode the trap side of it**, and `arch/*/user_smoke.S` is written against what the kernels actually do:
+The table above is normative. The generated `include/quark/syscall.h` wrappers (`quark_syscall6`), the bare-metal kernels and `arch/*/user_smoke.S` all follow it. The kernels decode the trap side with the shared, host-tested `arch/common/syscall_abi.hpp` (`decode_tagged_syscall`, `decode_arm64_svc`; `tests/syscall_abi_tests.cpp`):
 
 | Aspect | Normative | AMD64 kernel | ARM64 kernel | RV64 kernel |
 |---|---|---|---|---|
-| Call number | Tagged `0x5100_0000 \| n` (amd64/rv64); `x16 = n` (arm64) | Low 32 bits of `rax` passed as-is; tag neither required nor stripped | Taken from **`x8`** | Low 32 bits of `a7` passed as-is; tag neither required nor stripped |
-| Trap instruction check | `svc #0x510` only (arm64) | — | Any `svc` immediate accepted | — |
-| Foreign traps → `FaultClass::ForeignTrap` | Required | Not implemented (untagged numbers reach the decoder) | Not implemented | Not implemented |
+| Call number | Tagged `0x5100_0000 \| n` (amd64/rv64); `x16 = n` (arm64) | Conforms | Conforms (`x16`)\* | Conforms |
+| Trap instruction check | `svc #0x510` only (arm64) | — | Conforms | — |
+| Foreign traps → `FaultClass::ForeignTrap` | Required | Conforms (`code = rax`)\* | Conforms (`code = ESR`)\* | Conforms (`code = a7`)\* |
 | Return status / results | As table | Conforms (`rax`; `rdi`, `rsi`, `rdx`) | Conforms (`x0`; `x1`–`x3`) | Conforms (`a0`; `a1`–`a3`) |
 | Thread pointers (`THREAD_SET_TLS`) | `tls0`/`tls1` per table | `fs_base` only; `tls1` (`gs_base`) ignored | Conforms (`TPIDR_EL0`, `TPIDRRO_EL0`) | `tp` only (`tls1` ignored, as rv64-abi.md specifies) |
 
-Consequence: a user program built with `quark_syscall6` reaches the wrong syscall on all three bare-metal kernels. On amd64 and rv64 the tagged number decodes to `UNSUPPORTED`; on arm64 the number is read from the wrong register. The kernels and `user_smoke.S` have not been brought into conformance yet; the table above remains the specification.
+\* Implementation choices where §1 is silent:
+- **arm64 out-of-range `x16`:** `svc #0x510` with `x16` above 32 bits is still treated as a syscall and decodes to `UNSUPPORTED`. On amd64/rv64, set upper bits fail the tag check and become a `ForeignTrap`.
+- **`ForeignTrap` code and pc:** `code` is the raw number register (the ESR on arm64), and `pc` is the address of the trap instruction itself. The trap frame's resume address stays past the instruction, so `FAULT_RESOLVE(Resume)` continues after it with the registers untouched (no syscall completion is written).
+- **AMD64 and ARM64 `code`:** rv64-abi.md specifies `code = a7` for RV64. No arch-specific document fixes `code` for AMD64 or ARM64.
+
+The QEMU smoke tests exercise this: the child domain issues a legacy untagged trap (`svc #0` with `x8` on arm64, untagged `rax`/`a7` on amd64/rv64), and the root checks the delivered `ForeignTrap` fault, resumes the child, and the child checks its registers were not overwritten. An untagged trap from a thread with no fault binding now escalates through the normal fault stages (ultimately domain teardown) instead of returning `UNSUPPORTED`.
+
+**Not yet implemented:** `FAULT_RESOLVE(EmulateReturn)` decodes but behaves exactly like `Resume`. `apply_fault_disposition` never writes the supplied return values into the thread's registers, so a fault handler cannot yet emulate a foreign syscall's result.
 
 ---
 

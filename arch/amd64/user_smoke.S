@@ -3,7 +3,8 @@
 //   1. BootInfo + TimeNow + MemCreate + RegionMap + Ring 3 4-level RW (MARK 0x1337/0xCAFE)
 //   2. Multi-domain creation + W^X MemCloneCow(ReadExec) + Cross-domain IPC (MARK IPC)
 //   3. Per-domain CR3 isolation (same VA 0x1_0005_0000) + FXSAVE SSE isolation (MARK ASID+FP)
-//   4. Real Ring 3 Write #PF + FaultBind + demand-map + FaultResolve(Resume) (MARK FAULT)
+//   4. Real Ring 3 Write #PF + FaultBind + demand-map + FaultResolve(Resume), then an untagged
+//      SYSCALL reflected as ForeignTrap + FaultResolve(Resume) (MARK FAULT)
 //   5. Real LAPIC timer IRQ (Ring 3 + ExitIdle HLT) + DomainKill/space_retire (MARK TIMER)
     .section .rodata.user_smoke, "a"
     .code64
@@ -32,7 +33,7 @@ amd64_user_smoke_start:
     movq %rax, 368(%rsp)              // root_sched
 
     // TimeNow (0x38)
-    movl $0x38, %eax
+    movl $0x51000038, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -46,7 +47,7 @@ amd64_user_smoke_start:
     jz   .Lfail_step1
 
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page=0x50)
-    movl $0x18, %eax
+    movl $0x51000018, %eax
     movl $1, %edi
     movl $2, %esi                     // PageProt::ReadWrite
     xorl %edx, %edx                   // CoherenceClass::Cached
@@ -81,7 +82,7 @@ amd64_user_smoke_start:
     // 2. Create child domain, map child code (W^X MemCloneCow), stack, private page
     // -----------------------------------------------------------------------
     // DomainCreate (0x06): frames=16, objects=32, policy=0
-    movl $0x06, %eax
+    movl $0x51000006, %eax
     movl $16, %edi
     movl $32, %esi
     xorl %edx, %edx
@@ -94,7 +95,7 @@ amd64_user_smoke_start:
     movq %rdi, 376(%rsp)              // child_dom
 
     // DomainRootRegion (0x3B)
-    movl $0x3B, %eax
+    movl $0x5100003B, %eax
     movq 376(%rsp), %rdi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -107,7 +108,7 @@ amd64_user_smoke_start:
     movq %rdi, 384(%rsp)              // child_root_region
 
     // Create RW staging page for child code, map at root va_page=0x51 (0x0001_0005_1000)
-    movl $0x18, %eax
+    movl $0x51000018, %eax
     movl $1, %edi
     movl $2, %esi
     xorl %edx, %edx
@@ -136,7 +137,7 @@ amd64_user_smoke_start:
     rep movsb
 
     // MemCloneCow (0x19): clone tmp_code_mem as ReadExec (3)
-    movl $0x19, %eax
+    movl $0x51000019, %eax
     movq 424(%rsp), %rdi
     movl $3, %esi
     xorl %edx, %edx
@@ -157,7 +158,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step2
 
     // Create & map child stack at child va_page=0x20 (0x0001_0002_0000, RW)
-    movl $0x18, %eax
+    movl $0x51000018, %eax
     movl $1, %edi
     movl $2, %esi
     xorl %edx, %edx
@@ -176,7 +177,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step2
 
     // Create & map child private page at SAME VA 0x0001_0005_0000 (va_page=0x50, RW)
-    movl $0x18, %eax
+    movl $0x51000018, %eax
     movl $1, %edi
     movl $2, %esi
     xorl %edx, %edx
@@ -195,7 +196,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step2
 
     // EndpointCreate (0x1F): ipc_ep & fault_ep
-    movl $0x1F, %eax
+    movl $0x5100001F, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -207,7 +208,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step2
     movq %rdi, 392(%rsp)              // ipc_ep
 
-    movl $0x1F, %eax
+    movl $0x5100001F, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -227,7 +228,7 @@ amd64_user_smoke_start:
     movw $0x0006, 0x04(%rsi)
     movq 392(%rsp), %rax
     movq %rax, 0x08(%rsi)
-    movl $0x03, %eax
+    movl $0x51000003, %eax
     movq 376(%rsp), %rdi              // dst_domain
     movl $1, %edx                     // count = 1
     xorl %r10d, %r10d
@@ -240,7 +241,7 @@ amd64_user_smoke_start:
     movq %rax, 408(%rsp)              // child_ep
 
     // FaultBind (0x12): bind fault_ep to child_dom
-    movl $0x12, %eax
+    movl $0x51000012, %eax
     movq 376(%rsp), %rdi
     movq 400(%rsp), %rsi
     xorl %edx, %edx
@@ -252,7 +253,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step2
 
     // ThreadCreate (0x0A): child_dom, pc=0x0001_0001_0000, sp=0x0001_0002_1000, arg=child_ep
-    movl $0x0A, %eax
+    movl $0x5100000A, %eax
     movq 376(%rsp), %rdi
     movabsq $0x000100010000, %rsi
     movabsq $0x000100021000, %rdx
@@ -265,7 +266,7 @@ amd64_user_smoke_start:
     movq %rdi, 416(%rsp)              // child_thread
 
     // ThreadStart (0x0B): child_thread, root_sched, cpu=0 (floating)
-    movl $0x0B, %eax
+    movl $0x5100000B, %eax
     movq 416(%rsp), %rdi
     movq 368(%rsp), %rsi
     xorl %edx, %edx
@@ -299,7 +300,7 @@ amd64_user_smoke_start:
     movq $0, 40(%rsp)
 
     // IpcCall (0x20): ep=ipc_ep, msg=rsp, deadline=-1
-    movl $0x20, %eax
+    movl $0x51000020, %eax
     movq 392(%rsp), %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -344,7 +345,7 @@ amd64_user_smoke_start:
     // 4. Real Ring 3 Write #PF + FaultBind + Demand-Map + FaultResolve(Resume)
     // -----------------------------------------------------------------------
     // IpcRecv (0x21) on fault_ep, deadline=-1
-    movl $0x21, %eax
+    movl $0x51000021, %eax
     movq 400(%rsp), %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -366,7 +367,7 @@ amd64_user_smoke_start:
     jne  .Lfail_step4
 
     // Allocate 1 RW page and demand-map into child_root_region at va_page=0x60
-    movl $0x18, %eax
+    movl $0x51000018, %eax
     movl $1, %edi
     movl $2, %esi
     xorl %edx, %edx
@@ -385,7 +386,39 @@ amd64_user_smoke_start:
     jnz  .Lfail_step4
 
     // FaultResolve (0x13): token, disposition=0 (FaultResume)
-    movl $0x13, %eax
+    movl $0x51000013, %eax
+    movq 424(%rsp), %rdi
+    xorl %esi, %esi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step4
+
+    // Second fault: child issues an untagged SYSCALL (rax = 0x38, no 0x5100_0000 tag), which
+    // the kernel MUST reflect as FaultClass::ForeignTrap (4) instead of executing TimeNow.
+    movl $0x51000021, %eax
+    movq 400(%rsp), %rdi
+    movq %rsp, %rsi
+    movq $-1, %rdx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step4
+    movq %rdi, 424(%rsp)              // fault_token
+    cmpl $4, 0x30(%rsp)               // fault_class == ForeignTrap
+    jne  .Lfail_step4
+    cmpq $0x38, 0x48(%rsp)            // code == raw rax
+    jne  .Lfail_step4
+    movq 0x40(%rsp), %rax             // pc = the syscall insn, inside child text page
+    shrq $12, %rax
+    cmpq $0x100010, %rax              // 0x0001_0001_0000 >> 12
+    jne  .Lfail_step4
+    movl $0x51000013, %eax            // FaultResolve(token, FaultResume)
     movq 424(%rsp), %rdi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -397,7 +430,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step4
 
     // Wait for child's confirmation IpcCall on ipc_ep (tag == 0xFA17)
-    movl $0x21, %eax
+    movl $0x51000021, %eax
     movq 392(%rsp), %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -417,7 +450,7 @@ amd64_user_smoke_start:
     movq 424(%rsp), %rax
     movq %rax, 0x08(%rdi)
     movq %rsp, 0x10(%rdi)
-    movl $0x22, %eax
+    movl $0x51000022, %eax
     movl $1, %esi
     xorl %edx, %edx
     xorl %r10d, %r10d
@@ -436,7 +469,7 @@ amd64_user_smoke_start:
     // 5. Real LAPIC Timer IRQ (Ring 3 spin + ExitIdle HLT) + DomainKill/space_retire
     // -----------------------------------------------------------------------
     // Yield once so child blocks on 1 ms timed IpcRecv (arms LAPIC while root runs in Ring 3!)
-    movl $0x0D, %eax
+    movl $0x5100000D, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -452,7 +485,7 @@ amd64_user_smoke_start:
     pause
     decl %ebx
     jnz  .Lspin_ring3
-    movl $0x0D, %eax                  // ThreadYield
+    movl $0x5100000D, %eax                  // ThreadYield
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -460,7 +493,7 @@ amd64_user_smoke_start:
     xorl %r8d, %r8d
     xorl %r9d, %r9d
     syscall
-    movl $0x21, %eax                  // IpcRecv(ipc_ep, rsp, DeadlinePoll=0)
+    movl $0x51000021, %eax                  // IpcRecv(ipc_ep, rsp, DeadlinePoll=0)
     movq 392(%rsp), %rdi
     movq %rsp, %rsi
     xorl %edx, %edx
@@ -482,7 +515,7 @@ amd64_user_smoke_start:
     movq 424(%rsp), %rax
     movq %rax, 0x08(%rdi)
     movq %rsp, 0x10(%rdi)
-    movl $0x22, %eax
+    movl $0x51000022, %eax
     movl $1, %esi
     xorl %edx, %edx
     xorl %r10d, %r10d
@@ -493,7 +526,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step5
 
     // DomainKill (0x07) child_dom -> exercises space_retire() while Ring 0 runs on boot_pml4!
-    movl $0x07, %eax
+    movl $0x51000007, %eax
     movq 376(%rsp), %rdi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -505,7 +538,7 @@ amd64_user_smoke_start:
     jnz  .Lfail_step5
 
     // t0 = TimeNow()
-    movl $0x38, %eax
+    movl $0x51000038, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -519,7 +552,7 @@ amd64_user_smoke_start:
     movq %rdi, 424(%rsp)
 
     // Timed IpcRecv (0x21) -> ExitIdle HLT -> LAPIC IRQ wakeup -> Status::TimedOut (0x08)
-    movl $0x21, %eax
+    movl $0x51000021, %eax
     movq 392(%rsp), %rdi
     movq %rsp, %rsi
     movq 424(%rsp), %rdx
@@ -531,7 +564,7 @@ amd64_user_smoke_start:
     jne  .Lfail_step5
 
     // t1 = TimeNow(); verify t1 >= deadline
-    movl $0x38, %eax
+    movl $0x51000038, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -550,7 +583,7 @@ amd64_user_smoke_start:
     call .Ldebug_mark
 
     // DebugOp(finish=1, code=0) -> clean ExitHalt{0}!
-    movl $0x39, %eax
+    movl $0x51000039, %eax
     movl $1, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -574,7 +607,7 @@ amd64_user_smoke_start:
 .Lfail_step5:
     movl $5, %esi
 .Lfail_code:
-    movl $0x39, %eax
+    movl $0x51000039, %eax
     movl $1, %edi
     xorl %edx, %edx
     xorl %r10d, %r10d
@@ -596,7 +629,7 @@ amd64_user_smoke_start:
     movq %rsi, 0x08(%r11)             // backing
     movl $1, 0x14(%r11)               // pages = 1
     movq %rcx, 0x18(%r11)             // va_page
-    movl $0x1C, %eax                  // RegionMap
+    movl $0x5100001C, %eax                  // RegionMap
     movq %r11, %rsi                   // items_va
     movl $1, %edx                     // count = 1
     xorl %r10d, %r10d
@@ -607,7 +640,7 @@ amd64_user_smoke_start:
 
 // Helper: .Ldebug_mark(rsi=a, rdx=b)
 .Ldebug_mark:
-    movl $0x39, %eax
+    movl $0x51000039, %eax
     xorl %edi, %edi                   // op = mark (0)
     xorl %r10d, %r10d
     xorl %r8d, %r8d
@@ -639,7 +672,7 @@ amd64_user_smoke_start:
     punpcklqdq %xmm1, %xmm0
 
     // IpcRecv (0x21) from root on child_ep
-    movl $0x21, %eax
+    movl $0x51000021, %eax
     movq %r12, %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -664,7 +697,7 @@ amd64_user_smoke_start:
     movq $0, 0(%rdi)
     movq %r13, 0x08(%rdi)
     movq %rsp, 0x10(%rdi)
-    movl $0x22, %eax
+    movl $0x51000022, %eax
     movl $1, %esi
     xorl %edx, %edx
     xorl %r10d, %r10d
@@ -681,6 +714,13 @@ amd64_user_smoke_start:
     cmpq %rax, (%rbx)
     jne  .Lchild_fail
 
+    // Untagged pre-ABI SYSCALL (rax = 0x38): MUST NOT run TimeNow. Reflected as ForeignTrap;
+    // root resumes us after the syscall with rax untouched (no syscall completion).
+    movl $0x38, %eax
+    syscall
+    cmpq $0x38, %rax
+    jne  .Lchild_fail
+
     // Confirm fault recovery to root via IpcCall(tag = 0xFA17)
     movq $0xFA17, 0(%rsp)
     movq $0, 8(%rsp)
@@ -688,7 +728,7 @@ amd64_user_smoke_start:
     movq $0, 24(%rsp)
     movq $0, 32(%rsp)
     movq $0, 40(%rsp)
-    movl $0x20, %eax
+    movl $0x51000020, %eax
     movq %r12, %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -700,7 +740,7 @@ amd64_user_smoke_start:
     jnz  .Lchild_fail
 
     // Sleep 1 ms via timed IpcRecv while root spins in Ring 3 (exercises Ring 3 LAPIC IRQ!)
-    movl $0x38, %eax                  // TimeNow
+    movl $0x51000038, %eax                  // TimeNow
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -712,7 +752,7 @@ amd64_user_smoke_start:
     jnz  .Lchild_fail
     addq $1000000, %rdi               // 1 ms
     movq %rdi, %rdx
-    movl $0x21, %eax                  // IpcRecv(child_ep, rsp, t0 + 1ms) -> TimedOut (0x08)
+    movl $0x51000021, %eax                  // IpcRecv(child_ep, rsp, t0 + 1ms) -> TimedOut (0x08)
     movq %r12, %rdi
     movq %rsp, %rsi
     xorl %r10d, %r10d
@@ -729,7 +769,7 @@ amd64_user_smoke_start:
     movq $0, 24(%rsp)
     movq $0, 32(%rsp)
     movq $0, 40(%rsp)
-    movl $0x20, %eax
+    movl $0x51000020, %eax
     movq %r12, %rdi
     movq %rsp, %rsi
     movq $-1, %rdx
@@ -741,7 +781,7 @@ amd64_user_smoke_start:
     jnz  .Lchild_fail
 
     // ThreadExit (0x0C) cleanly
-    movl $0x0C, %eax
+    movl $0x5100000C, %eax
     xorl %edi, %edi
     xorl %esi, %esi
     xorl %edx, %edx
@@ -752,7 +792,7 @@ amd64_user_smoke_start:
 
     // Fail loudly via DebugOp(finish=1, code=9) instead of letting root hang until timeout
 .Lchild_fail:
-    movl $0x39, %eax
+    movl $0x51000039, %eax
     movl $1, %edi
     movl $9, %esi
     xorl %edx, %edx

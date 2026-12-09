@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "syscall_abi.hpp"
 
 namespace {
 
@@ -810,14 +811,18 @@ extern "C" [[noreturn]] void kmain(void) {
 
       Entry ev = EntryTimer{};
       if (tr.scause == 8u) {  // ecall from U-mode
-        tf->sepc += 4u;
-        const u32 sc_num =
-            (tf->x[17] <= 0xFFFF'FFFFull) ? static_cast<u32>(tf->x[17]) : 0xFFFF'FFFFu;
-        ev = EntrySyscall{
-            sc_num,
-            {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
-        };
-        g_hw.completion_pending[tidx.index()] = true;
+        tf->sepc += quark::arch::kRv64EcallBytes;
+        const auto sc = quark::arch::decode_tagged_syscall(tf->x[17]);
+        if (sc.is_syscall) {  // a7 = 0x5100_0000 | n
+          ev = EntrySyscall{
+              sc.number,
+              {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
+          };
+          g_hw.completion_pending[tidx.index()] = true;
+        } else {  // Untagged a7 -> ForeignTrap (code = a7, pc = the ecall; resume after it)
+          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                    tf->sepc - quark::arch::kRv64EcallBytes, tf->x[17]}};
+        }
       } else {
         ev = EntryFault{decode_umode_sync_fault(tr.scause, tr.stval, tf->sepc)};
       }

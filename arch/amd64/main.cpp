@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "syscall_abi.hpp"
 
 namespace {
 
@@ -982,13 +983,18 @@ extern "C" [[noreturn]] void kmain(void) {
       }
 
       Entry ev = EntryTimer{};
-      if (tr.kind == 0u) {  // Ring 3 syscall (rax=num, rdi/rsi/rdx/r10/r8/r9 = args)
-        const u32 sc_num = (tf->rax <= 0xFFFF'FFFFull) ? static_cast<u32>(tf->rax) : 0xFFFF'FFFFu;
-        ev = EntrySyscall{
-            sc_num,
-            {tf->rdi, tf->rsi, tf->rdx, tf->r10, tf->r8, tf->r9},
-        };
-        g_hw.completion_pending[tidx.index()] = true;
+      if (tr.kind == 0u) {  // Ring 3 SYSCALL (rax=0x5100_0000|n, rdi/rsi/rdx/r10/r8/r9 = args)
+        const auto sc = quark::arch::decode_tagged_syscall(tf->rax);
+        if (sc.is_syscall) {
+          ev = EntrySyscall{
+              sc.number,
+              {tf->rdi, tf->rsi, tf->rdx, tf->r10, tf->r8, tf->r9},
+          };
+          g_hw.completion_pending[tidx.index()] = true;
+        } else {  // Untagged rax -> ForeignTrap (code = rax, pc = the syscall; RIP is past it)
+          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                    tf->rip - quark::arch::kAmd64SyscallBytes, tf->rax}};
+        }
       } else {  // kind == 1: Ring 3 CPU exception
         ev = EntryFault{decode_ring3_exception(tr.vec, tr.err, tr.cr2, tf->rip)};
       }

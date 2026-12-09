@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "syscall_abi.hpp"
 
 namespace {
 
@@ -859,14 +860,18 @@ extern "C" [[noreturn]] void kmain(void) {
       Entry ev = EntryTimer{};
       if (tr.kind == 0u) {
         const u64 ec = (tr.esr >> 26u) & 0x3Fu;
-        if (ec == 0x15u) {  // SVC #0 from AArch64 EL0
-          const u32 sc_num =
-              (tf->x[8] <= 0xFFFF'FFFFull) ? static_cast<u32>(tf->x[8]) : 0xFFFF'FFFFu;
-          ev = EntrySyscall{
-              sc_num,
-              {tf->x[0], tf->x[1], tf->x[2], tf->x[3], tf->x[4], tf->x[5]},
-          };
-          g_hw.completion_pending[tidx.index()] = true;
+        if (ec == quark::arch::kArm64EcSvc64) {  // SVC from AArch64 EL0 (ELR = next insn)
+          const auto sc = quark::arch::decode_arm64_svc(tr.esr, tf->x[16]);
+          if (sc.is_syscall) {  // svc #0x510, number in x16
+            ev = EntrySyscall{
+                sc.number,
+                {tf->x[0], tf->x[1], tf->x[2], tf->x[3], tf->x[4], tf->x[5]},
+            };
+            g_hw.completion_pending[tidx.index()] = true;
+          } else {  // Any other SVC immediate -> ForeignTrap (code = ESR, pc = the svc)
+            ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                      tf->elr_el1 - quark::arch::kArm64SvcBytes, tr.esr}};
+          }
         } else {
           ev = EntryFault{decode_el0_sync_fault(tr.esr, tr.far, tf->elr_el1)};
         }
