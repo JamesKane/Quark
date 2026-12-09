@@ -3155,4 +3155,83 @@ QTEST(a_sever_waits_for_the_window_tlb_flush) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// Event records across a lease end, as Swift HEAD produces them: the lease's quiescing|clear merged
+// in one record, then the stream's and the line's `revoked`, and nothing after LEASE_DONE.
+QTEST(a_lease_end_signals_its_lease_stream_and_line_watchers) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 a = lease_mint(b, b.h.lease_hold.raw(), 2u, 0x0100u, 1u).r0;
+  const u64 g = b.sys(syscall::kLeaseGrant, {a, 0x3FFu, 0, 0, 0, 0})->comp.r0;
+  const u64 line = b.sys(syscall::kHwMint, {g, 1u, 0u, 0, 0, 0})->comp.r0;
+  const u64 stream = b.sys(syscall::kHwMint, {g, 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 srcs[3] = {a, line, stream};
+  for (u64 k = 0; k < 3u; ++k) {
+    Array<u8, WatchItem::kSize> w{};
+    write_u64_le(Span<u8>(w), 0x08, srcs[k]);
+    write_u64_le(Span<u8>(w), 0x10, k + 1u);
+    write_u64_le(Span<u8>(w), 0x18, 0xFFFF'FFFFu);
+    put(b, kScratchVa, Span<const u8>(w));
+    QREQUIRE(b.sys(syscall::kWaitSetWatch, {ws, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  }
+  QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {a, 0u, 0, 0, 0, 0})) == Status::Ok);
+  auto wr = b.sys(syscall::kWaitSetWait, {ws, kScratchVa + 0x400u, 8u, 0, 0, 0});
+  QREQUIRE(wr.has_value() && wr->comp.status == Status::Ok);
+  QEXPECT(wr->comp.r0 == 3u);
+  Array<u8, EventRecord::kSize * 3> ev{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa + 0x400u), Span<u8>(ev)));
+  const u64 want_key[3] = {1u, 3u, 2u};
+  const u64 want_bits[3] = {0x0Cu, 0x20u, 0x20u};
+  for (usize i = 0; i < 3u && i < wr->comp.r0; ++i) {
+    const u64 key = read_u64_le(Span<const u8>(ev), i * EventRecord::kSize + 8u);
+    const u64 bits = read_u64_le(Span<const u8>(ev), i * EventRecord::kSize + 16u);
+    const u32 flags = read_u32_le(Span<const u8>(ev), i * EventRecord::kSize) >> 16u;
+    QEXPECT(key == want_key[i] && bits == want_bits[i] && flags == 0u);
+  }
+  QEXPECT(status_of(b.sys(syscall::kLeaseDone, {a, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kWaitSetWait, {ws, kScratchVa + 0x400u, 8u, 0, 0, 0})) == Status::WouldBlock);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// Closing the stale handles of a lease's objects while its sever is held (at the TLB flush wait)
+// keeps the handle counts consistent, and the sever still finishes.
+QTEST(stale_handles_closed_mid_sever_keep_the_counts) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x1000'0000u; sw.mmio_len[0] = 0x2000u;
+  sw.rid_lo = 0x0100u; sw.rid_hi = 0x0101u;
+  sw.bus_lo = 1u; sw.bus_hi = 1u;
+  sw.msi_budget = 1u;
+  sw.flags = LeaseSpecWire::kFlagHasRid | LeaseSpecWire::kFlagHasBus;
+  sw.object_quota = 8u;
+  put(b, kScratchVa, Span<const u8>(sw.to_bytes()));
+  const u64 a = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})->comp.r0;
+  const u64 g = b.sys(syscall::kLeaseGrant, {a, 0x3FFu, 0, 0, 0, 0})->comp.r0;
+  const u64 win = b.sys(syscall::kHwMint, {g, 0u, 0x1000'0000u, 0x1000u, 0, 0})->comp.r0;
+  const u64 line = b.sys(syscall::kHwMint, {g, 1u, 0u, 0, 0, 0})->comp.r0;
+  const u64 stream = b.sys(syscall::kHwMint, {g, 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 trap = b.sys(syscall::kHwMint, {g, 4u, 0, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {1u, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  auto ln = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadWrite)});
+  QREQUIRE(ln.has_value() && ln->comp.status == Status::Ok);
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = win; mi.pages = 1u; mi.va_page = ~u64{0};
+  put(b, kScratchVa, Span<const u8>(mi.to_bytes()));
+  QREQUIRE(b.sys(syscall::kRegionMap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  b.hw.enable_async_flushes();
+  QEXPECT(status_of(b.sys(syscall::kLeaseEnd, {a, 0u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.sys(syscall::kLeaseQuery, {a, 0u, 0, 0, 0, 0})->comp.r0 == 4u);
+  for (u64 h : {win, line, stream, trap, ln->comp.r0, mem}) QEXPECT(close_h(b, h) == Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+  b.hw.complete_flushes();
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.sys(syscall::kLeaseQuery, {a, 0u, 0, 0, 0, 0})->comp.r0 == 5u);
+  QEXPECT(b.k->arenas().loans.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

@@ -564,7 +564,7 @@ class KernelHwBase : protected KernelIpcBase {
           for (usize i = l->sever_cursor; i < arenas_.streams.high_water() && !next; ++i) {
             auto si = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
             if (const auto* sr = arenas_.streams.get_idx(si);
-                sr != nullptr && sr->lease == idx && !sr->severing && !sr->revoked) {
+                sr != nullptr && sr->lease == idx && !sr->severing) {
               next = si;
             }
           }
@@ -575,15 +575,20 @@ class KernelHwBase : protected KernelIpcBase {
           }
           l->sever_cursor = next->raw() + 1u;
           auto* sr = arenas_.streams.get_idx_mut(*next);
+          // A stream already destroyed by its last close (C++ CA6) still holds loans: block it
+          // again and wait on a fresh token, so the drain never frees them unconfirmed.
+          const bool already_revoked = sr->revoked;
           hw.function_control(sr->rid, FunctionMode::Decode);
           const IoSyncToken tok = hw.io_block(sr->device_ctx);
           sr = arenas_.streams.get_idx_mut(*next);
           sr->severing = true;
           sr->sever_sync = tok;
-          if (auto sid = arenas_.streams.gen_id(*next)) {
-            notify_source_event(hw, WaitSource{WaitSourceStream{*sid}}, EventBits::revoked());
+          if (!already_revoked) {
+            if (auto sid = arenas_.streams.gen_id(*next)) {
+              notify_source_event(hw, WaitSource{WaitSourceStream{*sid}}, EventBits::revoked());
+            }
+            arenas_.streams.revoke_handles(*next);
           }
-          arenas_.streams.revoke_handles(*next);
           break;
         }
         case SeverStep::RevokeParts: {

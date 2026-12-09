@@ -1192,6 +1192,56 @@ QTEST(failed_io_sync_recovers_on_revoked_stream) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+// A lease ended while one of its streams, already destroyed by its last close, still holds a loan
+// with a failed (or pending) invalidation: the sever blocks that stream too and waits or stalls; it
+// never frees the pinned frame without a confirmed sync.
+QTEST(lease_end_after_a_destroyed_stream_keeps_its_loan_pinned) {
+  for (int variant = 0; variant < 2; ++variant) {
+    HostKernelBacking backing{};
+    SimHw hw(Granule::K4);
+    BootConfig cfg{};
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    QREQUIRE(booted.has_value());
+    Kernel k = move(booted->kernel);
+    const BootHandles h = booted->handles;
+    const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+    install_scratch_pages(hw, root_dom);
+    LeaseSpecWire sw = make_child_lease_spec();
+    QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
+    auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+    QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+    auto hold = grant_full_holder(k, hw, lm->comp.r0);
+    QREQUIRE(hold.has_value());
+    auto sm = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 0x0104u, 0, 0, 0});
+    QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+    auto mem = invoke_syscall(
+        k, hw, syscall::kMemCreate,
+        {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+    QREQUIRE(mem.has_value());
+    QREQUIRE(invoke_syscall(k, hw, syscall::kDmaAttach,
+                            {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+                 ->comp.status == Status::Ok);
+    const u32 free_pinned = k.arenas().frames.free_count();
+    if (variant == 0) hw.fail_io_sync = true; else hw.pending_io_sync = true;
+    QREQUIRE(close_handle(k, hw, sm->comp.r0));
+    QREQUIRE(close_handle(k, hw, mem->comp.r0));
+    QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+    (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
+    auto q = invoke_syscall(k, hw, syscall::kLeaseQuery, {lm->comp.r0, 0u, 0, 0, 0, 0});
+    QEXPECT(q->comp.r0 == (variant == 0 ? (4u | (1u << 8)) : 4u));
+    QEXPECT(k.arenas().loans.live_count() == 1u);
+    QEXPECT(k.arenas().frames.free_count() == free_pinned);
+    QEXPECT(k.check_invariants().has_value());
+    if (variant == 1) {  // the sync completes: the sever finishes and frees it
+      hw.pending_io_sync = false;
+      (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
+      QEXPECT(invoke_syscall(k, hw, syscall::kLeaseQuery, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.r0 == 5u);
+      QEXPECT(k.arenas().loans.live_count() == 0u);
+      QEXPECT(k.check_invariants().has_value());
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 13. Regression: ReleaseQuarantine retry outcomes (Failed, Pending -> Busy, Done)
 // ---------------------------------------------------------------------------
