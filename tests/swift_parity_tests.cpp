@@ -666,4 +666,112 @@ QTEST(source_death_restamps_a_ready_event_and_closes_the_registration) {
   QEXPECT(rec.timestamp_ns == t_dead);
 }
 
+// ---------------------------------------------------------------------------
+// Regions (Swift `MemOps`): multi-mapping unmap/protect, holes, subregions
+// ---------------------------------------------------------------------------
+namespace {
+struct RegionWorld {
+  u64 region{0};
+  u64 base{0};
+  u64 mem{0};
+};
+Optional<RegionWorld> region_world(Booted& b) {
+  map_scratch(b);
+  auto rc = b.sys(syscall::kRegionCreate, {b.h.root_region.raw(), ~u64{0}, 16u, 0x3u, 0, 0});
+  if (!rc || rc->comp.status != Status::Ok) return nullopt;
+  auto mc = b.sys(syscall::kMemCreate, {8u, static_cast<u64>(PageProt::ReadWrite), 0u, 0, 0, 0});
+  if (!mc || mc->comp.status != Status::Ok) return nullopt;
+  return RegionWorld{rc->comp.r0, rc->comp.r1, mc->comp.r0};
+}
+// Maps `pages` pages of the world's memory (from `mem_page`) at region page `at`; item status.
+u32 map_at(Booted& b, const RegionWorld& w, u32 mem_page, u64 at, u32 pages) {
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = w.mem;
+  mi.backing_page = mem_page;
+  mi.pages = pages;
+  mi.va_page = at;
+  put(b, kScratchVa, Span<const u8>(mi.to_bytes()));
+  (void)b.sys(syscall::kRegionMap, {w.region, kScratchVa, 1u, 0, 0, 0});
+  Array<u8, MapItem::kSize> back{};
+  (void)b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                       Span<u8>(back));
+  return read_u32_le(Span<u8>(back), 0);
+}
+// One REGION_UNMAP (prot ignored) or REGION_PROTECT item over region pages [at, at+pages).
+Status range_op(Booted& b, const RegionWorld& w, u32 num, u64 at, u32 pages, PageProt prot) {
+  RangeItem ri{};
+  ri.prot = static_cast<u8>(prot);
+  ri.va = w.base + at * 0x1000u;
+  ri.pages = pages;
+  put(b, kScratchVa, Span<const u8>(ri.to_bytes()));
+  (void)b.sys(num, {w.region, kScratchVa, 1u, 0, 0, 0});
+  Array<u8, RangeItem::kSize> back{};
+  (void)b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                       Span<u8>(back));
+  return static_cast<Status>(read_u32_le(Span<u8>(back), 0));
+}
+}  // namespace
+
+QTEST(region_unmap_removes_every_mapping_wholly_inside_the_range) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = region_world(b);
+  QREQUIRE(w.has_value());
+  const u32 base_maps = b.k->arenas().mappings.live_count();
+  QREQUIRE(map_at(b, *w, 0, 0, 2) == 0u);
+  QREQUIRE(map_at(b, *w, 2, 3, 1) == 0u);
+  QREQUIRE(b.k->arenas().mappings.live_count() == base_maps + 2u);
+  QEXPECT(range_op(b, *w, syscall::kRegionUnmap, 0, 5, PageProt::None) == Status::Ok);
+  QEXPECT(b.k->arenas().mappings.live_count() == base_maps);
+  // An empty range is OK; a partly covered mapping stays.
+  QEXPECT(range_op(b, *w, syscall::kRegionUnmap, 8, 2, PageProt::None) == Status::Ok);
+  QREQUIRE(map_at(b, *w, 0, 0, 2) == 0u);
+  QEXPECT(range_op(b, *w, syscall::kRegionUnmap, 0, 1, PageProt::None) == Status::Ok);
+  QEXPECT(b.k->arenas().mappings.live_count() == base_maps + 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(region_unmap_over_a_subregion_is_invalid_and_removes_nothing) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = region_world(b);
+  QREQUIRE(w.has_value());
+  QREQUIRE(map_at(b, *w, 0, 0, 1) == 0u);
+  auto sub = b.sys(syscall::kRegionCreate, {w->region, 4u, 2u, 0x3u, 0, 0});
+  QREQUIRE(sub.has_value() && sub->comp.status == Status::Ok);
+  const u32 maps = b.k->arenas().mappings.live_count();
+  QEXPECT(range_op(b, *w, syscall::kRegionUnmap, 0, 6, PageProt::None) == Status::Invalid);
+  QEXPECT(b.k->arenas().mappings.live_count() == maps);
+}
+
+QTEST(region_protect_spans_mappings_and_rejects_holes_and_subregions) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto w = region_world(b);
+  QREQUIRE(w.has_value());
+  const auto root = SlotIdx<DomainTag>::from_raw(0).value();
+  QREQUIRE(map_at(b, *w, 0, 0, 2) == 0u);
+  QREQUIRE(map_at(b, *w, 2, 2, 1) == 0u);
+  QEXPECT(range_op(b, *w, syscall::kRegionProtect, 0, 3, PageProt::ReadOnly) == Status::Ok);
+  QEXPECT(b.hw.spaces[root.raw()][w->base + 0x2000u].prot == PageProt::ReadOnly);
+  QEXPECT(b.hw.spaces[root.raw()][w->base].prot == PageProt::ReadOnly);
+  // A protect touching only part of a mapping changes only the covered pages' PTEs.
+  QEXPECT(range_op(b, *w, syscall::kRegionProtect, 1, 1, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(b.hw.spaces[root.raw()][w->base].prot == PageProt::ReadOnly);
+  QEXPECT(b.hw.spaces[root.raw()][w->base + 0x1000u].prot == PageProt::ReadWrite);
+  // Hole at page 3..4 before the mapping at page 5: OUT_OF_RANGE, nothing changes.
+  QREQUIRE(map_at(b, *w, 3, 5, 1) == 0u);
+  QEXPECT(range_op(b, *w, syscall::kRegionProtect, 2, 4, PageProt::ReadWrite) == Status::OutOfRange);
+  QEXPECT(b.hw.spaces[root.raw()][w->base + 0x2000u].prot == PageProt::ReadOnly);
+  // A range ending in a hole is OUT_OF_RANGE too.
+  QEXPECT(range_op(b, *w, syscall::kRegionProtect, 5, 2, PageProt::ReadOnly) == Status::OutOfRange);
+  // Overlapping a subregion is INVALID.
+  auto sub = b.sys(syscall::kRegionCreate, {w->region, 8u, 2u, 0x3u, 0, 0});
+  QREQUIRE(sub.has_value() && sub->comp.status == Status::Ok);
+  QREQUIRE(map_at(b, *w, 4, 7, 1) == 0u);
+  QEXPECT(range_op(b, *w, syscall::kRegionProtect, 7, 2, PageProt::ReadOnly) == Status::Invalid);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

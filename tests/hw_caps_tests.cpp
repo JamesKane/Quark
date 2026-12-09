@@ -276,6 +276,36 @@ QTEST(hw_window_mmio_and_traps) {
   auto ok_map = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
   QREQUIRE(ok_map.has_value() && ok_map->comp.status == Status::Ok && ok_map->comp.r0 == 1u);
 
+  // A window handle without the map right `prot` needs is not a window for REGION_MAP: the
+  // item fails KIND_MISMATCH (Swift falls back to the Memory path). ReadExec with the right
+  // map right fails WX_VIOLATION (above): the rights check comes first.
+  {
+    const u16 ro_only = WindowRights(WindowRight::MapRo).bits;
+    Array<u8, CopyItem::kSize> ci{};
+    write_u16_le(Span<u8>(ci), 0x04, ro_only);
+    write_u64_le(Span<u8>(ci), 0x08, win_h);
+    QREQUIRE(hw.write_user(root_dom, scratch_ptr, Span<const u8>(ci)).has_value());
+    auto cp = invoke_syscall(k, hw, syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa, 1u, 0, 0, 0});
+    QREQUIRE(cp.has_value() && cp->comp.r0 == 1u);
+    QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(ci)).has_value());
+    MapItem rw{};
+    rw.prot = static_cast<u8>(PageProt::ReadWrite);
+    rw.backing = read_u64_le(Span<u8>(ci), 0x10);
+    rw.pages = 1u;
+    rw.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+    QREQUIRE(hw.write_user(root_dom, scratch_ptr, rw.to_bytes()).has_value());
+    auto km = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    QREQUIRE(km.has_value() && km->comp.r0 == 0u);
+    Array<u8, MapItem::kSize> kb{};
+    QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(kb)).has_value());
+    QEXPECT(read_u32_le(Span<u8>(kb), 0) == static_cast<u32>(Status::KindMismatch));
+    // Restore the window map item at the scratch page for the ADDR_WAKE checks below.
+    mi.prot = static_cast<u8>(PageProt::ReadWrite);
+    QREQUIRE(hw.write_user(root_dom, scratch_ptr, mi.to_bytes()).has_value());
+    auto again = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    QREQUIRE(again.has_value() && again->comp.r0 == 1u);
+  }
+
   // A device (Window) mapping never holds a futex word: ADDR_WAKE is INVALID for both the
   // private and the shared scope (Swift `AddrOps.swift:22-23`).
   Array<u8, MapItem::kSize> mout{};

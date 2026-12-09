@@ -253,15 +253,15 @@ class KernelMemBase : protected KernelStateBase {
     const RegionRecord reg_copy = **reg_res;
 
     // Support MMIO device mapping when backing handle is a WindowCap
-    if (auto raw_cap = cap_lookup(dom.idx, mem_h); raw_cap && raw_cap->template holds<WindowCap>()) {
+    // Swift tries the Window path first and falls back to Memory when the window does not
+    // resolve with the map right `prot` needs: such a handle then fails as KIND_MISMATCH. The
+    // exec check comes after the rights check.
+    const WindowRights wreq = page_prot_is_writable(prot) ? WindowRights(WindowRight::MapRw)
+                                                          : WindowRights(WindowRight::MapRo);
+    if (auto wres = resolve_window(dom.idx, mem_h, wreq)) {
       if (page_prot_is_executable(prot)) {
         return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
       }
-      const WindowRights wreq = page_prot_is_writable(prot)
-                                    ? WindowRights(WindowRight::MapRw)
-                                    : WindowRights(WindowRight::MapRo);
-      auto wres = resolve_window(dom.idx, mem_h, wreq);
-      if (!wres) return qstd::Unexpected{wres.error()};
       auto w_ptr = arenas_.windows.get(wres->id);
       if (!w_ptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
       const WindowRecord win = **w_ptr;
@@ -479,43 +479,68 @@ class KernelMemBase : protected KernelStateBase {
       return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
     }
 
+    // Pass 1 (Swift `sysRegionProtectOne`): the range must be covered by mappings without holes
+    // (OUT_OF_RANGE), may not overlap a subregion (INVALID), and every mapping must allow `prot`.
     KernelRangeStore rstore{&arenas_, config_.granule};
-    auto entry = range_first_ending_after(rstore, rres->id.idx, va);
-    if (!entry || !entry->holds<RangeEntryMapping>()) {
-      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
-    }
-    const auto map_idx = entry->get<RangeEntryMapping>().id;
-    auto* mr = arenas_.mappings.get_idx_mut(map_idx);
-    if (mr == nullptr || mr->va_range != *req_range) {
-      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
-    }
-    if (!mr->max_ceiling.allows(prot)) {
-      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
-    }
-    if (const auto* wb = mr->backing.get_if<MapBackingWindow>()) {
-      if (page_prot_is_executable(prot) ||
-          (page_prot_is_writable(prot) && wb->max_access == DeviceAccess::ReadOnly) ||
-          !arenas_.windows.get_idx(wb->window)) {
+    Va covered_end = req_range->base;
+    for (auto e = range_first_ending_after(rstore, rres->id.idx, va); e;
+         e = range_entry_next(rstore, *e)) {
+      if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
+      if (const auto* sub = e->get_if<RangeEntryRegion>()) {
+        if (const auto* sr = arenas_.regions.get_idx(sub->id); sr && sr->range.overlaps(*req_range)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+        }
+        continue;
+      }
+      const auto* mr = arenas_.mappings.get_idx(e->get<RangeEntryMapping>().id);
+      if (mr == nullptr || !mr->va_range.overlaps(*req_range)) continue;
+      if (mr->va_range.base.raw > covered_end.raw) {
+        return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+      }
+      if (!mr->max_ceiling.allows(prot)) {
         return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
       }
-    } else if (const auto* mb = mr->backing.get_if<MapBackingMemory>()) {
-      const auto* mem = arenas_.memories.get_idx(mb->memory);
-      if (mem == nullptr || !page_prot_permitted_by(prot, mem->max_prot)) {
-        return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+      if (const auto* wb = mr->backing.get_if<MapBackingWindow>()) {
+        if (page_prot_is_executable(prot) ||
+            (page_prot_is_writable(prot) && wb->max_access == DeviceAccess::ReadOnly) ||
+            !arenas_.windows.get_idx(wb->window)) {
+          return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+        }
+      } else if (const auto* mb = mr->backing.get_if<MapBackingMemory>()) {
+        const auto* mem = arenas_.memories.get_idx(mb->memory);
+        if (mem == nullptr || !page_prot_permitted_by(prot, mem->max_prot)) {
+          return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
+        }
       }
+      if (mr->va_range.end().raw > covered_end.raw) covered_end = mr->va_range.end();
     }
-    mr->prot = prot;
-    const MappingBacking backing = mr->backing;
-    for (u32 i = 0; i < pages.raw(); ++i) {
-      hw.protect(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran}, prot);
+    if (covered_end.raw < req_range->end().raw) {
+      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
     }
-    // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
-    // completes. Record it on the frames so a Failed shootdown keeps them out of reuse.
-    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
-    if (const auto* mb = backing.get_if<MapBackingMemory>()) {
-      for (u32 i = 0; i < pages.raw(); ++i) {
-        if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
-          note_frame_flush(hw, *pf, ep);
+
+    // Pass 2: apply to the overlapped pages of each mapping. A mapping's recorded prot becomes
+    // `prot` even when only part of it is covered (Swift).
+    for (auto e = range_first_ending_after(rstore, rres->id.idx, va); e;
+         e = range_entry_next(rstore, *e)) {
+      if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
+      const auto* me = e->get_if<RangeEntryMapping>();
+      if (me == nullptr) continue;
+      auto* mr = arenas_.mappings.get_idx_mut(me->id);
+      if (mr == nullptr || !mr->va_range.overlaps(*req_range)) continue;
+      mr->prot = prot;
+      const MappingBacking backing = mr->backing;
+      const u64 start = mr->va_range.base.raw > req_range->base.raw ? mr->va_range.base.raw : req_range->base.raw;
+      const u64 end = mr->va_range.end().raw < req_range->end().raw ? mr->va_range.end().raw : req_range->end().raw;
+      for (u64 pva = start; pva < end; pva += gran) hw.protect(reg_copy.owner.idx, Va{pva}, prot);
+      // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
+      // completes. Record it on the frames so a Failed shootdown keeps them out of reuse.
+      const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+      if (const auto* mb = backing.get_if<MapBackingMemory>()) {
+        const u64 first = (start - mr->va_range.base.raw) / gran;
+        for (u64 pg = first; pg < first + (end - start) / gran; ++pg) {
+          if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + static_cast<u32>(pg))) {
+            note_frame_flush(hw, *pf, ep);
+          }
         }
       }
     }
@@ -544,41 +569,31 @@ class KernelMemBase : protected KernelStateBase {
       return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
     }
 
+    // Swift `sysRegionUnmapOne`: INVALID if a subregion overlaps the range; otherwise every
+    // mapping wholly inside the range is removed (partially covered ones stay); an empty range
+    // is OK.
     KernelRangeStore rstore{&arenas_, config_.granule};
-    auto entry = range_first_ending_after(rstore, rres->id.idx, va);
-    if (!entry || !entry->holds<RangeEntryMapping>()) {
-      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
-    }
-    const auto map_idx = entry->get<RangeEntryMapping>().id;
-    const auto* mr = arenas_.mappings.get_idx(map_idx);
-    if (mr == nullptr || mr->va_range != *req_range) {
-      return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
-    }
-    const MappingBacking backing = mr->backing;
-
-    for (u32 i = 0; i < pages.raw(); ++i) {
-      hw.unmap(reg_copy.owner.idx, Va{va.raw + static_cast<u64>(i) * gran});
-    }
-    const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
-    if (const auto* mb = backing.get_if<MapBackingMemory>()) {
-      for (u32 i = 0; i < pages.raw(); ++i) {
-        if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
-          note_frame_flush(hw, *pf, ep);
-          arenas_.frames.dec_map_ref(*pf, flush_done_fn(hw));
+    for (auto e = range_first_ending_after(rstore, rres->id.idx, va); e;
+         e = range_entry_next(rstore, *e)) {
+      if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
+      if (const auto* sub = e->get_if<RangeEntryRegion>()) {
+        if (const auto* sr = arenas_.regions.get_idx(sub->id); sr && sr->range.overlaps(*req_range)) {
+          return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
         }
       }
     }
-    range_remove_entry(rstore, rres->id.idx, RangeEntryMapping{map_idx});
-    arenas_.mappings.release(map_idx);
-    refund_objects(reg_copy.owner.idx, 1u);
-    if (const auto* wb = backing.get_if<MapBackingWindow>()) {
-      if (auto* wm = arenas_.windows.get_idx_mut(wb->window); wm && wm->map_refs > 0) --wm->map_refs;
-      release_window_if_unreferenced(wb->window);
-    } else if (const auto* mb = backing.get_if<MapBackingMemory>()) {
-      if (auto* m = arenas_.memories.get_idx_mut(mb->memory)) {
-        if (m->map_refs > 0) --m->map_refs;
+    auto e = range_first_ending_after(rstore, rres->id.idx, va);
+    while (e) {
+      if (auto er = rstore.entry_range(*e); er && er->base.raw >= req_range->end().raw) break;
+      const auto next = range_entry_next(rstore, *e);
+      if (const auto* me = e->get_if<RangeEntryMapping>()) {
+        if (const auto* mr = arenas_.mappings.get_idx(me->id);
+            mr != nullptr && req_range->contains(mr->va_range)) {
+          range_remove_entry(rstore, rres->id.idx, *e);
+          unmap_and_free_mapping(hw, reg_copy.owner.idx, me->id);
+        }
       }
-      release_memory_if_unreferenced(hw, mb->memory);
+      e = next;
     }
     return {};
   }

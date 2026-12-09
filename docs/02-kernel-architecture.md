@@ -67,6 +67,10 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 - **Strict `W^X` Memory Objects:** `mem_create` accepts only `ReadOnly` or `ReadWrite` (the decoder rejects `ReadExec` and `None` with `WxViolation`). Executable memory is minted exclusively via `mem_clone_cow` with `ReadExec`, which requires the `Read` right and `DomainPolicy.exec_mint == PolicyRule::Allow`. The clone copies frames and calls `hw.sync_instructions(frame)` on each. A memory's `max_prot` bounds every mapping of it, and `check_invariants()` re-verifies this (`WxViolation`).
 - **Hierarchical `Region` AVL Tree (`range_tree.cppm`):** Each region tracks child subregions and mappings in an intrusive AVL tree augmented with `max_gap` for O(log N) first-fit kernel placement.
+- **Range semantics of `REGION_UNMAP` / `REGION_PROTECT` / `REGION_MAP`:**
+  - `REGION_UNMAP` removes every mapping lying wholly inside the range and leaves partly covered ones. An empty range is `OK`. A range overlapping a subregion is `INVALID` and removes nothing.
+  - `REGION_PROTECT` may span several mappings. The range must be covered without holes (`OUT_OF_RANGE`), may not overlap a subregion (`INVALID`), and every covered mapping must allow the new protection (`WX_VIOLATION`). Nothing changes unless all checks pass. Only the covered pages' PTEs change, but each touched mapping records the new protection.
+  - `REGION_MAP` treats the backing handle as a window only if it resolves with the map right the protection needs (`MapRw` for writable, else `MapRo`). Otherwise it is resolved as a memory, so a window handle lacking that right fails `KIND_MISMATCH`.
 - **Fail-Closed Frame Reuse After TLB Flush:** Every path that removes live PTEs of pool frames calls `hw.flush(space)` and records the returned `FlushEpoch` as each affected frame's `pending_flush`:
   - region unmap and region destroy (`unmap_and_free_mapping`);
   - `REGION_PROTECT`, since another CPU may keep the old, possibly more permissive PTE cached until the shootdown completes;
