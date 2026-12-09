@@ -496,6 +496,11 @@ struct ThreadRecord {
   // end of each entry visits only these threads instead of scanning every thread.
   bool sw_on{false};
   OwnerLink<ThreadTag> sw_link{};
+  // Swift `rv` / `rvEp`: on the receiver list of endpoint `rv_ep` (its `receivers_head`),
+  // ascending by slot. A member may be stale (no longer receiving there); the walks check it.
+  bool rv_on{false};
+  OwnerLink<ThreadTag> rv_link{};
+  qstd::Optional<SlotIdx<EndpointTag>> rv_ep{};
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
 };
 
@@ -540,6 +545,7 @@ struct EndpointRecord {
   qstd::Optional<SlotIdx<CallTag>> queue_head{};
   qstd::Optional<SlotIdx<CallTag>> queue_tail{};
   qstd::Optional<SlotIdx<CallTag>> serving_head{};
+  qstd::Optional<SlotIdx<ThreadTag>> receivers_head{};  // Swift `receiversHead` (rv_insert)
   u32 handle_refs{0};
   OwnerLink<EndpointTag> owner_link{};  // Swift `ownerLink`
   constexpr bool operator==(const EndpointRecord&) const noexcept = default;

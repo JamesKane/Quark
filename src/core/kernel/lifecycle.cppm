@@ -47,8 +47,13 @@ class KernelLifecycleBase : protected KernelHwBase {
     const SlotIdx<DomainTag> owner = ep_ptr->owner.idx;
     if (auto ep_id = arenas_.endpoints.gen_id(ep_idx)) {
       notify_source_dead(hw, WaitSource{WaitSourceEndpoint{*ep_id}});
-      for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
-        auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      // Its receiver list, ascending by slot (the order a scan would wake them in); every member
+      // leaves the list, which goes with the endpoint.
+      auto cur = arenas_.endpoints.get_idx(ep_idx)->receivers_head;
+      while (cur) {
+        const auto tidx = *cur;
+        cur = rv_next(tidx);
+        rv_unlink(tidx);
         auto tid = arenas_.threads.gen_id(tidx);
         const auto* t = arenas_.threads.get_idx(tidx);
         if (!tid || t == nullptr) continue;
@@ -323,6 +328,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (const auto* tr = arenas_.threads.get_idx(tidx)) release_thread_fault_slots(*tr);
     unlink_owned(arenas_.threads, &OwnedHeads::threads, owner_idx, tidx);
     sw_unlink(tidx);
+    rv_unlink(tidx);
     arenas_.threads.release(tidx);
     refund_objects(owner_idx, kThreadObjects);
   }
@@ -883,6 +889,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (const auto* tr = arenas_.threads.get_idx(tid.idx)) release_thread_fault_slots(*tr);
     if (owner_idx) unlink_owned(arenas_.threads, &OwnedHeads::threads, *owner_idx, tid.idx);
     sw_unlink(tid.idx);
+    rv_unlink(tid.idx);
     arenas_.threads.release(tid.idx);
     if (owner_idx) {
       refund_objects(*owner_idx, kThreadObjects);

@@ -336,6 +336,54 @@ class KernelStateBase {
     t->sw_link = OwnerLink<ThreadTag>{};
   }
 
+  // Swift `rvInsert` / `rvUnlink`: per endpoint, the threads that blocked in IPC_RECV on it,
+  // ascending by slot, so the first member still receiving is the thread a scan of every
+  // thread would find. Stale members stay until a walk or the thread's next receive drops them.
+  void rv_unlink(SlotIdx<ThreadTag> idx) noexcept {
+    auto* t = arenas_.threads.get_idx_mut(idx);
+    if (t == nullptr || !t->rv_on || !t->rv_ep) return;
+    const OwnerLink<ThreadTag> l = t->rv_link;
+    const SlotIdx<EndpointTag> ep = *t->rv_ep;
+    if (l.prev) {
+      if (auto* p = arenas_.threads.get_idx_mut(*l.prev)) p->rv_link.next = l.next;
+    } else if (auto* e = arenas_.endpoints.get_idx_mut(ep)) {
+      e->receivers_head = l.next;
+    }
+    if (l.next) {
+      if (auto* n = arenas_.threads.get_idx_mut(*l.next)) n->rv_link.prev = l.prev;
+    }
+    t->rv_on = false;
+    t->rv_link = OwnerLink<ThreadTag>{};
+    t->rv_ep.reset();
+  }
+  void rv_insert(SlotIdx<ThreadTag> idx, SlotIdx<EndpointTag> ep) noexcept {
+    rv_unlink(idx);
+    qstd::Optional<SlotIdx<ThreadTag>> prev{};
+    const auto* e = arenas_.endpoints.get_idx(ep);
+    qstd::Optional<SlotIdx<ThreadTag>> cur = e ? e->receivers_head : qstd::nullopt;
+    while (cur && cur->raw() < idx.raw()) {
+      prev = cur;
+      cur = rv_next(*cur);
+    }
+    if (auto* t = arenas_.threads.get_idx_mut(idx)) {
+      t->rv_on = true;
+      t->rv_link = OwnerLink<ThreadTag>{prev, cur};
+      t->rv_ep = ep;
+    }
+    if (prev) {
+      if (auto* p = arenas_.threads.get_idx_mut(*prev)) p->rv_link.next = idx;
+    } else if (auto* em = arenas_.endpoints.get_idx_mut(ep)) {
+      em->receivers_head = idx;
+    }
+    if (cur) {
+      if (auto* c = arenas_.threads.get_idx_mut(*cur)) c->rv_link.prev = idx;
+    }
+  }
+  qstd::Optional<SlotIdx<ThreadTag>> rv_next(SlotIdx<ThreadTag> idx) const noexcept {
+    const auto* t = arenas_.threads.get_idx(idx);
+    return t ? t->rv_link.next : qstd::nullopt;
+  }
+
   void inc_cap_handle_ref(const Capability& cap) noexcept {
     if (const auto* mc = cap.get_if<MemoryCap>()) {
       if (auto* m = arenas_.memories.named_mut(mc->id)) ++m->handle_refs;

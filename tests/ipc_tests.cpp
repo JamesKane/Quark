@@ -938,4 +938,163 @@ QTEST(seeded_random_syscalls_and_msgs) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Receiver list (EndpointRecord::receivers_head): a call goes to the lowest-slot thread
+// receiving on the endpoint whatever order the receivers blocked in, and stale members (timed
+// out, exited, moved to another endpoint) never get a call or break the list. Every syscall
+// below checks the invariants, which include the list's. Mirrors Swift ReceiverListTests.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct RvRig {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  Optional<Kernel> k{};
+  u64 ep{0};
+  Optional<GenId<ThreadTag>> root_{};
+  Optional<GenId<ThreadTag>> low_{};
+  Optional<GenId<ThreadTag>> high_{};
+  GenId<ThreadTag> root() const { return *root_; }
+  GenId<ThreadTag> low() const { return *low_; }
+  GenId<ThreadTag> high() const { return *high_; }
+  bool ok{false};
+
+  RvRig() {
+    BootConfig cfg{};
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!booted.has_value()) return;
+    k = Optional<Kernel>{move(booted->kernel)};
+    const BootHandles h = booted->handles;
+    install_scratch_pages(hw, SlotIdx<DomainTag>::from_raw(0).value());
+    root_ = h.root_thread;
+    auto e = invoke_syscall(*k, hw, syscall::kEndpointCreate);
+    if (!e || e->comp.status != Status::Ok) return;
+    ep = e->comp.r0;
+    const u64 pc = cfg.user.base.raw + 0x20000u;
+    const u64 sp = cfg.user.base.raw + 0x30000u;
+    for (int i = 0; i < 2; ++i) {
+      auto t = invoke_syscall(*k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+      if (!t || t->comp.status != Status::Ok) return;
+      if (!invoke_syscall(*k, hw, syscall::kThreadStart, {t->comp.r0, h.root_sched.raw(), 0u, 0, 0, 0})) return;
+    }
+    int n = 0;
+    for (u32 i = 0; i < k->arenas().threads.high_water(); ++i) {
+      auto tid = k->arenas().threads.gen_id(*SlotIdx<ThreadTag>::from_raw(i));
+      if (!tid || *tid == h.root_thread) continue;
+      (n == 0 ? low_ : high_) = *tid;
+      ++n;
+    }
+    ok = n == 2;
+  }
+
+  Optional<GenId<ThreadTag>> cur() const { return k->current_thread(CpuId::boot()); }
+
+  bool run_until(GenId<ThreadTag> t) {
+    for (int i = 0; i < 16 && cur() != t; ++i) (void)invoke_syscall(*k, hw, syscall::kThreadYield);
+    return cur() == t;
+  }
+
+  bool receiving(GenId<ThreadTag> t) const {
+    auto r = k->arenas().threads.get(t);
+    if (!r) return false;
+    const auto* act = (*r)->lifecycle.get_if<ThreadActive>();
+    const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+    return blk != nullptr && blk->reason.holds<BlockIpcReceive>();
+  }
+
+  bool write_msg() {
+    return hw.write_user(SlotIdx<DomainTag>::from_raw(0).value(), UserPtr::from_raw(kScratchVa).value(),
+                         MsgBlock{}.to_bytes()).has_value();
+  }
+
+  // The current thread receives on `e` with a 50 ns deadline, which then expires.
+  void time_out_receive(u64 e) {
+    (void)invoke_syscall(*k, hw, syscall::kIpcRecv, {e, kMsgVa2, hw.now_ns + 50u, 0, 0, 0});
+    hw.now_ns += 100u;
+    (void)sim_entry(*k, hw, CpuId::boot(), EntryTimer{});
+  }
+};
+
+bool lowest_slot_gets_the_call(bool high_first) {
+  RvRig r;
+  if (!r.ok) return false;
+  const auto first = high_first ? r.high() : r.low();
+  const auto second = high_first ? r.low() : r.high();
+  if (!r.run_until(first)) return false;
+  (void)invoke_syscall(*r.k, r.hw, syscall::kIpcRecv, {r.ep, kMsgVa2, kDeadlineNever, 0, 0, 0});
+  if (!r.run_until(second)) return false;
+  (void)invoke_syscall(*r.k, r.hw, syscall::kIpcRecv, {r.ep, kMsgVa2 + 0x400u, kDeadlineNever, 0, 0, 0});
+  if (r.cur() != r.root() || !r.write_msg()) return false;
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {r.ep, kScratchVa, kDeadlineNever, 0, 0, 0}});
+  return r.k->check_invariants().has_value() && r.cur() == r.low() && !r.receiving(r.low()) && r.receiving(r.high());
+}
+
+}  // namespace
+
+QTEST(receiver_list_lowest_slot_whatever_the_block_order) {
+  // Both orders: one defeats a first-in-first-out list, the other a newest-first one.
+  QEXPECT(lowest_slot_gets_the_call(true));
+  QEXPECT(lowest_slot_gets_the_call(false));
+}
+
+QTEST(receiver_list_timed_out_receiver_does_not_get_a_later_call) {
+  RvRig r;
+  QREQUIRE(r.ok && r.run_until(r.low()));
+  r.time_out_receive(r.ep);
+  QEXPECT(!r.receiving(r.low()));
+  // Still on the list (stale); the call must be queued, not delivered to it.
+  QREQUIRE(r.run_until(r.root()) && r.write_msg());
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {r.ep, kScratchVa, kDeadlineNever, 0, 0, 0}});
+  QREQUIRE(r.k->check_invariants().has_value());
+  const auto* e = r.k->arenas().endpoints.get_idx(SlotIdx<EndpointTag>::from_raw(0).value());
+  QREQUIRE(e != nullptr);
+  QEXPECT(e->queued == 1u);
+  QREQUIRE(r.run_until(r.low()));
+  auto rx = invoke_syscall(*r.k, r.hw, syscall::kIpcRecv, {r.ep, kMsgVa2, kDeadlinePoll, 0, 0, 0});
+  QEXPECT(rx && rx->comp.status == Status::Ok);
+}
+
+QTEST(receiver_list_exited_stale_receiver_then_call_and_destroy) {
+  RvRig r;
+  QREQUIRE(r.ok && r.run_until(r.low()));
+  r.time_out_receive(r.ep);
+  // The stale member exits; its record is released (and leaves the list) when reaped.
+  QREQUIRE(r.run_until(r.low()));
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0, 0, 0, 0, 0, 0}});
+  QREQUIRE(r.k->check_invariants().has_value());
+  QREQUIRE(r.run_until(r.root()));
+  QEXPECT(!r.k->arenas().threads.get(r.low()).has_value());
+  QREQUIRE(r.write_msg());
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {r.ep, kScratchVa, r.hw.now_ns + 1'000u, 0, 0, 0}});
+  r.hw.now_ns += 2'000u;
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(r.k->check_invariants().has_value());
+  QREQUIRE(r.run_until(r.root()));
+  auto d = invoke_syscall(*r.k, r.hw, syscall::kCapDestroy, {r.ep, 0, 0, 0, 0, 0});
+  QEXPECT(d && d->comp.status == Status::Ok);
+}
+
+QTEST(receiver_list_moved_receiver_survives_the_first_endpoints_destroy) {
+  RvRig r;
+  QREQUIRE(r.ok);
+  auto e2 = invoke_syscall(*r.k, r.hw, syscall::kEndpointCreate);
+  QREQUIRE(e2 && e2->comp.status == Status::Ok);
+  const u64 ep2 = e2->comp.r0;
+  QREQUIRE(r.run_until(r.low()));
+  r.time_out_receive(r.ep);
+  // Stale on ep, now receiving on ep2: it moves lists.
+  QREQUIRE(r.run_until(r.low()));
+  (void)invoke_syscall(*r.k, r.hw, syscall::kIpcRecv, {ep2, kMsgVa2, kDeadlineNever, 0, 0, 0});
+  QEXPECT(r.receiving(r.low()));
+  QREQUIRE(r.run_until(r.root()));
+  auto d = invoke_syscall(*r.k, r.hw, syscall::kCapDestroy, {r.ep, 0, 0, 0, 0, 0});
+  QEXPECT(d && d->comp.status == Status::Ok);
+  QEXPECT(r.receiving(r.low()));  // destroying ep must not wake a receiver on ep2
+  QREQUIRE(r.write_msg());
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {ep2, kScratchVa, kDeadlineNever, 0, 0, 0}});
+  QREQUIRE(r.k->check_invariants().has_value());
+  QEXPECT(r.cur() == r.low());
+}
+
 QTEST_MAIN("ipc")

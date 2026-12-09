@@ -322,22 +322,28 @@ class KernelIpcBase : protected KernelMemBase {
 
   template <HwDevice H>
   void try_wake_endpoint_receiver(H& hw, GenId<EndpointTag> ep_id) noexcept {
-    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
-      auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+    // The endpoint's receiver list, ascending by slot (rv_insert); stale members are dropped.
+    const auto* ep = arenas_.endpoints.get_idx(ep_id.idx);
+    auto cur = ep ? ep->receivers_head : qstd::nullopt;
+    while (cur) {
+      const auto tidx = *cur;
+      cur = rv_next(tidx);
       auto tid = arenas_.threads.gen_id(tidx);
       const auto* t = arenas_.threads.get_idx(tidx);
-      if (!tid || t == nullptr || !t->out_va) continue;
-      const auto* act = t->lifecycle.get_if<ThreadActive>();
-      if (act == nullptr) continue;
-      const auto* blk = act->exec.get_if<ExecBlocked>();
-      if (blk == nullptr) continue;
-      const auto* rcv = blk->reason.get_if<BlockIpcReceive>();
-      if (rcv == nullptr || rcv->endpoint != ep_id) continue;
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      const auto* blk = act ? act->exec.get_if<ExecBlocked>() : nullptr;
+      const auto* rcv = blk ? blk->reason.get_if<BlockIpcReceive>() : nullptr;
+      if (!tid || rcv == nullptr || rcv->endpoint != ep_id) {
+        rv_unlink(tidx);
+        continue;
+      }
+      if (!t->out_va) continue;
 
       const GenId<DomainTag> server_dom = t->domain;
       const UserPtr msg_ptr = *t->out_va;
       auto call_idx = endpoint_dequeue_call(ep_id.idx);
       if (!call_idx) return;
+      rv_unlink(tidx);
       auto del = deliver_call_to_receiver(hw, ep_id, *call_idx, *tid, server_dom, msg_ptr);
       if (del) {
         wake_thread_with_completion(*tid, Completion{Status::Ok, del->token.raw(), del->data_len, del->cap_count});
@@ -1010,6 +1016,7 @@ class KernelIpcBase : protected KernelMemBase {
                   act->exec = ExecBlocked{BlockIpcReceive{eres->id, false}, dl};
                 }
               }
+              rv_insert(tid.idx, eres->id.idx);
               current_[cpu.index()].reset();
             },
 
@@ -1069,6 +1076,7 @@ class KernelIpcBase : protected KernelMemBase {
                   act->exec = ExecBlocked{BlockIpcReceive{eres->id, true}, dl};
                 }
               }
+              rv_insert(tid.idx, eres->id.idx);
               current_[cpu.index()].reset();
             },
 

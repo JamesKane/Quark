@@ -203,6 +203,35 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         cur = t->sw_link.next;
       }
     }
+    // Each endpoint's receiver list: well linked, members name it, ascending by slot; together
+    // the lists hold exactly the threads marked on one.
+    {
+      usize listed = 0;
+      for (usize e = 0; e < arenas_.endpoints.high_water(); ++e) {
+        const auto eidx = *SlotIdx<EndpointTag>::from_raw(static_cast<u32>(e));
+        const auto* ep = arenas_.endpoints.get_idx(eidx);
+        if (ep == nullptr) continue;
+        qstd::Optional<SlotIdx<ThreadTag>> prev{};
+        auto cur = ep->receivers_head;
+        while (cur) {
+          const auto* t = arenas_.threads.get_idx(*cur);
+          if (t == nullptr || !t->rv_on || t->rv_ep != eidx || t->rv_link.prev != prev ||
+              (prev && prev->raw() >= cur->raw()) || ++listed > arenas_.threads.capacity()) {
+            return qstd::Unexpected{InvariantError::DanglingBlockReason};
+          }
+          prev = cur;
+          cur = t->rv_link.next;
+        }
+      }
+      usize marked = 0;
+      for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+        const auto* t = arenas_.threads.get_idx(*SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i)));
+        if (t == nullptr) continue;
+        if (t->rv_on != t->rv_ep.has_value()) return qstd::Unexpected{InvariantError::DanglingBlockReason};
+        if (t->rv_on) ++marked;
+      }
+      if (marked != listed) return qstd::Unexpected{InvariantError::DanglingBlockReason};
+    }
     for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
       const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
       const auto* t = arenas_.threads.get_idx(tidx);
@@ -231,6 +260,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       }
       // A suspend waiter off the list would never be settled.
       if (blk->reason.holds<BlockSuspending>() && !t->sw_on) dangling = true;
+      // A receiver off its endpoint's list would never get a call.
+      if (const auto* rr = blk->reason.get_if<BlockIpcReceive>(); rr && (!t->rv_on || t->rv_ep != rr->endpoint.idx)) {
+        dangling = true;
+      }
       if (dangling) return qstd::Unexpected{InvariantError::DanglingBlockReason};
     }
     for (u16 c = 0; c < config_.cpus; ++c) {
