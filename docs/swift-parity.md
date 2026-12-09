@@ -115,7 +115,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |
 | TimeoutsTests (4) | | done (`swift_parity`) |
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |
-| VerticalSliceTests (5) | `memory_regions_wx_and_cow`; `vertical_slice_*` are C++-native | partial: `memoryRegionsWxAndCow` ported; the other four still to port |
+| VerticalSliceTests (5) | `boot_and_capability_lifecycle`, `domain_policy_quota_and_teardown`, `threads_scheduling_suspend_and_faults`, `memory_regions_wx_and_cow`, `ipc_badges_caps_signals_and_waitsets` | done |
 
 ## Swift reference updates (d9189ad .. a1f3ae4)
 

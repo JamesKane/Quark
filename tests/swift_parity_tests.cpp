@@ -4816,4 +4816,220 @@ QTEST(memory_regions_wx_and_cow) {
   QEXPECT(b.sys(syscall::kRegionProtect, {rx->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 0u);
 }
 
+// ---------------------------------------------------------------------------
+// VerticalSliceTests (Swift a1f3ae4), the four besides memoryRegionsWxAndCow.
+// ---------------------------------------------------------------------------
+QTEST(boot_and_capability_lifecycle) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 self = HandleId::self_handle().raw();
+  auto c0 = b.sys(syscall::kCapInfo, {self, 0, 0, 0, 0, 0});
+  QEXPECT(c0.has_value() && c0->comp.status == Status::Ok);
+  QEXPECT(c0->comp.r0 == u64(Kind::Domain) && c0->comp.r1 == u64(DomainRights::all().bits));
+
+  const u64 sig = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  CopyItem ci{};
+  ci.mask = SignalRights(SignalRight::Watch).bits; ci.h = sig;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(ci.to_bytes()));
+  auto c2 = b.sys(syscall::kCapCopy, {self, kScratchVa, 1u, 0, 0, 0});
+  QEXPECT(c2.has_value() && c2->comp.status == Status::Ok && c2->comp.r0 == 1u && c2->comp.r1 == 1u);
+  Array<u8, CopyItem::kSize> out{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(out));
+  QEXPECT(read_u32_le(Span<const u8>(out), 0) == u32(Status::Ok));
+  const u64 sig_copy = read_u64_le(Span<const u8>(out), 0x10);
+  QEXPECT(sig_copy != sig);
+
+  ci.h = sig_copy;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(ci.to_bytes()));
+  auto c3 = b.sys(syscall::kCapCopy, {self, kScratchVa, 1u, 0, 0, 0});
+  QEXPECT(c3.has_value() && c3->comp.status == Status::Ok && c3->comp.r0 == 0u && c3->comp.r1 == 1u);
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(out));
+  QEXPECT(read_u32_le(Span<const u8>(out), 0) == u32(Status::NotTransferable));
+
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(close_item(sig)));
+  put_in(b, kRootDom, kScratchVa + CloseItem::kSize, Span<const u8>(close_item(sig_copy)));
+  auto c4 = b.sys(syscall::kCapClose, {kScratchVa, 2u, 0, 0, 0, 0});
+  QEXPECT(c4.has_value() && c4->comp.status == Status::Ok && c4->comp.r0 == 2u && c4->comp.r1 == 2u);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {sig, 0, 0, 0, 0, 0})) == Status::Revoked);
+}
+
+QTEST(domain_policy_quota_and_teardown) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto pol = [&](PolicyRule exec, PolicyRule spawn, BadHandleAction bad) {
+    DomainPolicyWire w{};
+    w.exec_mint = u8(exec); w.spawn_domain = u8(spawn); w.hardware_lease = u8(PolicyRule::Deny); w.bad_handle = u8(bad);
+    put_in(b, kRootDom, kScratchVa, Span<const u8>(w.to_bytes()));
+  };
+  pol(PolicyRule::Deny, PolicyRule::Allow, BadHandleAction::ReturnError);
+  auto c = b.sys(syscall::kDomainCreate, {16u, 16u, kScratchVa, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  const u64 child = c->comp.r0;
+  pol(PolicyRule::Allow, PolicyRule::Allow, BadHandleAction::ReturnError);
+  QEXPECT(status_of(b.sys(syscall::kDomainSetPolicy, {child, kScratchVa, 0, 0, 0, 0})) == Status::PolicyDenied);
+  pol(PolicyRule::Deny, PolicyRule::Deny, BadHandleAction::Kill);
+  QEXPECT(status_of(b.sys(syscall::kDomainSetPolicy, {child, kScratchVa, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kDomainKill, {child, 0, 0, 0, 0, 0})) == Status::Ok);
+  for (u32 i = 0; i < 4u; ++i) (void)b.sys(syscall::kTimeNow, {0, 0, 0, 0, 0, 0});
+  QEXPECT(status_of(b.sys(syscall::kDomainInfo, {child, 0, 0, 0, 0, 0})) == Status::Revoked);
+  QEXPECT(b.k->arenas().domains.live_count() == 1u);
+}
+
+QTEST(threads_scheduling_suspend_and_faults) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 base = b.cfg.user.base.raw;
+  const u64 worker = b.sys(syscall::kThreadCreate, {self, base + 0x2'0000u, base + 0x3'0000u, 42u, 0, 0})->comp.r0;
+  const u64 hi = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0, 0, 0x2u, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {hi, 0, 50u, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadStart, {worker, b.h.root_sched.raw(), 0, 0, 0, 0})) == Status::Ok);
+  const u64 tok = b.sys(syscall::kThreadSuspend, {worker, 0, 0, 0, 0, 0})->comp.r0;
+
+  CopyItem ci{};
+  ci.mask = 1u; ci.h = tok;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(ci.to_bytes()));
+  (void)b.sys(syscall::kCapCopy, {self, kScratchVa, 1u, 0, 0, 0});
+  Array<u8, CopyItem::kSize> out{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(out));
+  QEXPECT(read_u32_le(Span<const u8>(out), 0) == u32(Status::NotTransferable));
+
+  const auto init_tid = *b.k->current_thread(CpuId::boot());
+  auto y = b.sys(syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  QEXPECT(y.has_value() && y->exit.holds<ExitRun>() && y->exit.get<ExitRun>().thread == init_tid);
+
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(close_item(tok)));
+  QEXPECT(b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+
+  const u64 ep_thread = b.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 ep_domain = b.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kFaultBind, {worker, ep_thread, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kFaultBind, {self, ep_domain, 0, 0, 0, 0})) == Status::Ok);
+
+  // Rebinding the ready worker to priority 50 preempts init at once.
+  const Exit e2 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kSchedBind, {worker, hi, 0, 0, 0, 0}});
+  QREQUIRE(e2.holds<ExitRun>());
+  const auto worker_tid = e2.get<ExitRun>().thread;
+  QEXPECT(worker_tid != init_tid);
+
+  const Exit e3 = sim_entry(*b.k, b.hw, CpuId::boot(),
+                            EntryFault{FaultInfo{.fault_class = FaultClass::Breakpoint, .access = 0, .address = 0,
+                                                 .pc = base + 0x2'0004u, .code = 0xCCu}});
+  QEXPECT(e3.holds<ExitRun>() && e3.get<ExitRun>().thread == init_tid);
+
+  auto r1 = b.sys(syscall::kIpcRecv, {ep_thread, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(r1.has_value() && r1->comp.status == Status::Ok);
+  QEXPECT(r1->comp.r1 == FaultInfoWire::kSize && r1->comp.r2 == 1u);
+  Array<u8, MsgBlock::kSize> raw{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(raw));
+  const auto msg = MsgBlock::from_bytes(Span<const u8>(raw));
+  QEXPECT(msg.flags == kMsgFlagKernelFault);
+  const auto fi = FaultInfoWire::from_bytes(Span<const u8>(msg.data).subspan(0, FaultInfoWire::kSize));
+  QEXPECT(fi.fault_class == u32(FaultClass::Breakpoint) && fi.pc == base + 0x2'0004u);
+
+  QEXPECT(status_of(b.sys(syscall::kFaultResolve, {r1->comp.r0, 2u, 0, 0, 0, 0})) == Status::Ok);
+  const u64 tok2 = b.sys(syscall::kIpcRecv, {ep_domain, kScratchVa, 0, 0, 0, 0})->comp.r0;
+  const Exit e4 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kFaultResolve, {tok2, 0, 0, 0, 0, 0}});
+  QEXPECT(e4.holds<ExitRun>() && e4.get<ExitRun>().thread == worker_tid);
+  auto ic = b.k->last_completion(init_tid);
+  QEXPECT(ic.has_value() && ic->status == Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(ipc_badges_caps_signals_and_waitsets) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 base = b.cfg.user.base.raw;
+  const u64 ep = b.sys(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 badged = b.sys(syscall::kEndpointMint, {ep, 0xBEEFu, EndpointRights(EndpointRight::Call).bits, 0, 0, 0})->comp.r0;
+  const u64 ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+  const u64 sig = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0})->comp.r0;
+
+  WatchItem w0{}; w0.source = ep; w0.key = 100u; w0.mask = wire_event::kReadable;
+  WatchItem w1{}; w1.source = sig; w1.key = 200u; w1.mask = 0xFFu;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(w0.to_bytes()));
+  put_in(b, kRootDom, kScratchVa + WatchItem::kSize, Span<const u8>(w1.to_bytes()));
+  QEXPECT(b.sys(syscall::kWaitSetWatch, {ws, kScratchVa, 2u, 0, 0, 0})->comp.r0 == 2u);
+
+  RaiseItem ri{}; ri.signal = sig; ri.bits = 0x05u;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(ri.to_bytes()));
+  QEXPECT(b.sys(syscall::kSignalRaise, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+
+  auto read_ev = [&] {
+    Array<u8, EventRecord::kSize> raw{};
+    (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(raw));
+    return EventRecord::from_bytes(Span<const u8>(raw));
+  };
+  QEXPECT(b.sys(syscall::kWaitSetWait, {ws, kScratchVa, 8u, 0, 0, 0})->comp.r0 == 1u);
+  const auto ev1 = read_ev();
+  QEXPECT(ev1.key == 200u && ev1.bits == 0x05u && ev1.flags == 0u);
+
+  UnwatchItem uw{}; uw.key = 200u;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(uw.to_bytes()));
+  QEXPECT(b.sys(syscall::kWaitSetUnwatch, {ws, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+
+  const u64 client = b.sys(syscall::kThreadCreate, {self, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kThreadStart, {client, b.h.root_sched.raw(), 0, 0, 0, 0})) == Status::Ok);
+  const auto init_tid = *b.k->current_thread(CpuId::boot());
+  const Exit e1 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  QREQUIRE(e1.holds<ExitRun>());
+  const auto client_tid = e1.get<ExitRun>().thread;
+  QEXPECT(client_tid != init_tid);
+
+  const u64 client_msg = kScratchVa + 0x400u;
+  MsgBlock req{};
+  req.tag = 0x42u; req.data_len = 5u; req.cap_count = 1u;
+  req.caps[0] = sig; req.rights[0] = SignalRights(SignalRight::Raise).bits;
+  const char* hello = "hello";
+  for (usize i = 0; i < 5; ++i) req.data[i] = u8(hello[i]);
+  put_in(b, kRootDom, client_msg, Span<const u8>(req.to_bytes()));
+  const Exit e2 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kIpcCall, {badged, client_msg, ~u64{0}, 0, 0, 0}});
+  QEXPECT(e2.holds<ExitRun>() && e2.get<ExitRun>().thread == init_tid);
+
+  QEXPECT(b.sys(syscall::kWaitSetWait, {ws, kScratchVa, 8u, 0, 0, 0})->comp.r0 == 1u);
+  const auto ev2 = read_ev();
+  QEXPECT(ev2.key == 100u && ev2.bits == wire_event::kReadable);
+
+  const u64 srv_msg = kScratchVa + 0x800u;
+  auto rc = b.sys(syscall::kIpcRecv, {ep, srv_msg, 0, 0, 0, 0});
+  QREQUIRE(rc.has_value() && rc->comp.status == Status::Ok);
+  QEXPECT(rc->comp.r1 == 5u && rc->comp.r2 == 1u);
+  Array<u8, MsgBlock::kSize> raw{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(srv_msg), Span<u8>(raw));
+  const auto got = MsgBlock::from_bytes(Span<const u8>(raw));
+  QEXPECT(got.tag == 0x42u && got.badge == 0xBEEFu);
+  for (usize i = 0; i < 5; ++i) QEXPECT(got.data[i] == u8(hello[i]));
+  QEXPECT(got.rights[0] == SignalRights(SignalRight::Raise).bits);
+
+  MsgBlock rep{};
+  rep.tag = 0x99u; rep.data_len = 6u;
+  const char* world = "world!";
+  for (usize i = 0; i < 6; ++i) rep.data[i] = u8(world[i]);
+  put_in(b, kRootDom, srv_msg, Span<const u8>(rep.to_bytes()));
+  ReplyItem ri2{}; ri2.token = rc->comp.r0; ri2.msg = srv_msg;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(ri2.to_bytes()));
+  QEXPECT(b.sys(syscall::kIpcReply, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+
+  const Exit e3 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}});
+  QEXPECT(e3.holds<ExitRun>() && e3.get<ExitRun>().thread == client_tid);
+  auto cc = b.k->last_completion(client_tid);
+  QEXPECT(cc.has_value() && cc->status == Status::Ok && cc->r0 == 6u);
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(client_msg), Span<u8>(raw));
+  const auto rmsg = MsgBlock::from_bytes(Span<const u8>(raw));
+  QEXPECT(rmsg.tag == 0x99u);
+  for (usize i = 0; i < 6; ++i) QEXPECT(rmsg.data[i] == u8(world[i]));
+
+  const Exit e4 = sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {}});
+  QEXPECT(e4.holds<ExitRun>() && e4.get<ExitRun>().thread == init_tid);
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {ep, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.sys(syscall::kWaitSetWait, {ws, kScratchVa, 8u, 0, 0, 0})->comp.r0 == 1u);
+  const auto ev3 = read_ev();
+  QEXPECT(ev3.key == 100u && ev3.flags == kEventFlagSourceDead);
+}
+
 QTEST_MAIN("swift_parity")
