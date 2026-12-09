@@ -73,8 +73,8 @@ SECTIONS {
     }
 }
 
-ASSERT((arm64_user_smoke_end - arm64_user_smoke_start) <= 4096,
-       "arm64_user_smoke (including child worker) exceeds 1 page (4096 bytes)")
+ASSERT((arm64_user_smoke_end - arm64_user_smoke_start) <= 16384,
+       "arm64 user image (user_smoke.S or QUARK_USER_BLOB) exceeds 4 pages (16384 bytes)")
 ASSERT((__text_start & 4095) == 0 && (__text_end & 4095) == 0 && __text_end > __text_start,
        "arm64 .text bounds must be 4 KiB-aligned and non-empty")
 ASSERT((__rodata_start & 4095) == 0 && (__rodata_end & 4095) == 0 && __rodata_end > __rodata_start,

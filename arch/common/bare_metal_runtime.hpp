@@ -47,6 +47,28 @@ inline void write_hex64(qstd::u64 v) noexcept {
   arch_console_write(buf);
 }
 
+// 16 lowercase hex digits, no prefix (crossbench console protocol: QMARK, QBENCH EXIT).
+inline void write_hex16(qstd::u64 v) noexcept {
+  char buf[17];
+  for (qstd::usize i = 0; i < 16; ++i) {
+    const qstd::u8 nib = static_cast<qstd::u8>((v >> ((15u - i) * 4u)) & 0xFu);
+    buf[i] = static_cast<char>((nib < 10u) ? ('0' + nib) : ('a' + (nib - 10u)));
+  }
+  buf[16] = '\0';
+  arch_console_write(buf);
+}
+
+inline void write_dec(qstd::u64 v) noexcept {
+  char buf[21];
+  qstd::usize i = 20;
+  buf[i] = '\0';
+  do {
+    buf[--i] = static_cast<char>('0' + (v % 10u));
+    v /= 10u;
+  } while (v != 0u);
+  arch_console_write(&buf[i]);
+}
+
 struct BareMetalConsole {
   void console_write(const char* msg) noexcept { arch_console_write(msg); }
   void poweroff(qstd::u8 code) noexcept { arch_poweroff(code); }
@@ -92,8 +114,12 @@ inline bool boot_syscall_ok(quark::core::Kernel& k, H& hw,
   return true;
 }
 
-// Map init_pc (ReadExec via MemCloneCow) and init_sp-4096 (ReadWrite) through Kernel's own
-// RegionMap so every user mapping is tracked in the core's RegionRecord range tree.
+// Map the user image at init_pc (ReadExec via MemCloneCow, as many pages as it needs, up to
+// kMaxInitImagePages) and init_sp-4096 (ReadWrite) through Kernel's own RegionMap so every user
+// mapping is tracked in the core's RegionRecord range tree.
+// Largest user image map_init_image_tracked maps at init_pc (16 KiB, the cross-kernel contract).
+inline constexpr qstd::usize kMaxInitImagePages = 4;
+
 template <quark::core::HwDevice H>
 inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
                                    const quark::core::BootConfig& cfg,
@@ -107,18 +133,19 @@ inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
   constexpr u64 kPage = 4096ull;
   const auto root_dom = SlotIdx<DomainTag>::from_raw(0u).value();
   const usize smoke_len = static_cast<usize>(smoke_end - smoke_start);
-  if (smoke_len == 0u || smoke_len > kPage) return false;
+  if (smoke_len == 0u || smoke_len > kMaxInitImagePages * kPage) return false;
+  const u32 image_pages = static_cast<u32>((static_cast<u64>(smoke_len) + kPage - 1u) / kPage);
 
   const Va scratch_va{cfg.user.base.raw + 0x0010'0000ull};
   if (!hw.map_bootstrap_scratch(root_dom, scratch_va)) return false;
 
   auto cleanup = [&]() noexcept -> bool { return hw.unmap_bootstrap_scratch(root_dom, scratch_va); };
 
-  auto map_one = [&](u64 mem_h, PageProt prot, u64 target_va) noexcept -> bool {
+  auto map_one = [&](u64 mem_h, PageProt prot, u64 target_va, u32 pages) noexcept -> bool {
     MapItem mi{};
     mi.prot = static_cast<u8>(prot);
     mi.backing = mem_h;
-    mi.pages = 1u;
+    mi.pages = pages;
     mi.va_page = (target_va - cfg.user.base.raw) / kPage;
     if (!hw.write_user(root_dom, *UserPtr::from_raw(scratch_va.raw), mi.to_bytes())) {
       return false;
@@ -132,14 +159,14 @@ inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
   // 1. Allocate RW staging memory, map at init_pc, copy smoke code, clone to ReadExec
   Completion c{};
   if (!boot_syscall_ok(k, hw, h.root_thread, syscall::kMemCreate,
-                       {1u, static_cast<u64>(PageProt::ReadWrite),
+                       {image_pages, static_cast<u64>(PageProt::ReadWrite),
                         static_cast<u64>(CoherenceClass::Cached), 0, 0, 0}, c)) {
     (void)cleanup();
     return false;
   }
   const u64 stage_mem_h = c.r0;
 
-  if (!map_one(stage_mem_h, PageProt::ReadWrite, cfg.init_pc.raw()) ||
+  if (!map_one(stage_mem_h, PageProt::ReadWrite, cfg.init_pc.raw(), image_pages) ||
       !hw.write_user(root_dom, cfg.init_pc, Span<const u8>{smoke_start, smoke_len})) {
     (void)cleanup();
     return false;
@@ -154,7 +181,7 @@ inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
 
   RangeItem ui{};
   ui.va = cfg.init_pc.raw();
-  ui.pages = 1u;
+  ui.pages = image_pages;
   if (!hw.write_user(root_dom, *UserPtr::from_raw(scratch_va.raw), ui.to_bytes()) ||
       !boot_syscall_ok(k, hw, h.root_thread, syscall::kRegionUnmap,
                        {h.root_region.raw(), scratch_va.raw, 1u, 0, 0, 0}, c) ||
@@ -163,7 +190,7 @@ inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
     return false;
   }
 
-  if (!map_one(exec_mem_h, PageProt::ReadExec, cfg.init_pc.raw())) {
+  if (!map_one(exec_mem_h, PageProt::ReadExec, cfg.init_pc.raw(), image_pages)) {
     (void)cleanup();
     return false;
   }
@@ -172,7 +199,7 @@ inline bool map_init_image_tracked(quark::core::Kernel& k, H& hw,
   if (!boot_syscall_ok(k, hw, h.root_thread, syscall::kMemCreate,
                        {1u, static_cast<u64>(PageProt::ReadWrite),
                         static_cast<u64>(CoherenceClass::Cached), 0, 0, 0}, c) ||
-      !map_one(c.r0, PageProt::ReadWrite, cfg.init_sp.raw() - kPage)) {
+      !map_one(c.r0, PageProt::ReadWrite, cfg.init_sp.raw() - kPage, 1u)) {
     (void)cleanup();
     return false;
   }
