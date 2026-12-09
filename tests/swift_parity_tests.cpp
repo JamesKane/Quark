@@ -4390,9 +4390,9 @@ QTEST(part_revoke_takes_the_latest_match_and_parts_outlive_their_handles) {
   QEXPECT(b.k->arenas().parts.live_count() == 0u);
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): Swift charges its parent nothing for a
-// claimed part's lease but refunds quota + 1 and the MSI budget when it ends, so the parent
-// forgets its parts and a quota-10 lease ends up holding 12. C++ neither charges nor refunds.
+// Swift bd9095f fixed this (the test failed on a1f3ae4): a1f3ae4 charged its parent nothing for a
+// claimed part's lease but refunded quota + 1 and the MSI budget when it ended, so the parent
+// forgot its parts and a quota-10 lease ended up holding 12. Now neither charges nor refunds.
 QTEST(an_ended_claim_does_not_refund_its_parent) {
   PartRig r;
   QREQUIRE(r.b.k.has_value());
@@ -4548,8 +4548,8 @@ QTEST(a_killed_domains_stalled_lease_does_not_hold_it) {
   QEXPECT(r.lease_phase() == 2u);  // the root's lease, still held by the root
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): a loan outliving its charged domain must
-// not refund the domain that reuses its slot. In Swift the new domain's count drops from 3 to 2
+// Swift bd9095f fixed this (the test failed on a1f3ae4): a loan outliving its charged domain must
+// not refund the domain that reuses its slot. In a1f3ae4 the new domain's count dropped from 3 to 2
 // while it holds 3 objects.
 QTEST(a_dead_domains_loan_does_not_refund_its_slots_next_domain) {
   Lx6Rig r(true);
@@ -4699,9 +4699,9 @@ QTEST(a_cow_clone_shares_frames_until_a_write_fault_copies_one) {
   QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): a break re-points every mapping of the
-// page. Swift re-points only the faulting VA: the other PTE keeps the old frame
-// (hardwareDisagrees(2)) and a write through it is delivered as a real fault.
+// Swift bd9095f fixed this (the test failed on a1f3ae4): a break re-points every mapping of the
+// page. a1f3ae4 re-pointed only the faulting VA: the other PTE kept the old frame
+// (hardwareDisagrees(2)) and a write through it was delivered as a real fault.
 QTEST(a_cow_break_repoints_every_mapping_of_the_page) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -4718,8 +4718,8 @@ QTEST(a_cow_break_repoints_every_mapping_of_the_page) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): DMA_ATTACH's break re-points the user
-// mapping too. In Swift the device gets the copy while the CPU keeps the old frame.
+// Swift bd9095f fixed this (the test failed on a1f3ae4): DMA_ATTACH's break re-points the user
+// mapping too. In a1f3ae4 the device got the copy while the CPU kept the old frame.
 QTEST(a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -4735,9 +4735,9 @@ QTEST(a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): the clone write-protects only the source's
-// CoW pages. Swift protects the whole mapping, so a loaned page (copied, not CoW) stays
-// read-only and a write to it is delivered as a fault.
+// Swift bd9095f fixed this (the test failed on a1f3ae4): the clone write-protects only the source's
+// CoW pages. a1f3ae4 protected the whole mapping, so a loaned page (copied, not CoW) stayed
+// read-only and a write to it was delivered as a fault.
 QTEST(a_cow_clone_leaves_a_loaned_page_writable) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -5238,9 +5238,9 @@ QTEST(a_clone_op_copies_a_loaned_page) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
-// C++ deviation (escape shown against Swift a1f3ae4): a break that finds the page not CoW (or no
-// free frame) re-installs the PTEs its unmap phase removed. Swift leaves the page unmapped, so
-// every mapping of it faults for good.
+// Swift bd9095f fixed this (the test failed on a1f3ae4): a break that finds the page not CoW (or no
+// free frame) re-installs the PTEs its unmap phase removed. a1f3ae4 left the page unmapped, so
+// every mapping of it faulted for good.
 QTEST(a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -5257,9 +5257,9 @@ QTEST(a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
-// The same deviation on the break's other two failure exits: a failed flush (Swift `.busy`) and
-// no free frame for the copy (Swift `.arenaExhausted`) both return with the page unmapped in
-// Swift (`StepOps.swift` break `.flush` / `.copy`); C++ re-installs its PTEs.
+// The same fix on the break's other two failure exits: a failed flush (`.busy`) and no free
+// frame for the copy (`.arenaExhausted`) returned with the page unmapped in a1f3ae4; both now
+// re-install its PTEs (Swift bd9095f `aBreakOpWhoseFlushFails...`, `...WithNoFreeFrame...`).
 namespace {
 template <typename Setup>
 void break_cow_failing(Setup setup, SyscallError want) {
@@ -5302,6 +5302,96 @@ QTEST(a_break_op_with_no_free_frame_keeps_the_page_mapped) {
         return held;
       },
       SyscallError{ResourceError::ArenaExhausted});
+}
+
+// ---------------------------------------------------------------------------
+// ParityBugTests and the CoW section of AuditFixTests (Swift bd9095f): the Swift fixes for the
+// bugs this port found against a1f3ae4. The CoW tests not repeated here are ported above
+// (`a_cow_break_repoints_every_mapping_of_the_page` and its neighbours).
+// ---------------------------------------------------------------------------
+
+QTEST(a_config_trap_access_must_stay_inside_the_config_space) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 trap = b.sys(syscall::kHwMint, {boot_hold(b), 4u, 0, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 2u, 0, 4092u, 4u, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 2u, 0, 4094u, 4u, 0})) == Status::Invalid);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 2u, 0, 4096u, 1u, 0})) == Status::Invalid);
+}
+
+QTEST(a_port_trap_access_must_fit_in_the_range_for_its_whole_width) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 trap = b.sys(syscall::kHwMint, {boot_hold(b), 5u, 0, 0, 0, 0})->comp.r0;  // ports 0x100...0x3FF
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 2u, 0, 0x3FCu, 4u, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 2u, 0, 0x3FEu, 4u, 0})) == Status::Invalid);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 3u, 0, 0x3FFu, 2u, 0})) == Status::Invalid);
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {trap, 3u, 0, 0x3FFu, 1u, 0})) == Status::Ok);
+}
+
+QTEST(releasing_a_quarantined_loan_waits_for_a_fresh_invalidation) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 loan = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 1u})->comp.r0;
+  const auto& a = b.k->arenas();
+  b.hw.fail_io_sync = true;
+  QEXPECT(status_of(b.sys(syscall::kDmaDetach, {loan, 0, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(a.loans.live_count() == 1u);
+  const u32 issued = b.hw.io_invalidates;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(b.hw.io_invalidates == issued + 1u);
+  QEXPECT(a.loans.live_count() == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+  b.hw.fail_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(a.loans.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(releasing_a_loan_closed_with_a_failed_invalidation_issues_a_fresh_one) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 loan = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 1u})->comp.r0;
+  const auto& a = b.k->arenas();
+  b.hw.fail_io_sync = true;
+  CloseItem ci{};
+  ci.h = loan;
+  put(b, kScratchVa + 0xF00u, Span<const u8>(ci.to_bytes()));
+  QEXPECT(b.sys(syscall::kCapClose, {kScratchVa + 0xF00u, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  const u32 issued = b.hw.io_invalidates;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Busy);
+  QEXPECT(b.hw.io_invalidates == issued + 1u);
+  QEXPECT(a.loans.live_count() == 1u);
+  b.hw.fail_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(a.loans.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(a_sole_owner_cow_break_holds_the_old_frame_until_its_shootdown) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  const u64 clone = b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
+  CloseItem ci{};
+  ci.h = clone;
+  put(b, kScratchVa + 0xF00u, Span<const u8>(ci.to_bytes()));
+  QEXPECT(b.sys(syscall::kCapClose, {kScratchVa + 0xF00u, 1u, 0, 0, 0, 0})->comp.r0 == 1u);  // `mem` is the last sharer
+  b.hw.enable_async_flushes();
+  (void)cow_write_fault(b, r.base);
+  // The old frame is the last share and is freed by the break: it must wait for the shootdown.
+  QEXPECT(b.k->arenas().frames.draining_count() == 1u);
+  b.hw.complete_flushes();
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.k->arenas().frames.draining_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
 }
 
 // ---------------------------------------------------------------------------

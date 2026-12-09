@@ -310,6 +310,7 @@ class SimHw {
   std::map<u32, SyncStatus> ctx_sync_override{};
   u32 io_sync_pending_polls{0};
   u64 next_io_sync_seq{1};
+  u32 io_invalidates{0};  // Swift `ioInvalidates`: IOTLB invalidations issued
   mutable std::map<u64, u32> token_pending_polls{};
   qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
@@ -629,6 +630,7 @@ class SimHw {
   }
 
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> context) {
+    ++io_invalidates;
     const u64 seq = (next_io_sync_seq++) & 0xFFFF'FFFFull;
     const u64 ctx_bits = static_cast<u64>(context.raw() & 0x7FFF'FFFFu) << 32u;
     const IoSyncToken tok{ctx_bits | seq};

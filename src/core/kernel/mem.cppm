@@ -58,9 +58,9 @@ class KernelMemBase : protected KernelStateBase {
   }
 
   // Swift `tryHandleCowWriteFault` / `DMA_ATTACH`'s break: a CoW page gets a private copy (no
-  // charge: the clone paid for every page). C++ deviation: every mapping of the page is re-pointed
-  // at the copy (Swift re-points only the faulting VA, leaving other PTEs on the old frame, which
-  // its own hardware-agreement check flags). False if the page is not CoW or no frame is free.
+  // charge: the clone paid for every page). Every mapping of the page moves to the copy, and the
+  // old frame's share is dropped only after their shootdown (Swift bd9095f `reinstallPage`).
+  // False if the page is not CoW or no frame is free.
   template <HwDevice H>
   bool break_cow_page(H& hw, SlotIdx<MemoryTag> mem_idx, u32 page) noexcept {
     auto* entry = mem_entry_mut(mem_idx, page);
@@ -403,9 +403,8 @@ class KernelMemBase : protected KernelStateBase {
       *de = PageEntry{sf, true};
     }
     if (!minting_exec) {
-      // Write-protect the source's read-write mappings and flush. C++ deviation: only its CoW
-      // pages (Swift protects every page, leaving a loaned page read-only and not CoW, so a
-      // write to it faults for good).
+      // Write-protect the source's read-write mappings and flush: only its CoW pages; a loaned
+      // page was copied for the clone and stays writable (Swift bd9095f).
       const u64 gran = granule_bytes(config_.granule);
       for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
         auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
@@ -1505,7 +1504,7 @@ class KernelMemBase : protected KernelStateBase {
           return BreakStep{StepKind::PendingHw, BreakPhase{BreakFlush{fl->touched, ep.raw, fl->then_copy, fl->then_cursor}},
                            qstd::nullopt};
         case SyncStatus::Failed:
-          // C++ deviation: the unmapped PTEs come back (Swift leaves the page unmapped).
+          // The unmapped PTEs come back, or the page faults for good (Swift bd9095f).
           reinstall_page(hw, mem_idx, page);
           return fin(qstd::Unexpected{SyscallError{StateError::Busy}});
         case SyncStatus::Done:
@@ -1517,17 +1516,17 @@ class KernelMemBase : protected KernelStateBase {
     auto* entry = mem_entry_mut(mem_idx, page);
     if (entry == nullptr) return fin(R{});
     if (!entry->cow || !entry->frame) {
-      // C++ deviation: the unmapped PTEs come back (Swift leaves the page unmapped, so its
-      // mappings fault for good).
-      const bool had_frame = entry->frame.has_value();
+      // Every exit re-installs the PTEs the unmap phase removed (Swift bd9095f); only a CoW
+      // page with no frame fails.
+      const bool cow = entry->cow;
       reinstall_page(hw, mem_idx, page);
-      if (!had_frame) return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
+      if (cow) return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
       return fin(R{});
     }
     const SlotIdx<FrameTag> old_frame = *entry->frame;
     auto new_frame = arenas_.frames.alloc();
     if (!new_frame) {
-      reinstall_page(hw, mem_idx, page);  // C++ deviation, as above
+      reinstall_page(hw, mem_idx, page);  // as above
       return fin(qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}});
     }
     hw.copy(arenas_.frames.phys_of(old_frame), arenas_.frames.phys_of(*new_frame));

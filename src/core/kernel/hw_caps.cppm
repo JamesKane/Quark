@@ -121,8 +121,7 @@ class KernelHwBase : protected KernelIpcBase {
       --m->dma_loans;
     }
     // The charged domain may be gone: a domain is reaped without waiting for its loans (Swift),
-    // and the refund must not reach a domain that took its slot (C++ deviation: Swift refunds
-    // the slot).
+    // and the refund must not reach a domain that took its slot (Swift bd9095f: a GenId).
     if (arenas_.domains.names(rec.owner)) refund_objects(rec.owner.idx, 1u);
     release_memory_if_unreferenced(hw, rec.memory);
     if (arenas_.streams.names(rec.stream)) {
@@ -1475,8 +1474,14 @@ class KernelHwBase : protected KernelIpcBase {
                               if (draining_loans_ > 0) --draining_loans_;
                               finish_detach_loan(hw, lidx);
                             } else {
-                              if (ss == SyncStatus::Failed) quarantine_failed_loan(hw, lidx);
-                              unsettled = true;
+                              if (ss == SyncStatus::Failed) {
+                                // Swift: a failed one is replaced by the fresh invalidation below,
+                                // issued in this same release.
+                                quarantine_failed_loan(hw, lidx);
+                                any_failed = true;
+                              } else {
+                                unsettled = true;
+                              }
                             }
                           } else if (ln->state == LoanState::Quarantined) {
                             any_failed = true;
@@ -1484,10 +1489,10 @@ class KernelHwBase : protected KernelIpcBase {
                             unsettled = true;
                           }
                         }
-                        // C++ deviation: Swift frees a loan whose invalidation failed straight
-                        // away, while the IOTLB may still hold its pages. C++ first needs a
-                        // fresh invalidation, issued at or after the stream's latest unmap, to
-                        // complete. A pending one is kept and polled on the next release.
+                        // Swift `releaseQuarantinedLoans` (bd9095f): a loan whose invalidation
+                        // failed (or never ran) is freed only once a fresh invalidation, issued
+                        // after every unmap on the stream, completes; one serves the stream. A
+                        // pending one is kept and polled on the next release.
                         if (any_failed) {
                           sr = arenas_.streams.get_idx_mut(sres->id.idx);
                           if (sr == nullptr) { err(CapError::Revoked); return; }
@@ -1533,8 +1538,7 @@ class KernelHwBase : protected KernelIpcBase {
                         const u32 width_bytes = static_cast<u32>(tr.width);
                         if (rec.kind == TrapKind::Config) {
                           // The RID's bus must be in the trap's bus range (Swift). The access must
-                          // also stay inside the function's 4 KiB config space (C++ deviation: past
-                          // it the access reaches another function's space).
+                          // also stay inside the function's 4 KiB config space (Swift bd9095f).
                           const u16 bus = static_cast<u16>(tr.rid.raw >> 8u);
                           if (bus < rec.range_lo || bus > rec.range_hi ||
                               static_cast<u32>(tr.offset) + width_bytes > 4096u) {
@@ -1542,8 +1546,7 @@ class KernelHwBase : protected KernelIpcBase {
                           }
                           ok(hw.config_read(tr.rid, tr.offset, tr.width));
                         } else {
-                          // Port traps take RID 0 (Swift); the whole access must be in range (C++
-                          // deviation: Swift checks only the start port).
+                          // Port traps take RID 0; the whole access must be in range (Swift).
                           const u32 end_port = static_cast<u32>(tr.offset) + width_bytes - 1u;
                           if (tr.rid.raw != 0u || tr.offset < rec.range_lo || end_port > static_cast<u32>(rec.range_hi)) {
                             err(ValidationError::InvalidRange); return;
@@ -1616,8 +1619,8 @@ class KernelHwBase : protected KernelIpcBase {
                 }
               }
               // Break CoW on the attached pages before pinning (Swift). Not undone if a later check
-              // fails. C++ deviation: the break re-points the user mappings too, so the CPU and the
-              // device see the same frame.
+              // fails. The break re-points the user mappings too, so the CPU and the
+              // device see the same frame (Swift bd9095f).
               for (u32 i = 0; i < r.pages.raw(); ++i) {
                 auto e = mem_get_entry(mres->id.idx, r.page.raw + i);
                 if (e && e->cow && !break_cow_page(hw, mres->id.idx, r.page.raw + i)) {
