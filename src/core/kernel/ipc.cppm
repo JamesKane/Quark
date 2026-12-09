@@ -444,8 +444,15 @@ class KernelIpcBase : protected KernelMemBase {
     auto* r = arenas_.regs.get_idx_mut(reg_idx);
     if (r == nullptr) return;
     if (r->ready) {
+      // After a source's final (source-dead) event the registration is closing: later events
+      // are dropped (Swift `closingFinal`).
+      if (r->ready->source_dead) return;
       r->ready->bits = r->ready->bits.union_with(bits);
-      if (source_dead) r->ready->source_dead = true;
+      if (source_dead) {
+        // The final event is stamped with the time of the source's death.
+        r->ready->source_dead = true;
+        r->ready->since = when;
+      }
       return;
     }
     r->ready = ReadyLink{bits, source_dead, when, qstd::nullopt};

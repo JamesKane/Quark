@@ -45,7 +45,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | done |
 | BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | deviation |
 | CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | done |
-| CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights and runs the lease handle-closed logic (`CapOps.swift:589-593`); C++ never decrements `holder_handles` | M | todo |
+| CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights and runs the lease handle-closed logic (`CapOps.swift:589-593`); C++ never decrements `holder_handles` | M | done (holder count; the lease phase reaction is part of L1) |
 | CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | done |
 | CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | done |
 | CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | done |
@@ -59,7 +59,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | IP1 | IPC | `r1` (replied_prior) is 0 on timeout and endpoint-destroy wakes; 1 only on the synchronous `REPLY_RECV` failure path (`IpcOps.swift:529, 567`) | S | deviation |
 | IP2 | IPC | Waiters on a destroyed WaitSet wake with `REVOKED` (`IpcOps.swift:1129`) | S | done |
 | IP3 | IPC | `WAITSET_WATCH` sets no initial bits (`IpcOps.swift:817-829`) | S | deviation |
-| IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | todo |
+| IP4 | IPC | After a source's final event (`closingFinal`) later events are dropped and `since` is refreshed (`IpcOps.swift:1043, 1082-1087`) | S | done |
 | IP5 | IPC | Endpoint destroy wakes every serving caller with `PEER_DEAD`, whatever the phase (`IpcOps.swift:571-577`) | S | deviation |
 | AD1 | Addr | Device-backed mappings make `ADDR_WAIT`/`WAKE` `INVALID` for both scopes (`AddrOps.swift:22-23`) | S | done |
 | RG1 | Regions | `REGION_UNMAP` removes every mapping wholly inside the range (≤16), `INVALID` if a subregion overlaps, OK on an empty range (`MemOps.swift:762-788`) | M | todo |

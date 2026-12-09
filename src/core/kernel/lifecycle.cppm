@@ -847,6 +847,17 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!loc) { err(CapError::BadHandle); return; }
               if (auto* ch = arenas_.cap_chunks.get_idx_mut(loc->chunk)) {
                 if (auto* lv = ch->slots[loc->offset].get_if<CapSlotLive>()) {
+                  // Dropping `Hold` from a lease handle removes it from the holder count (Swift
+                  // `dropLeaseRights`); the lease's phase reaction is part of the lease lifecycle.
+                  if (const auto* oc = cap->get_if<LeaseCap>()) {
+                    const auto* nc = att->get_if<LeaseCap>();
+                    if (oc->rights.contains(LeaseRight::Hold) && nc != nullptr &&
+                        !nc->rights.contains(LeaseRight::Hold)) {
+                      if (auto* l = arenas_.leases.named_mut(oc->id); l && l->holder_handles > 0) {
+                        --l->holder_handles;
+                      }
+                    }
+                  }
                   lv->cap = *att;
                   ok();
                   return;

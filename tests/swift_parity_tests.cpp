@@ -629,4 +629,41 @@ QTEST(waitset_watch_batch_stops_at_the_first_failure) {
   QEXPECT(r->comp.r1 == 1u);
 }
 
+// Swift `notifySourceDead`/`closingFinal`: a ready registration whose source dies is restamped
+// with the time of death, and nothing merges into it afterwards.
+QTEST(source_death_restamps_a_ready_event_and_closes_the_registration) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  auto sg = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && sg.has_value() && sg->comp.status == Status::Ok);
+  Array<u8, WatchItem::kSize> w{};
+  write_u64_le(Span<u8>(w), 0x08, sg->comp.r0);
+  write_u64_le(Span<u8>(w), 0x10, 7u);
+  write_u64_le(Span<u8>(w), 0x18, 0x3u);
+  put(b, kScratchVa, Span<const u8>(w));
+  QREQUIRE(b.sys(syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, RaiseItem::kSize> ri{};
+  write_u64_le(Span<u8>(ri), 0x08, sg->comp.r0);
+  write_u64_le(Span<u8>(ri), 0x10, 0x1u);
+  put(b, kScratchVa, Span<const u8>(ri));
+  QREQUIRE(b.sys(syscall::kSignalRaise, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  const u64 t_raise = b.hw.now().ns;
+  b.hw.advance_time(5'000'000u);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {sg->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
+  const u64 t_dead = b.hw.now().ns;
+  QREQUIRE(t_dead > t_raise);
+  auto wr = b.sys(syscall::kWaitSetWait, {ws->comp.r0, kScratchVa, 4u, 0, 0, 0});
+  QREQUIRE(wr.has_value() && wr->comp.status == Status::Ok && wr->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> ev{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                          Span<u8>(ev)));
+  const auto rec = EventRecord::from_bytes(Span<const u8>(ev));
+  QEXPECT(rec.key == 7u);
+  QEXPECT((rec.flags & kEventFlagSourceDead) != 0);
+  QEXPECT(rec.bits == 0x1u);
+  QEXPECT(rec.timestamp_ns == t_dead);
+}
+
 QTEST_MAIN("swift_parity")
