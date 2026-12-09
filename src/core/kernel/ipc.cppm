@@ -1209,10 +1209,7 @@ class KernelIpcBase : protected KernelMemBase {
                       } else if (const auto* stc = cap->get_if<StreamCap>()) {
                         if (!stc->rights.contains(StreamRight::Watch)) st = Status::NoRights;
                         else if (auto sr = arenas_.streams.get(stc->id); !sr) st = Status::Revoked;
-                        else {
-                          src = WaitSource{WaitSourceStream{stc->id}};
-                          if ((*sr)->quarantined) init_bits = EventBits::stream_fault().intersect(wi.mask);
-                        }
+                        else src = WaitSource{WaitSourceStream{stc->id}};  // no initial bits (Swift)
                       } else {
                         st = Status::KindMismatch;
                       }

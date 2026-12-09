@@ -2389,6 +2389,22 @@ QTEST(the_sweep_leaves_a_polled_detach_to_its_caller) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// WAITSET_WATCH seeds no initial bits for a stream (Swift), even a quarantined one with no fault.
+QTEST(watching_a_quarantined_stream_seeds_no_fault_bit) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const Loaned l = loaned_stream(b);
+  QEXPECT(close_h(b, l.loan) == Status::Ok);  // quarantines the stream
+  const u64 ws = b.sys(syscall::kWaitSetCreate, {})->comp.r0;
+  WatchItem w{};
+  w.source = l.stream; w.key = 5u; w.mask = EventBits::stream_fault().raw;
+  put(b, kScratchVa, Span<const u8>(w.to_bytes()));
+  QEXPECT(b.sys(syscall::kWaitSetWatch, {ws, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  auto wv = b.sys(syscall::kWaitSetWait, {ws, kScratchVa, 8u, 0u, 0, 0});
+  QREQUIRE(wv.has_value());
+  QEXPECT(!(wv->comp.status == Status::Ok && wv->comp.r0 > 0u));
+}
+
 namespace {
 struct IoRig { u64 stream; u64 waitset; SlotIdx<DeviceCtxTag> ctx; };
 IoRig make_io_rig(Booted& b) {
