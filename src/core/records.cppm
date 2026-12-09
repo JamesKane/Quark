@@ -878,7 +878,9 @@ struct BootHandles {
   HandleId self_domain{HandleId::self_handle()};
   HandleId root_region{HandleId::self_handle()};
   HandleId root_sched{HandleId::self_handle()};
-  HandleId root_lease{HandleId::self_handle()};
+  HandleId init_thread{HandleId::self_handle()};
+  HandleId root_lease{HandleId::self_handle()};  // boot lease manage handle (copy|manage|watch)
+  HandleId lease_hold{HandleId::self_handle()};  // boot lease hold handle (all but manage)
   UserPtr boot_info_va{*UserPtr::from_raw(0x0001'0000'0000ull)};
   GenId<ThreadTag> root_thread{
       *SlotIdx<ThreadTag>::from_raw(0), Gen<ThreadTag>::initial()};

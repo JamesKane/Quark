@@ -2244,16 +2244,10 @@ QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_s
 }
 
 // ---------------------------------------------------------------------------
-// HwAndAddrTests (DMA) and IoFaultsTests. `boot_hold` stands in for Swift's
-// `m.boot.bootLeaseHold` (C++ boot hands out the lease's manage handle only, Q7).
+// HwAndAddrTests (DMA) and IoFaultsTests.
 // ---------------------------------------------------------------------------
 namespace {
-u64 boot_hold(Booted& b) {
-  const u16 mask = (LeaseRights::all().without(LeaseRight::Manage)).bits;
-  auto g = b.sys(syscall::kLeaseGrant, {b.h.root_lease.raw(), mask, 0, 0, 0, 0});
-  QEXPECT(g.has_value() && g->comp.status == Status::Ok);
-  return g ? g->comp.r0 : 0u;
-}
+u64 boot_hold(Booted& b) { return b.h.lease_hold.raw(); }  // Swift `m.boot.bootLeaseHold`
 u32 free_frames(Booted& b) { return b.k->arenas().frames.free_count(); }
 usize iommu_count(Booted& b, u32 ctx) {
   auto it = b.hw.iommu_maps.find(ctx);
@@ -2479,6 +2473,131 @@ QTEST(io_fault_for_unknown_context_is_dropped) {
   b.hw.io_faults.push_back(IoFault{*SlotIdx<DeviceCtxTag>::from_raw(40), Iova{0x5000u}, Direction::Write, 3u});
   (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryIoFault{});
   QEXPECT(squery(b, r.stream, 0).r0 == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// BootInfoTests
+// ---------------------------------------------------------------------------
+namespace {
+BootInfo read_boot_info(Booted& b) {
+  Array<u8, BootInfo::kSize> raw{};
+  QEXPECT(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), b.h.boot_info_va, raw).has_value());
+  return BootInfo::from_bytes(raw);
+}
+}  // namespace
+
+QTEST(init_starts_with_boot_info_naming_boot_resources) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 va = b.h.boot_info_va.raw();
+  QEXPECT(va != 0u && va >= b.cfg.user.base.raw && va < b.cfg.user.end().raw && va % 4096u == 0u);
+  const BootInfo info = read_boot_info(b);
+  QEXPECT(info.magic == kBootMagic && info.abi_version == kAbiVersion);
+  QEXPECT(info.size == BootInfo::kSize && info.granule == 4096u && info.cpus == b.cfg.cpus);
+  QEXPECT(info.user_lo == b.cfg.user.base.raw && info.user_hi == b.cfg.user.end().raw);
+  QEXPECT(info.self_domain == b.h.self_domain.raw());
+  QEXPECT(info.root_region == b.h.root_region.raw());
+  QEXPECT(info.root_sched == b.h.root_sched.raw());
+  QEXPECT(info.pci.manage == b.h.root_lease.raw());
+  QEXPECT(info.pci.hold == b.h.lease_hold.raw());
+  QEXPECT(info.pci.mmio_base[0] == 0x1000'0000u && info.pci.mmio_len[0] == 0x0100'0000u);
+  for (usize i = 1; i < 4; ++i) QEXPECT(info.pci.mmio_base[i] == 0u && info.pci.mmio_len[i] == 0u);
+  QEXPECT(info.pci_rid_lo == 0u && info.pci_rid_hi == 0xFFFFu);
+  QEXPECT(info.pci_bus_lo == 0u && info.pci_bus_hi == 255u);
+  QEXPECT((info.pci_flags & BootInfo::kPciMsi) != 0u);
+  QEXPECT((info.pci_flags & BootInfo::kPciWired) != 0u);
+  QEXPECT(((info.pci_flags & BootInfo::kPciMastersConfined) != 0u) == b.hw.io_caps().confines);
+  QEXPECT(info.board == BootLease::absent());
+  QEXPECT(info.config_trap == 0u);
+  for (usize i = 0; i < 4; ++i) QEXPECT(info.port_traps[i] == 0u);
+  QEXPECT(info.root_image == 0u && info.root_image_len == 0u);
+  for (usize i = 0; i < 4; ++i) QEXPECT(info.entropy[i] == 0u);
+  QEXPECT(info.entropy_len == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// Swift root-table order (`Kernel.swift:294-324`, `ThreadOps.swift:127`): self, root region,
+// root sched, init thread, boot lease manage (copy|manage|watch), boot lease hold (all but manage).
+QTEST(boot_handles_follow_the_swift_root_table_order) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 order[] = {b.h.root_region.raw(), b.h.root_sched.raw(), b.h.init_thread.raw(),
+                       b.h.root_lease.raw(), b.h.lease_hold.raw()};
+  for (usize i = 1; i < 5; ++i) QEXPECT((order[i] & 0xFFFF'FFFFu) == (order[i - 1] & 0xFFFF'FFFFu) + 1u);
+  auto info = [&](u64 h) { auto r = b.sys(syscall::kCapInfo, {h, 0, 0, 0, 0, 0}); return r ? r->comp : Completion{}; };
+  QEXPECT((info(b.h.root_lease.raw()).r1 & 0xFFFFu) == 0x0Du);
+  QEXPECT((info(b.h.lease_hold.raw()).r1 & 0xFFFFu) == 0x3FBu);
+  QEXPECT(info(b.h.init_thread.raw()).status == Status::Ok);
+  // The boot lease spec (Swift `createBootLease`): ports 0x100-0x3FF, wires 0-63, 32 MSIs.
+  auto q = [&](u64 sel, u64 idx) { auto r = b.sys(syscall::kLeaseQuery, {b.h.lease_hold.raw(), sel, idx, 0, 0, 0}); return r ? r->comp : Completion{}; };
+  const Completion port = q(6, 0);
+  QEXPECT(port.r0 == 0x100u && port.r1 == 0x3FFu && port.r2 == 1u);
+  QEXPECT(q(6, 1).r2 == 0u);
+  const Completion wire = q(7, 0);
+  QEXPECT(wire.r0 == 0u && wire.r1 == 63u && wire.r2 == 1u);
+  QEXPECT(q(4, 0).r0 == 32u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(boot_info_page_is_read_only_and_leaves_no_handle_behind) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto dom = SlotIdx<DomainTag>::from_raw(0).value();
+  const u64 va = b.h.boot_info_va.raw();
+  auto mp = b.hw.lookup_mapping(dom, va);
+  QREQUIRE(mp.has_value());
+  QEXPECT(mp->prot == PageProt::ReadOnly);
+  const u8 one = 1u;
+  QEXPECT(!b.hw.write_user(dom, b.h.boot_info_va, Span<const u8>(&one, 1)).has_value());
+  usize with_handles = 0;
+  for (u32 i = 0; i < b.k->arenas().memories.capacity(); ++i) {
+    if (const auto* m = b.k->arenas().memories.get_idx(*SlotIdx<MemoryTag>::from_raw(i)); m && m->handle_refs > 0) ++with_handles;
+  }
+  QEXPECT(with_handles == 0u);
+  map_scratch(b);
+  RangeItem rw{};
+  rw.prot = static_cast<u8>(PageProt::ReadWrite); rw.va = va; rw.pages = 1u;
+  put(b, kScratchVa, Span<const u8>(rw.to_bytes()));
+  QEXPECT(b.sys(syscall::kRegionProtect, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 0u);
+  QEXPECT(b.hw.lookup_mapping(dom, va)->prot == PageProt::ReadOnly);
+  RangeItem un{};
+  un.va = va; un.pages = 1u;
+  put(b, kScratchVa, Span<const u8>(un.to_bytes()));
+  QEXPECT(b.sys(syscall::kRegionUnmap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(b.k->arenas().memories.live_count() == 0u);
+}
+
+// IpcValidation case 4: lease handle counts survive copy, transfer and attenuation.
+QTEST(lease_handle_counts_survive_copy_transfer_and_attenuation) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 hold = b.h.lease_hold.raw();
+  const u16 rights = static_cast<u16>(b.sys(syscall::kCapInfo, {hold, 0, 0, 0, 0, 0})->comp.r1 & 0xFFFFu);
+  const u64 selfh = HandleId::self_handle().raw();
+  auto new_h = [&](u32 number, u64 h) -> u64 {
+    CopyItem it{};
+    it.mask = rights; it.h = h;
+    put(b, kScratchVa + 0x900u, Span<const u8>(it.to_bytes()));
+    auto c = b.sys(number, {selfh, kScratchVa + 0x900u, 1u, 0, 0, 0});
+    QEXPECT(c.has_value() && c->comp.status == Status::Ok);
+    Array<u8, CopyItem::kSize> raw{};
+    QEXPECT(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa + 0x900u), raw).has_value());
+    return read_u64_le(Span<const u8>(raw), 0x10);
+  };
+  const u64 copy = new_h(syscall::kCapCopy, hold);
+  QEXPECT(b.k->check_invariants().has_value());
+  const u64 moved = new_h(syscall::kCapTransfer, copy);
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(status_of(b.sys(syscall::kCapAttenuate, {moved, 0u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.k->check_invariants().has_value());
+  const LeaseRecord* lease = nullptr;
+  for (u32 i = 0; i < b.k->arenas().leases.capacity() && lease == nullptr; ++i) {
+    lease = b.k->arenas().leases.get_idx(*SlotIdx<LeaseTag>::from_raw(i));
+  }
+  QREQUIRE(lease != nullptr);
+  QEXPECT(lease->holder_handles == 1u);
 }
 
 QTEST_MAIN("swift_parity")

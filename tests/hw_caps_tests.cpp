@@ -105,10 +105,10 @@ QTEST(lease_lifecycle_and_queries) {
   const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
   const auto scratch2_ptr = UserPtr::from_raw(kScratchVa2).value();
 
-  // Mint child lease from root_lease
+  // Mint child lease from the boot lease's hold handle
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   const u64 child_lease = lm->comp.r0;
 
@@ -218,7 +218,7 @@ QTEST(part_mint_claim_and_revoke) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   const u64 lease_h = lm->comp.r0;
   auto hold = grant_full_holder(k, hw, lease_h);
@@ -264,7 +264,7 @@ QTEST(hw_window_mmio_and_traps) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -378,7 +378,7 @@ QTEST(dma_attach_detach_and_io_fault_quarantine) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -465,7 +465,7 @@ QTEST(interrupt_lines_entry_line_and_ack) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -558,7 +558,7 @@ QTEST(hw_invariants_and_lease_teardown) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   const u64 lease_h = lm->comp.r0;
   auto hold = grant_full_holder(k, hw, lease_h);
@@ -625,7 +625,7 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   const u64 mgr_h = lm->comp.r0;
 
@@ -638,7 +638,7 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
 
   // Bug 5: Sibling overlapping lease rejected with Conflict; quota-0 lease cannot mint anything
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0})
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})
               ->comp.status == Status::Conflict);
 
   LeaseSpecWire q0_sw{};
@@ -647,7 +647,7 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   q0_sw.flags = LeaseSpecWire::kFlagHasRid;
   q0_sw.object_quota = 0u;  // 0 means 0, NOT unlimited!
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, q0_sw.to_bytes()).has_value());
-  auto q0_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto q0_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(q0_lm.has_value() && q0_lm->comp.status == Status::Ok);
   auto q0_hold = grant_full_holder(k, hw, q0_lm->comp.r0);
   QREQUIRE(q0_hold.has_value());
@@ -797,7 +797,7 @@ QTEST(hw_bugs_regression_and_pending_io_sync) {
   norid_sw.msi_budget = 4u;
   norid_sw.object_quota = 4u;
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, norid_sw.to_bytes()).has_value());
-  auto norid_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto norid_lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(norid_lm.has_value() && norid_lm->comp.status == Status::Ok);
   auto norid_hold = grant_full_holder(k, hw, norid_lm->comp.r0);
   QREQUIRE(norid_hold.has_value());
@@ -908,7 +908,7 @@ QTEST(hw_caps_seeded_fuzz) {
             ++slice_idx;
             (void)hw.write_user(root_dom, scratch_ptr, sw.to_bytes());
             if (auto lm = invoke_syscall(k, hw, syscall::kLeaseMint,
-                                         {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+                                         {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
                 lm && lm->comp.status == Status::Ok) {
               mgr_leases.add(lm->comp.r0);
               ++total_leases;
@@ -1077,7 +1077,7 @@ QTEST(stream_and_lease_reap_after_revoked_drain) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   const u64 mgr_h = lm->comp.r0;
   auto hold = grant_full_holder(k, hw, mgr_h);
@@ -1152,7 +1152,7 @@ QTEST(failed_io_sync_recovers_on_revoked_stream) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1199,7 +1199,7 @@ QTEST(release_quarantine_retry_outcomes) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1270,7 +1270,7 @@ QTEST(failed_io_sync_rotating_retry_and_pending) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1337,7 +1337,7 @@ QTEST(dma_attach_partial_rollback_waits_for_io_sync) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1383,7 +1383,7 @@ QTEST(cross_lease_same_msi_is_allowed) {
 
   LeaseSpecWire sw = make_child_lease_spec();  // rid_lo = 0x0100
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm1 = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm1 = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm1.has_value() && lm1->comp.status == Status::Ok);
   auto hold1 = grant_full_holder(k, hw, lm1->comp.r0);
   QREQUIRE(hold1.has_value());
@@ -1425,7 +1425,7 @@ QTEST(failed_io_sync_cursor_rotates_past_budget) {
   sw.rid_hi = 0x0110u;
   sw.object_quota = 32u;
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1484,7 +1484,7 @@ QTEST(release_quarantine_async_pending_token_progress) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1549,7 +1549,7 @@ QTEST(part_revoke_with_live_dma_loans) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1601,7 +1601,7 @@ QTEST(release_quarantine_does_not_reuse_stale_flush_after_detach) {
 
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());
@@ -1678,7 +1678,7 @@ QTEST(cap_attenuate_dropping_hold_updates_lease_holder_count) {
   install_scratch_pages(hw, root_dom);
   LeaseSpecWire sw = make_child_lease_spec();
   QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
-  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.root_lease.raw(), kScratchVa, 0, 0, 0, 0});
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
   QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
   auto hold = grant_full_holder(k, hw, lm->comp.r0);
   QREQUIRE(hold.has_value());

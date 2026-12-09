@@ -14,8 +14,8 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | Q4 | Sched | `SCHED_BIND` on a non-Active thread → `InvalidRange` (`ThreadOps.swift:990`) | S | done |
 | Q5 | Entry | Halt is sticky: every entry after a halt returns halt (`Kernel.swift:335`) | S | done |
 | Q6 | Boot | Root region and root sched handles lack `Destroy` (`Kernel.swift:273-291`) | S | done |
-| Q7 | Boot | Boot lease: manage handle (copy\|manage\|watch) + hold handle (all but manage); ports 0x100-0x3FF, wires 0-63, msi 32, quota 64 (`LeaseOps.swift:1729-1772`) | S | todo |
-| Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | todo |
+| Q7 | Boot | Boot lease: manage handle (copy\|manage\|watch) + hold handle (all but manage); ports 0x100-0x3FF, wires 0-63, msi 32, quota 64 (`LeaseOps.swift:1729-1772`) | S | done except the held phase, which comes with the phase model (`swift_parity::boot_handles_follow_the_swift_root_table_order`, `init_starts_with_boot_info_naming_boot_resources`; mutation-checked) |
+| Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | done (`swift_parity::init_starts_with_boot_info_naming_boot_resources`) |
 | Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | done |
 | A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | done |
 | B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | done |
@@ -84,7 +84,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | LX5 | Leases | LEASE_MINT: returns `copy\|manage\|watch`, `grantable` from the parent handle, parent must be held, quota `+1`, `len == 0 && base != 0` rejected, overlap before budgets; `LEASE_QUERY` 5 answers `(holder, manager, 0)` (§2.1) | M | todo |
 | LX6 | Teardown | A dying domain's leases end only through handle close; reaping does not wait on leases or streams (§11) | M | todo |
 | LX7 | Lines | A line IRQ raises its event only on armed → pending (§6.2) | S | done (`hw_caps::interrupt_lines_entry_line_and_ack`, mutation-checked) |
-| LX8 | Boot | Init's root table holds a handle to the init thread before the lease handles (`ThreadOps.swift:127`) | S | todo |
+| LX8 | Boot | Init's root table holds a handle to the init thread before the lease handles (`ThreadOps.swift:127`) | S | done (`swift_parity::boot_handles_follow_the_swift_root_table_order`) |
 | EN2 | Entry | Halt returns before teardown/settle; a syscall with no current thread exits at once (`Kernel.swift:351-352`) | S | done (syscall with no current thread already returned without dispatch) |
 
 ## Swift test → C++ coverage
@@ -94,13 +94,13 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | QuarkAbiTests (12) | `abi_*` suites | done (`abi_tests`: all twelve by name; the BootInfo field set grows with Q8) |
 | ArenaHighWaterTests (2) | `arena_exhaustion_and_high_water`, `arena_high_water_never_falls_and_live_above_it_is_detected` | done (the clone half goes with G) |
 | BootChecksTests (8) | `swift_parity::boot_checks_*` (8) | done |
-| BootInfoTests (2) | | todo (Q8) |
+| BootInfoTests (2) | `swift_parity::init_starts_with_boot_info_*`, `boot_info_page_is_read_only_*` | done |
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | done (`swift_parity`) |
 | HwAgreementTests (5) | | done (`swift_parity`) |
 | HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | partial: four DMA tests ported and passing (one assertion gated on D, real CoW); `leaseTreeContainmentAndOrderedSever` and `leaseHardwareStalledFailClosed` wait on L1 |
-| IoFaultsTests (3) | `swift_parity::io_fault_*` | done (`boot_hold` stands in for `bootLeaseHold` until Q7) |
-| IpcValidationTests (4) | | done (`swift_parity`: three ports; the lease-handle-count case waits on Q7) |
+| IoFaultsTests (3) | `swift_parity::io_fault_*` | done |
+| IpcValidationTests (4) | | done (`swift_parity`: all four, including `lease_handle_counts_survive_copy_transfer_and_attenuation`) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
 | ModelCheckTests (2) | | todo (G) |
 | QuotaTests (1) | seeded fuzz | partial |

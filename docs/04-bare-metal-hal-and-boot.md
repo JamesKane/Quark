@@ -48,7 +48,7 @@ Unexpected kernel-mode exceptions go to `arm64_el1_panic` / `amd64_ring0_panic` 
 ### Unified Virtual Address Layout
 
 `BootConfig` (`src/core/records.cppm`) places the user window at `[0x0001_0000_0000, 0x0001_8000_0000)` (4 GiB..6 GiB) on all three targets, above kernel RAM and MMIO on every QEMU machine:
-- `0x0001_0000_0000`: read-only `BootInfo` page (mapped by `Kernel::boot`, handle closed).
+- `0x0001_0000_0000`: read-only `BootInfo` page (mapped by `Kernel::boot`, handle closed). Init finds its handles there (self, root region, root sched, boot lease manage and hold); the init thread's own handle sits in the root table between the root sched and the lease handles.
 - `0x0001_0001_0000`: user init text page (`ReadExec`, cloned from `ReadWrite` via `MEM_CLONE_COW` + `sync_instructions`).
 - `0x0001_0002_0000`: user init stack page (`ReadWrite`, top at `0x0001_0002_1000`).
 

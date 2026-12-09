@@ -279,13 +279,32 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       root_dom.idx, SchedCap{*root_sched_res, SchedRights::all().without(SchedRight::Destroy)});
   if (!root_sched_h) return qstd::Unexpected{root_sched_h.error()};
 
-  // 4. Install read-only BootInfo page at config.user.base
-  BootInfo info = BootInfo::empty();
-  info.granule = static_cast<u32>(granule_bytes(config.granule));
-  info.cpus = config.cpus;
-  info.user_lo = config.user.base.raw;
-  info.user_hi = config.user.end().raw;
-  // 3b. Create root hardware lease (16 MiB MMIO window, matching Swift & avoiding QEMU RAM)
+  // 4. Init thread on CPU 0 (with its preallocated fault slots) and its handle, before the boot
+  //    lease handles (Swift root table order: self, region, sched, init thread, lease manage, hold).
+  auto root_slots = k.alloc_thread_fault_slots(root_dom);
+  if (!root_slots) return qstd::Unexpected{SyscallError{root_slots.error()}};
+  auto thr_res = k.arenas_.threads.alloc(ThreadRecord{
+      .domain = root_dom,
+      .placement = PlacementFloating{CpuId::boot()},
+      .lifecycle = ThreadActive{
+          .sched = root_sched_res->idx,
+          .exec = ExecRunning{CpuId::boot(), true},
+          .arrival = k.now_,
+      },
+      .rq = RqLink::none(),
+      .last_completion = Completion{},
+      .fault_slot = root_slots->fault,
+      .fault_call_slot = root_slots->call,
+  });
+  if (!thr_res) return qstd::Unexpected{SyscallError{thr_res.error()}};
+  if (auto* d = k.arenas_.domains.get_idx_mut(root_dom.idx)) {
+    ++d->live_threads;
+  }
+  auto init_thread_h = k.cap_insert(root_dom.idx, ThreadCap{*thr_res, ThreadRights::all()});
+  if (!init_thread_h) return qstd::Unexpected{init_thread_h.error()};
+
+  // 5. Boot hardware lease (Swift `createBootLease`): held, with a manage handle
+  //    (copy|manage|watch) and a hold handle (every right but manage).
   LeaseRecord root_lease_rec{
       .parent = qstd::nullopt,
       .owner = root_dom,
@@ -294,22 +313,46 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   root_lease_rec.mmio_ranges[0] = PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull);
   root_lease_rec.rid_range = RidRange{0u, 0xFFFFu};
   root_lease_rec.bus_range = BusRange{0u, 0xFFu};
-  root_lease_rec.port_ranges[0] = PortRange{0u, 0xFFFFu};
-  root_lease_rec.wire_range = WireRange{0u, 1023u};
-  root_lease_rec.msi_budget = 256u;
-  root_lease_rec.object_quota = 256u;
+  root_lease_rec.port_ranges[0] = PortRange{0x0100u, 0x03FFu};
+  root_lease_rec.wire_range = WireRange{0u, 63u};
+  root_lease_rec.msi_budget = 32u;
+  root_lease_rec.object_quota = 64u;
   auto root_lease_res = k.arenas_.leases.alloc(root_lease_rec);
   if (!root_lease_res) return qstd::Unexpected{SyscallError{root_lease_res.error()}};
-  auto root_lease_h = k.cap_insert(root_dom.idx, LeaseCap{*root_lease_res, LeaseRights::all()});
+  auto root_lease_h = k.cap_insert(
+      root_dom.idx, LeaseCap{*root_lease_res, LeaseRights(LeaseRight::Copy) |
+                                                  LeaseRights(LeaseRight::Manage) |
+                                                  LeaseRights(LeaseRight::Watch)});
   if (!root_lease_h) return qstd::Unexpected{root_lease_h.error()};
+  auto lease_hold_h = k.cap_insert(
+      root_dom.idx, LeaseCap{*root_lease_res, LeaseRights::all().without(LeaseRight::Manage)});
+  if (!lease_hold_h) return qstd::Unexpected{lease_hold_h.error()};
 
+  // 6. Install read-only BootInfo page
+  BootInfo info = BootInfo::empty();
+  info.granule = static_cast<u32>(granule_bytes(config.granule));
+  info.cpus = config.cpus;
+  info.user_lo = config.user.base.raw;
+  info.user_hi = config.user.end().raw;
   info.self_domain = self_h->raw();
   info.root_region = root_reg_h->raw();
   info.root_sched = root_sched_h->raw();
+  // Swift `BootInfo`: the boot lease's handles, MMIO ranges, RID and bus ranges and flags.
   info.pci.manage = root_lease_h->raw();
-  if (hw.io_caps().confines) {
-    info.pci_flags |= BootInfo::kPciMastersConfined;
+  info.pci.hold = lease_hold_h->raw();
+  for (usize i = 0; i < 4; ++i) {
+    if (const auto& r = root_lease_rec.mmio_ranges[i]) {
+      info.pci.mmio_base[i] = r->base.raw;
+      info.pci.mmio_len[i] = r->len();
+    }
   }
+  info.pci_rid_lo = root_lease_rec.rid_range->lo;
+  info.pci_rid_hi = root_lease_rec.rid_range->hi;
+  info.pci_bus_lo = static_cast<u8>(root_lease_rec.bus_range->lo);
+  info.pci_bus_hi = static_cast<u8>(root_lease_rec.bus_range->hi);
+  if (root_lease_rec.msi_budget > 0u) info.pci_flags |= BootInfo::kPciMsi;
+  if (hw.io_caps().confines) info.pci_flags |= BootInfo::kPciMastersConfined;
+  if (root_lease_rec.wire_range) info.pci_flags |= BootInfo::kPciWired;
 
   auto boot_mem_h = k.sys_mem_create(hw, root_dom, kNonZeroU32Min, PageProt::ReadWrite,
                                      CoherenceClass::Cached, qstd::nullopt);
@@ -349,26 +392,6 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
     return qstd::Unexpected{cl.error()};
   }
 
-  // 5. Create and start root init thread on CPU 0 (with its preallocated fault slots)
-  auto root_slots = k.alloc_thread_fault_slots(root_dom);
-  if (!root_slots) return qstd::Unexpected{SyscallError{root_slots.error()}};
-  auto thr_res = k.arenas_.threads.alloc(ThreadRecord{
-      .domain = root_dom,
-      .placement = PlacementFloating{CpuId::boot()},
-      .lifecycle = ThreadActive{
-          .sched = root_sched_res->idx,
-          .exec = ExecRunning{CpuId::boot(), true},
-          .arrival = k.now_,
-      },
-      .rq = RqLink::none(),
-      .last_completion = Completion{},
-      .fault_slot = root_slots->fault,
-      .fault_call_slot = root_slots->call,
-  });
-  if (!thr_res) return qstd::Unexpected{SyscallError{thr_res.error()}};
-  if (auto* d = k.arenas_.domains.get_idx_mut(root_dom.idx)) {
-    ++d->live_threads;
-  }
   hw.thread_init(thr_res->idx, config.init_pc, config.init_sp, boot_ptr->raw());
   k.current_[0] = *thr_res;
 
@@ -376,7 +399,9 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .self_domain = *self_h,
       .root_region = *root_reg_h,
       .root_sched = *root_sched_h,
+      .init_thread = *init_thread_h,
       .root_lease = *root_lease_h,
+      .lease_hold = *lease_hold_h,
       .boot_info_va = *boot_ptr,
       .root_thread = *thr_res,
   };

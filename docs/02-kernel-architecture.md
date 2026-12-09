@@ -111,6 +111,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 ## 6. Hardware Leases & Fail-Closed DMA
 
+- **Boot (Swift `createBootLease`, `installBootInfo`):** the root table holds, in order: self, the root region, the root sched, the init thread (all rights), then the boot lease's manage handle (`copy|manage|watch`, 0x0D) and hold handle (every right but `manage`, 0x3FB). The boot lease spans MMIO `[0x1000_0000, +16 MiB)`, RIDs 0-0xFFFF, buses 0-255, ports 0x100-0x3FF, wires 0-63, 32 MSIs and 64 objects. `BootInfo.pci` carries both handles and the MMIO ranges; `pci_rid_*` and `pci_bus_*` carry the ranges; `pci_flags` sets `MSI` (budget > 0), `WIRED` (has wires) and `MASTERS_CONFINED` (the IOMMU confines). The BootInfo page's memory handle is closed before init runs.
 - **Lease Tree Lifecycle (`LeaseState`):** `Active -> Ending -> Ended`. `LEASE_END` moves a lease to `Ending` with a `grace_deadline`. When the deadline expires (`expire_lease_grace_deadlines` on timer entries), or the lease is otherwise forced, `force_end_lease` marks it and every descendant `Ended` with a bounded iterative walk and notifies watchers. A lease slot stays pinned while any child object (e.g. a draining stream) still references it.
 - **Minting from a lease (`HW_MINT`, Swift results):** a resource outside the lease's spec fails with `INVALID`, checked before the lease's object budget. Results by kind:
   - **Window:** `(handle)`.
