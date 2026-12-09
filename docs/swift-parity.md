@@ -44,13 +44,13 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BA4 | Batch | `REGION_*` batches resolve the region before the loop: a bad handle fails the call (`Kernel.swift:758-759`) | S | todo |
 | BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | todo |
 | BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | todo |
-| CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | todo |
+| CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | done |
 | CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights and runs the lease handle-closed logic (`CapOps.swift:589-593`); C++ never decrements `holder_handles` | M | todo |
-| CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | todo |
-| CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | todo |
-| CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | todo |
+| CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | done |
+| CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | done |
+| CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | done |
 | CA6 | Caps | Closing the last handle destroys nothing except memory reap, loan, lease, reply, fault and suspend tokens; endpoints, signals, waitsets, windows, lines, streams, traps and parts persist until `CAP_DESTROY` or domain death (`CapOps.swift:522-532`) | M | todo |
-| CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | todo |
+| CA7 | Caps | Handles resolve in Dying domains (`CapOps.swift:191`); C++ returns `PEER_DEAD` | S | done (no syscall-level test: a Dying domain\'s threads are reaped before they can trap) |
 | DO1 | Domains | `DOMAIN_INFO` on a Dying target reports 0 live threads (`DomainOps.swift:165`) | S | todo |
 | TH1 | Threads | The last live thread exiting (`THREAD_EXIT`, `TerminateThread`) tears the domain down (`ThreadOps.swift:206-216, 772-781`) | M | todo |
 | TH2 | Threads | Interrupting or killing an InFault thread unlinks its queued kernel-fault call (`ThreadOps.swift:452-459, 1099-1103`); C++ leaves a stale call queued (bug) | M | done |

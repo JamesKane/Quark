@@ -821,8 +821,11 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::CapInfo& r) noexcept {
               auto cap = cap_lookup(dom.idx, r.h);
               if (!cap) { err(cap.error()); return; }
+              // r1 = rights | badge << 32 (badge is non-zero only for minted endpoints).
+              u64 badge = 0;
+              if (const auto* ec = cap->get_if<EndpointCap>()) badge = ec->badge.raw;
               ok(static_cast<u64>(cap_kind(*cap)),
-                 static_cast<u64>(cap_rights_bits(*cap)),
+                 static_cast<u64>(cap_rights_bits(*cap)) | (badge << 32),
                  cap_object_id(*cap));
             },
 
@@ -830,7 +833,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto cap = cap_lookup(dom.idx, r.h);
               if (!cap) { err(cap.error()); return; }
               auto att = cap_attenuate_bits(*cap, r.mask);
-              if (!att) { err(CapError::InsufficientRights); return; }
+              if (!att) { err(ValidationError::InvalidFlags); return; }  // mask names unknown rights
               auto* d = arenas_.domains.get_idx_mut(dom.idx);
               if (d == nullptr) { err(StateError::PeerDead); return; }
               auto loc = cap_slot_loc(d->cap_table, arenas_.cap_dirs, r.h.index);
@@ -887,9 +890,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                   if (!src) {
                     st = src.error().status();
                   } else if (!cap_can_copy(*src)) {
-                    st = Status::NoRights;
+                    st = Status::NotTransferable;
                   } else if (auto att = cap_attenuate_bits(*src, ci.mask); !att) {
-                    st = Status::NoRights;
+                    st = Status::Invalid;
                   } else if (auto ins = cap_insert(dres->id.idx, *att); !ins) {
                     st = ins.error().status();
                   } else {
@@ -954,8 +957,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                 ok();
               } else if (const auto* rc = cap->get_if<RegionCap>()) {
                 if (!rc->rights.contains(RegionRight::Destroy)) { err(CapError::InsufficientRights); return; }
-                if (auto dr = destroy_region_tree(hw, rc->id.idx); !dr) { err(dr.error()); return; }
+                // The handle is consumed even if the destroy is refused (Swift order).
                 (void)cap_take(dom.idx, r.h);
+                if (auto dr = destroy_region_tree(hw, rc->id.idx); !dr) { err(dr.error()); return; }
                 ok();
               } else if (const auto* ec = cap->get_if<EndpointCap>()) {
                 if (!ec->rights.contains(EndpointRight::Destroy)) { err(CapError::InsufficientRights); return; }

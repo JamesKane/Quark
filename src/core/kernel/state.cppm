@@ -235,9 +235,11 @@ class KernelStateBase {
 
   qstd::Expected<Capability, SyscallError> cap_lookup(
       SlotIdx<DomainTag> dom_idx, HandleId h) const noexcept {
+    // Handles still resolve while the domain is Dying (Swift `capLookup`); a Dead domain has
+    // no table left, so every handle is BAD_HANDLE.
     const auto* dom = arenas_.domains.get_idx(dom_idx);
-    if (dom == nullptr || dom->phase != DomainPhase::Alive) {
-      return qstd::Unexpected{SyscallError{StateError::PeerDead}};
+    if (dom == nullptr || dom->phase == DomainPhase::Dead) {
+      return qstd::Unexpected{SyscallError{CapError::BadHandle}};
     }
     return cap_table_lookup(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, h);
   }

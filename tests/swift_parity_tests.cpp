@@ -296,4 +296,106 @@ QTEST(fault_delivery_reuses_preallocated_records_and_interrupt_withdraws_queued_
   QEXPECT(k.check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// CapOps statuses and results (Swift CapOps.swift)
+// ---------------------------------------------------------------------------
+namespace {
+constexpr u64 kScratchVa = 0x0002'0000'0000ull;
+
+void map_scratch(Booted& b) {
+  QEXPECT(b.hw.map(SlotIdx<DomainTag>::from_raw(0).value(), Va{kScratchVa},
+                   PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
+              .has_value());
+}
+
+// CAP_COPY of one item into SELF; returns the item status written back.
+Optional<u32> copy_one(Booted& b, u64 h, u16 mask) {
+  const auto root = SlotIdx<DomainTag>::from_raw(0).value();
+  Array<u8, CopyItem::kSize> item{};
+  Span<u8> sp(item);
+  write_u16_le(sp, 0x04, mask);
+  write_u64_le(sp, 0x08, h);
+  if (!b.hw.write_user(root, *UserPtr::from_raw(kScratchVa), sp)) return nullopt;
+  auto r = b.sys(syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa, 1u, 0, 0, 0});
+  if (!r.has_value()) return nullopt;
+  if (!b.hw.read_user(root, *UserPtr::from_raw(kScratchVa), sp)) return nullopt;
+  return read_u32_le(sp, 0x00);
+}
+}  // namespace
+
+QTEST(cap_attenuate_with_unknown_rights_bits_is_invalid) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kCapAttenuate, {ep->comp.r0, 0xFFFFu, 0, 0, 0, 0})) ==
+          Status::Invalid);
+  QEXPECT(status_of(b.sys(syscall::kCapAttenuate, {ep->comp.r0, 0x0001u, 0, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(cap_copy_statuses_not_transferable_and_invalid_mask) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  auto bad_mask = copy_one(b, ep->comp.r0, 0xFFFFu);
+  QREQUIRE(bad_mask.has_value());
+  QEXPECT(*bad_mask == static_cast<u32>(Status::Invalid));
+  // A suspend token is affine: it can be transferred but never copied.
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  // Started on the root context (same priority): it is queued Ready while root keeps running.
+  QREQUIRE(status_of(b.sys(syscall::kThreadStart, {tc->comp.r0, b.h.root_sched.raw(), 0u, 0, 0, 0})) ==
+           Status::Ok);
+  QREQUIRE(b.k->current_thread(CpuId::boot()) == b.h.root_thread);
+  auto sus = b.sys(syscall::kThreadSuspend, {tc->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(sus.has_value() && sus->comp.status == Status::Ok);
+  auto sinfo = b.sys(syscall::kCapInfo, {sus->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(sinfo.has_value() && sinfo->comp.status == Status::Ok);
+  auto st = copy_one(b, sus->comp.r0, static_cast<u16>(sinfo->comp.r1 & 0xFFFFu));
+  QREQUIRE(st.has_value());
+  QEXPECT(*st == static_cast<u32>(Status::NotTransferable));
+}
+
+QTEST(cap_info_reports_endpoint_badge_above_rights) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto ep = b.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  auto einfo = b.sys(syscall::kCapInfo, {ep->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(einfo.has_value());
+  auto minted = b.sys(syscall::kEndpointMint, {ep->comp.r0, 0xABCDu, einfo->comp.r1 & 0xFFFFu, 0, 0, 0});
+  QREQUIRE(minted.has_value() && minted->comp.status == Status::Ok);
+  auto info = b.sys(syscall::kCapInfo, {minted->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(info.has_value() && info->comp.status == Status::Ok);
+  QEXPECT((info->comp.r1 >> 32) == 0xABCDu);
+  auto plain = b.sys(syscall::kCapInfo, {ep->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(plain.has_value());
+  QEXPECT((plain->comp.r1 >> 32) == 0u);
+}
+
+QTEST(cap_destroy_region_consumes_the_handle_even_when_refused) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto sub = b.sys(syscall::kRegionCreate, {b.h.root_region.raw(), ~u64{0}, 4u, 0x7u, 0, 0});
+  QREQUIRE(sub.has_value() && sub->comp.status == Status::Ok);
+  const u64 h1 = sub->comp.r0;
+  auto rinfo = b.sys(syscall::kCapInfo, {h1, 0, 0, 0, 0, 0});
+  QREQUIRE(rinfo.has_value());
+  auto copied = copy_one(b, h1, static_cast<u16>(rinfo->comp.r1 & 0xFFFFu));
+  QREQUIRE(copied.has_value() && *copied == 0u);
+  Array<u8, CopyItem::kSize> item{};
+  Span<u8> isp(item);
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa), isp));
+  const u64 h2 = read_u64_le(isp, 0x10);
+  QREQUIRE(status_of(b.sys(syscall::kCapDestroy, {h1, 0, 0, 0, 0, 0})) == Status::Ok);
+  // h2 names the destroyed region: the destroy is refused, but h2 is consumed anyway.
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {h2, 0, 0, 0, 0, 0})) != Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kCapInfo, {h2, 0, 0, 0, 0, 0})) != Status::Ok);
+}
+
 QTEST_MAIN("swift_parity")
