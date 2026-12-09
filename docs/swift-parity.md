@@ -83,7 +83,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 
 | Swift test | C++ test | Status |
 |---|---|---|
-| QuarkAbiTests (12) | `abi_*` suites | todo (verify each) |
+| QuarkAbiTests (12) | `abi_*` suites | done (`abi_tests`: all twelve by name; the BootInfo field set grows with Q8) |
 | ArenaHighWaterTests (2) | `arena_exhaustion_and_high_water` | partial |
 | BootChecksTests (8) | `swift_parity::boot_checks_*` (8) | done |
 | BootInfoTests (2) | | todo (Q8) |
