@@ -11,7 +11,8 @@ arm64_install_vectors:
     adrp x0, arm64_vectors
     add  x0, x0, :lo12:arm64_vectors
     msr  vbar_el1, x0
-    msr  cntkctl_el1, xzr      // Explicitly deny EL0 direct counter access (use TimeNow)
+    mov  x1, #(1 << 1)         // CNTKCTL_EL1.EL0VCTEN: EL0 may read CNTVCT_EL0 + CNTFRQ_EL0
+    msr  cntkctl_el1, x1       // (benchmark clock); EL0PCTEN and EL0 timer access stay off
     isb
     ret
     .size arm64_install_vectors, . - arm64_install_vectors
