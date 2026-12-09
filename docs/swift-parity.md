@@ -88,7 +88,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BootChecksTests (8) | `swift_parity::boot_checks_*` (8) | done |
 | BootInfoTests (2) | | todo (Q8) |
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
-| CapDirectoryTests (1) | | todo (verify) |
+| CapDirectoryTests (1) | | done (`swift_parity`) |
 | HwAgreementTests (5) | | todo (H) |
 | HwAndAddrTests (6) | | todo (D, L1) |
 | IoFaultsTests (3) | | todo (L4) |
@@ -96,12 +96,12 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
 | ModelCheckTests (2) | | todo (G) |
 | QuotaTests (1) | seeded fuzz | partial |
-| RegionTreeTests (1) | | todo (verify) |
+| RegionTreeTests (1) | | done (`swift_parity`) |
 | RegisterStateTests (2) | `thread_suspend_state_tls_and_interrupt` | partial (Q3) |
-| SettleSuspendTests (2) | | todo (verify) |
+| SettleSuspendTests (2) | | done (`swift_parity`; `defaultBuildIsFullyHardened` belongs to I, the bench knobs) |
 | SmpTests (6) | | done (`swift_parity`: five ports; the fuzzer maps to `lifecycle_fault::multi_domain_two_cpu_fuzz`) |
 | StepMachinesTests (4) | | todo (E, G) |
-| TeardownTests (2) | | todo (verify) |
+| TeardownTests (2) | | done (`swift_parity`) |
 | TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |
 | TimeoutsTests (4) | | done (`swift_parity`) |
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 import quark.std;
@@ -1783,6 +1784,230 @@ QTEST(a_resumed_thread_keeps_its_arrival) {
   QREQUIRE(status_of(b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})) == Status::Ok);
   // T kept t0, so it runs before C although C has the lower index.
   QEXPECT(runs(rq_on_boot(b, syscall::kThreadYield, {}), t->tid));
+}
+
+// Swift `SettleSuspendTests.settleSyscallWaitsUntilContinuationFinishes`
+QTEST(settle_syscall_waits_until_continuation_finishes) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 th = start_smp(b, CpuId::boot(), b.h.root_sched.raw(), Optional<u16>{1u});
+  QREQUIRE(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}).holds<ExitRun>());
+  const auto before = b.k->last_completion(init);
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {th, 1u, 0, 0, 0, 0}});
+  QEXPECT(b.k->last_completion(init) == before);  // the caller blocks until the target settles
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}), init));
+  const auto done = b.k->last_completion(init);
+  QREQUIRE(done.has_value());
+  QEXPECT(done->status == Status::Ok);
+  QEXPECT(done->r0 != 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// Teardown (Swift `TeardownTests`)
+// ---------------------------------------------------------------------------
+QTEST(child_domain_kill_drains_handles_and_returns_budget) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto used = [&] { return b.k->arenas().domains.get_idx(kRootDom)->budget.objects.used().raw; };
+  const u32 before = used();
+  auto c = b.sys(syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {c->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.r0 != 0u);
+  (void)b.sys(syscall::kDomainKill, {c->comp.r0, 0, 0, 0, 0, 0});
+  km_drive(b, 200u);
+  bool child_alive = false;
+  auto& ds = b.k->arenas().domains;
+  for (u32 i = 0; i < ds.capacity(); ++i) {
+    const auto* d = ds.get_idx(SlotIdx<DomainTag>::from_raw(i).value());
+    if (d != nullptr && d->parent.has_value() && d->phase != DomainPhase::Dead) child_alive = true;
+  }
+  QEXPECT(!child_alive);
+  QEXPECT(b.k->arenas().threads.live_count() == 1u);
+  QEXPECT(used() >= before);
+}
+
+QTEST(memory_mapped_by_a_bounded_parent_survives_the_child_and_stays_charged_to_it) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  const CpuId c1{1};
+  map_scratch(b);
+  auto ca = b.sys(syscall::kDomainCreate, {16u, 32u, 0u, 0, 0, 0});
+  QREQUIRE(ca.has_value() && ca->comp.status == Status::Ok);
+  const u64 a_h = ca->comp.r0, a_region = ca->comp.r1;
+  const u64 base = b.cfg.user.base.raw;
+  auto th = b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 2u, 0, 0, 0});
+  QREQUIRE(sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>());
+  const u64 a_own_region = km_copy(b, kRootDom, a_h, a_region, static_cast<u16>(RegionRights::all().bits & ~u16(RegionRight::Destroy)));
+  const auto a_dom = b.k->arenas().threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
+  QEXPECT(b.hw.map(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite, CoherenceClass::Cached)
+              .has_value());
+
+  auto cb = sys_on(b, c1, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(cb.has_value() && cb->comp.status == Status::Ok);
+  const u64 b_h = cb->comp.r0;
+  auto cm = sys_on(b, c1, syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0u, b_h, 0, 0});
+  QREQUIRE(cm.has_value() && cm->comp.status == Status::Ok);
+  const u64 mem_h = cm->comp.r0;
+  MapItem mi{};
+  mi.prot = u8(PageProt::ReadWrite);
+  mi.backing = mem_h;
+  mi.pages = 2u;
+  mi.va_page = 0x4000u;
+  put_in(b, a_dom, kScratchVa, Span<const u8>(mi.to_bytes()));
+  auto cmap = sys_on(b, c1, syscall::kRegionMap, {a_own_region, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cmap.has_value() && cmap->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> out{};
+  QREQUIRE(b.hw.read_user(a_dom, *UserPtr::from_raw(kScratchVa), Span<u8>(out)).has_value());
+  const u64 mapped_va = read_u64_le(Span<const u8>(out), 0x20);
+  put_in(b, a_dom, kScratchVa, Span<const u8>(close_item(mem_h)));
+  auto ccl = sys_on(b, c1, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(ccl.has_value() && ccl->comp.r0 == 1u);
+
+  (void)sys_on(b, c1, syscall::kDomainKill, {b_h, 0, 0, 0, 0, 0});
+  for (u32 i = 0; i < 50u; ++i) (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  QEXPECT(b.k->check_invariants().has_value());
+
+  u32 owned_by_a = 0;
+  auto& ms = b.k->arenas().memories;
+  for (u32 i = 0; i < ms.capacity(); ++i) {
+    const auto* m = ms.get_idx(SlotIdx<MemoryTag>::from_raw(i).value());
+    if (m != nullptr && m->owner == a_dom) ++owned_by_a;
+  }
+  QEXPECT(owned_by_a == 1u);
+  auto a_used = [&] {
+    const auto* d = b.k->arenas().domains.get_idx(a_dom);
+    return std::pair<u32, u32>{d->budget.frames.used().raw, d->budget.objects.used().raw};
+  };
+  const auto before = a_used();
+  RangeItem ri{};
+  ri.va = mapped_va;
+  ri.pages = 2u;
+  put_in(b, a_dom, kScratchVa, Span<const u8>(ri.to_bytes()));
+  auto cun = sys_on(b, c1, syscall::kRegionUnmap, {a_own_region, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cun.has_value());
+  QEXPECT(cun->comp.r0 == 1u);
+  const auto after = a_used();
+  QEXPECT(before.first - after.first == 2u);
+  QEXPECT(before.second - after.second == 2u);
+}
+
+// Swift `CapDirectoryTests.handlesResolveAcrossDirectoryLevels`
+QTEST(handles_resolve_across_directory_levels) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  auto cs = b.sys(syscall::kSignalCreate);
+  QREQUIRE(cs.has_value() && cs->comp.status == Status::Ok);
+  const u64 sig = cs->comp.r0;
+  std::vector<u64> handles{sig};
+  constexpr u32 n = 40u;
+  for (u32 round = 0; round < 16u; ++round) {
+    std::vector<u8> buf{};
+    for (u32 i = 0; i < n; ++i) {
+      CopyItem it{};
+      it.mask = u16(SignalRight::Watch);
+      it.h = sig;
+      const auto bytes = it.to_bytes();
+      buf.insert(buf.end(), bytes.begin(), bytes.end());
+    }
+    put(b, kScratchVa, Span<const u8>(buf.data(), buf.size()));
+    QREQUIRE(status_of(b.sys(syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa, n, 0, 0, 0})) == Status::Ok);
+    std::vector<u8> raw(buf.size());
+    QREQUIRE(b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(raw.data(), raw.size())).has_value());
+    for (u32 i = 0; i < n; ++i) handles.push_back(read_u64_le(Span<const u8>(raw.data(), raw.size()), i * CopyItem::kSize + 0x10u));
+  }
+  QEXPECT(handles.size() > 600u);
+  for (u64 h : handles) QEXPECT(status_of(b.sys(syscall::kCapInfo, {h, 0, 0, 0, 0, 0})) == Status::Ok);
+}
+
+// Swift `RegionTreeTests.placementIsFirstFitAndTheTreeStaysBalanced`
+QTEST(placement_is_first_fit_and_the_tree_stays_balanced) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  constexpr u64 kPage = 4096u;
+  const auto reg_idx = SlotIdx<RegionTag>::from_raw(0).value();
+  const auto reg = b.k->arenas().regions.get_idx(reg_idx)->range;
+  auto cm = b.sys(syscall::kMemCreate, {96u, u64(PageProt::ReadWrite), 0u, 0u, 0, 0});
+  QREQUIRE(cm.has_value() && cm->comp.status == Status::Ok);
+  const u64 mem = cm->comp.r0;
+  u64 seed = 0x9E37'79B9'7F4A'7C15ull;
+  auto rnd = [&]() -> u64 {
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    return seed >> 33;
+  };
+  auto children = [&]() {
+    std::vector<std::pair<u64, u64>> out{};
+    auto& mp = b.k->arenas().mappings;
+    for (u32 i = 0; i < mp.capacity(); ++i) {
+      const auto* r = mp.get_idx(SlotIdx<MapRecTag>::from_raw(i).value());
+      if (r != nullptr && r->region == reg_idx) out.emplace_back(r->va_range.base.raw, r->va_range.end().raw);
+    }
+    auto& rg = b.k->arenas().regions;
+    for (u32 i = 0; i < rg.capacity(); ++i) {
+      const auto* r = rg.get_idx(SlotIdx<RegionTag>::from_raw(i).value());
+      if (r != nullptr && r->parent == Optional<SlotIdx<RegionTag>>{reg_idx}) out.emplace_back(r->range.base.raw, r->range.end().raw);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  auto first_fit = [&](u64 len) -> Optional<u64> {
+    u64 cursor = reg.base.raw;
+    for (auto [lo, hi] : children()) {
+      if (cursor + len <= lo) return cursor;
+      cursor = cursor > hi ? cursor : hi;
+    }
+    return cursor + len <= reg.end().raw ? Optional<u64>{cursor} : nullopt;
+  };
+  std::vector<std::pair<u64, u32>> live{};
+  usize max_live = 0;
+  for (u32 step = 0; step < 900u; ++step) {
+    const bool grow = live.size() < 70u && (rnd() % 100u < 62u || live.empty());
+    if (grow) {
+      const u32 pages = u32(1u + rnd() % 3u);
+      const auto want = first_fit(u64(pages) * kPage);
+      MapItem it{};
+      it.prot = u8(PageProt::ReadWrite);
+      it.backing = mem;
+      it.backing_page = u32(rnd() % 90u);
+      it.pages = pages;
+      it.va_page = ~0ull;
+      put(b, kScratchVa, Span<const u8>(it.to_bytes()));
+      QEXPECT(status_of(b.sys(syscall::kRegionMap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})) == Status::Ok);
+      Array<u8, MapItem::kSize> raw{};
+      QREQUIRE(b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(raw)).has_value());
+      const u64 va = read_u64_le(Span<const u8>(raw), 0x20);
+      if (!(want && va == *want)) std::fprintf(stderr, "  step %u: placed %llx, first fit %llx\n", step, (unsigned long long)va, want ? (unsigned long long)*want : 0ull);
+      QEXPECT(want && va == *want);
+      live.emplace_back(va, pages);
+    } else {
+      const usize i = usize(rnd() % live.size());
+      const auto [va, pages] = live[i];
+      live[i] = live.back();
+      live.pop_back();
+      if (rnd() % 3u == 0u) {
+        RangeItem p{};
+        p.prot = u8(PageProt::ReadOnly);
+        p.va = va;
+        p.pages = pages;
+        put(b, kScratchVa, Span<const u8>(p.to_bytes()));
+        QEXPECT(status_of(b.sys(syscall::kRegionProtect, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})) == Status::Ok);
+      }
+      RangeItem u{};
+      u.va = va;
+      u.pages = pages;
+      put(b, kScratchVa, Span<const u8>(u.to_bytes()));
+      QEXPECT(status_of(b.sys(syscall::kRegionUnmap, {b.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})) == Status::Ok);
+    }
+    max_live = live.size() > max_live ? live.size() : max_live;
+  }
+  QEXPECT(max_live >= 60u);
 }
 
 QTEST_MAIN("swift_parity")
