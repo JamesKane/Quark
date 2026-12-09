@@ -26,7 +26,7 @@ This document specifies the debugging and observability surface of Quark. It app
 | Read or write a target's memory without mapping it | Kernel-mediated access through the target's mappings | `DEBUG_PEEK`, `DEBUG_POKE` |
 | Discover threads, capabilities and mappings | Cursor-based enumeration | `DOMAIN_ENUM`, `DEBUG_ATTACH` |
 | Thread state, CPU time, scheduling | Per-thread queries | `THREAD_INFO` |
-| Scheduling-context accounting | **[existing, unimplemented]** `SCHED_INFO` | Semantics fixed in §6 |
+| Scheduling-context accounting | **[existing, implemented]** `SCHED_INFO` | Original ABI v1 layout, §6 |
 | Why a domain or thread died | `DeathRecord` + bounded obituary ring | `DOMAIN_INFO` selectors, `THREAD_INFO(EXIT)`, event `detail` field |
 | Arena, frame and per-CPU statistics | Monotonic counters + occupancy snapshots | `KSTATS`, 4 stat structs |
 | Kernel event tracing | Bounded trace sessions on a new `TRACE` capability kind | Kind `0x12`, `TRACE_OPEN`, `TRACE_CTL`, `TRACE_READ` |
@@ -219,23 +219,24 @@ If the shim does not implement `DBTR`, `QUERY_FEATURES` bits 2–4 are clear and
 
 ---
 
-## 6. `SCHED_INFO` (`0x17`) — Semantics Fixed
+## 6. `SCHED_INFO` (`0x17`) — Implemented
 
-`SCHED_INFO` is decoded today but has **no handler** in `quark.core`, so it returns `UNSUPPORTED`. It must be implemented with the semantics below. It requires `SchedRight::Info` (`0x0010`, existing).
+`SCHED_INFO` is implemented with the result layout of the original Quark ABI v1 kernel (the Swift `quark` implementation, `sysSchedInfo`). This replaces the layout this section first proposed (see §15, item 5). It requires `SchedRight::Info` (`0x0010`, existing). `a1` is the `SchedQuery`; `a2`–`a5` MBZ.
 
-**Prerequisite: CPU-time accounting.** `SchedRecord.runtime_ns` exists but is never advanced, replenishing budgets are stored but not enforced, and `TimeConstraint` is unsupported. Until those land:
-- `Time.r0` must not be reported as `0`. Ship the handler with `Time` returning `UNSUPPORTED`, or implement per-entry accounting (charge `now - dispatch_time` to the running thread's context on every `Kernel::entry`) in the same slice.
-- `Time.r1`/`r2` report `UINT64_MAX`/`0` (unbudgeted).
-- `Feedback` reports zeros.
-- `Class` reports only `Fixed`.
-
-The same accounting feeds `THREAD_INFO(TIMES)`, `KSTATS(CPU).idle_ns`/`busy_ns` and the `SCHED.SWITCH` trace.
+**CPU-time accounting.** Every `Kernel::entry` charges the time since that CPU's previous entry to the thread that was running on it: the interval is added to `runtime_ns` of the thread's context and of each ancestor reached through `charge_parent` (at most 16 levels). Idle time is not charged.
 
 | `a1` (`SchedQuery`) | `r0` | `r1` | `r2` |
 |---|---|---|---|
-| `0` `Time` | Total CPU ns consumed by threads bound to this context since creation | Budget ns remaining in the current period (`UINT64_MAX` if unbudgeted) | Absolute ns of the next replenishment (`0` if none) |
-| `1` `Class` | `0` `Fixed`, `1` `TimeConstraint` | `Fixed`: priority `0..=63`. `TimeConstraint`: admitted density in parts-per-million. | Bit 0 throttled, bit 1 has parent, bit 2 has bound threads |
-| `2` `Feedback` | Deadline misses since creation | Times throttled since creation | Absolute ns of the most recent miss (`0` if none) |
+| `0` `Time` | CPU ns consumed by threads bound to this context, plus those of children created with `charge_parent` | Times throttled by its replenishing budget | Started threads currently bound to it |
+| `1` `Class` | `0` `Fixed` | `Fixed`: priority | `0` |
+| `2` `Feedback` | Runnable threads counted by bound workqueue feedback | Blocked threads counted by it | Total raises of its signal |
+
+**Current limits:**
+- `Time.r1` is always `0`, because replenishing budgets are stored but not enforced.
+- `Feedback` is all zeros, because `SCHED_CONFIGURE` cannot yet bind workqueue feedback (`UNSUPPORTED`).
+- `Class` reports only `Fixed`, because `TimeConstraint` is unsupported. The original kernel's `TimeConstraint` tuple is not specified here; define it when `TimeConstraint` lands.
+
+The same accounting will feed `THREAD_INFO(TIMES)`, `KSTATS(CPU).idle_ns`/`busy_ns` and the `SCHED.SWITCH` trace.
 
 All counters are monotonic `u64`. Consumers compute deltas.
 
@@ -254,7 +255,7 @@ Requires `ThreadRight::StateRead`. `a2`–`a5` MBZ.
 | `query` | `r0` | `r1` | `r2` |
 |---|---|---|---|
 | `0` `STATE` | Packed state, see below | Block reason (see below), or `0` | CPU id if `Running`, else `UINT64_MAX` |
-| `1` `TIMES` | CPU ns consumed (requires the accounting prerequisite in §6; `UNSUPPORTED` until then) | Absolute ns this thread was last dispatched | Context switches into this thread |
+| `1` `TIMES` | CPU ns consumed (from the per-entry accounting in §6) | Absolute ns this thread was last dispatched | Context switches into this thread |
 | `2` `SCHED` | Object id of the bound `SchedContext` (`0` if none) | Effective priority after priority inheritance | Base priority |
 | `3` `OWNER` | Object id of the owning domain | Thread's own object id | Fault-binding endpoint object id (`0` if none) |
 | `4` `EXIT` | Exit cause (§12), `0` while alive | Exit code (`THREAD_EXIT` argument, or the `FaultClass` for fault deaths) | Faulting PC for fault deaths, else `0` |
@@ -669,7 +670,7 @@ When a watched source dies, `WAITSET_WAIT` today delivers a `quark_event_record_
 | `tools/gen-abi.py` | `abi_revision`, `enum` and `event` facts; new kind, rights, syscalls and structs; regenerate the four artifacts |
 | `src/abi/` | `StateFlavor::Debug`, `FaultClass` 6–8, `PolicyRule debug`, `TraceRights`, decoders for `0x41`–`0x49`, `DEBUG_OP` 4-arg decode, `DOMAIN_INFO` selector, `TraceTag` |
 | `src/core/records.cppm` | `DebugStateRecord`, `TraceRecord`, `DeathRecord`, `ObituaryRecord`, per-CPU `CpuStats`, per-arena `high_water`/`alloc_failures` in `Arena<T, Tag>`; `debug_states`, `traces` and `obituaries` arenas; `MappingRecord.debug_patched`; `DomainRecord.trace_observers`; death cause in `ReadyLink` |
-| `src/core/kernel/` | New `debug.cppm` partition (`THREAD_INFO`, `DOMAIN_ENUM`, `DEBUG_ATTACH`, `PEEK`/`POKE`, `KSTATS`, `DEBUG_OP`), new `trace.cppm` partition, the `SCHED_INFO` handler, emission points in the existing partitions |
+| `src/core/kernel/` | New `debug.cppm` partition (`THREAD_INFO`, `DOMAIN_ENUM`, `DEBUG_ATTACH`, `PEEK`/`POKE`, `KSTATS`, `DEBUG_OP`), new `trace.cppm` partition, emission points in the existing partitions |
 | `src/core/hw.cppm` | `HwDevice` additions: `debug_caps() -> DebugCaps`, `debug_load(thread, const DebugImage&)`, `debug_clear(cpu)` |
 | `src/core/kernel/invariants.cppm` | Debug-state slots ≤ arena capacity, one per live thread; trace ring indices in range; `trace_observers` matches the ancestor-derived set; `DeathRecord.cause == NONE ⇔ phase == Alive`; every `debug_patched` mapping is one page backed by a single-page `ReadExec` `Memory` whose frame has `sharers == 1` |
 | `src/sim/sim_hw.cppm` | Debug-image validation, single-step emulation in the sim interpreter, removal of `TF` from the `General` choosable mask |
@@ -697,7 +698,7 @@ When a watched source dies, `WAITSET_WAIT` today delivers a `quark_event_record_
 
 Slice 11 (kernel W^X) is already taken.
 
-1. **Slice 12 (spec hygiene):** `gen-abi.py` enums and revision; `DEBUG_OP` capability authority and `QUERY_FEATURES`; per-entry CPU-time accounting and the `SCHED_INFO` handler; `DOMAIN_INFO` selectors and `DeathRecord`; event `detail`; `SimHw` `TF` fix; `DomainPolicy.debug` (fixed at creation); obituary ring.
+1. **Slice 12 (spec hygiene):** `gen-abi.py` enums and revision; `DEBUG_OP` capability authority and `QUERY_FEATURES`; `DOMAIN_INFO` selectors and `DeathRecord`; event `detail`; `SimHw` `TF` fix; `DomainPolicy.debug` (fixed at creation); obituary ring.
 2. **Slice 13 (observability):** `KSTATS`, arena high-water and failure counters, `THREAD_INFO`, `DOMAIN_ENUM`, `DEBUG_ATTACH`.
 3. **Slice 14 (debugger):** `StateFlavor::Debug` on sim + 3 HALs, new fault classes, `DEBUG_PEEK`/`DEBUG_POKE` including the private text patch.
 4. **Slice 15 (tracing):** `TRACE` kind, sessions, emission points, waitset integration.
@@ -717,7 +718,7 @@ Slice 11 (kernel W^X) is already taken.
 2. Should `DomainPolicy.debug = Deny` also block `THREAD_READ_STATE`/`THREAD_WRITE_STATE` through pre-existing thread handles? This spec says no, to keep the existing fault-handler model intact.
 3. Should `KSTATS(DOMAIN)` also be granted by `DomainRight::Watch`, letting supervisors monitor quota without full debug authority?
 4. Should `TRACE_SESSIONS` be reserved per domain, so one domain cannot exhaust every session slot? Today slots are first-come, first-served behind `Debug` authority. Every domain holds `Debug` on itself, so a hostile domain could open all slots on its own subtree. A per-domain limit of one session, or charging sessions to object quota, would close this.
-5. **Reconciliation with the original ABI v1.** Doc 03 states 100% wire compatibility with Quark ABI v1. The `SCHED_INFO` result layout (§6) and the `DOMAIN_INFO` selector values (§12.2) are designed here, because no definition exists in this repository. If the original ABI v1 specification defines them, that definition wins and this document must be amended.
+5. **Reconciliation with the original ABI v1.** Doc 03 states 100% wire compatibility with Quark ABI v1. **Resolved for `SCHED_INFO`:** §6 now follows the original kernel's layout. The `DOMAIN_INFO` selector values (§12.2) are still designed here, because no definition exists in this repository. If the original ABI v1 specification defines them, that definition wins and this document must be amended.
 6. Should a shim without `DBTR` fall back to a Quark-private M-mode `ecall`, or is `UNSUPPORTED` enough until the kernel runs on real SBI firmware?
 
 ---

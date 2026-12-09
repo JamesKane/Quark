@@ -485,6 +485,48 @@ class KernelStateBase {
     return RegionRights(RegionRight::MapRo);
   }
 
+  /// Upper bound on the `charge_parent` chain walked by CPU-time accounting.
+  static constexpr u32 kMaxSchedChargeChain = 16;
+
+  /// CPU-time accounting (Quark ABI v1 SchedContext semantics): charges the time since this CPU's
+  /// previous entry to the thread that was running on it, adding it to `runtime_ns` of that
+  /// thread's SchedContext and of each ancestor reached through `charge_parent` (at most
+  /// `kMaxSchedChargeChain` levels). Idle time is not charged. Called once per `Kernel::entry`
+  /// after `now_` is sampled, so every interval is charged exactly once, to the thread that ran.
+  void account_running(CpuId cpu) noexcept {
+    const usize c = cpu.index();
+    const Instant since = run_since_[c];
+    run_since_[c] = now_;
+    if (now_.ns <= since.ns) return;
+    const u64 elapsed = now_.ns - since.ns;
+    const auto cur = current_[c];
+    if (!cur) return;
+    auto t = arenas_.threads.get(*cur);
+    if (!t) return;
+    const auto* act = (*t)->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr || !act->exec.holds<ExecRunning>()) return;
+    qstd::Optional<SlotIdx<SchedTag>> next = act->sched;
+    for (u32 depth = 0; depth < kMaxSchedChargeChain && next; ++depth) {
+      auto* s = arenas_.scheds.get_idx_mut(*next);
+      if (s == nullptr) break;
+      u64 sum = 0;
+      s->runtime_ns = qstd::add_overflow(s->runtime_ns, elapsed, sum) ? ~u64{0} : sum;
+      next = s->charge_parent ? s->parent : qstd::Optional<SlotIdx<SchedTag>>{};
+    }
+  }
+
+  /// Number of started threads currently bound to `sched` (SCHED_INFO(Time).r2).
+  u64 count_bound_threads(SlotIdx<SchedTag> sched) const noexcept {
+    u64 n = 0;
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      if (const auto* t = arenas_.threads.get_idx(tidx)) {
+        if (const auto* act = t->lifecycle.get_if<ThreadActive>(); act && act->sched == sched) ++n;
+      }
+    }
+    return n;
+  }
+
   /// Evaluates a `DomainPolicy` rule of the caller's own domain. Returns true when the operation
   /// is denied. `DenyAndKill` also schedules that domain for teardown once the syscall completes
   /// (the caller still observes `POLICY_DENIED`). Every call site passes the *caller's* domain,
@@ -727,6 +769,8 @@ class KernelStateBase {
   qstd::Array<qstd::Optional<GenId<ThreadTag>>, kMaxCpus> current_{};
   GenId<DomainTag> root_domain_{*SlotIdx<DomainTag>::from_raw(0), Gen<DomainTag>::initial()};
   Instant now_{Instant::zero()};
+  // Per-CPU start of the interval being charged to that CPU's running thread (account_running).
+  qstd::Array<Instant, kMaxCpus> run_since_{};
   qstd::Optional<u8> halted_{};
   u32 dying_domains_{0};
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).

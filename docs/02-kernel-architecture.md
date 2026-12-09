@@ -15,7 +15,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 - **`Entry`** (`qstd::Variant`, `src/core/hw.cppm`): `EntrySyscall{ number, args }`, `EntryFault{ info }`, `EntryTimer{}`, `EntryLine{ SlotIdx<LineTag> }`, `EntryIoFault{}`, `EntryCrossCpu{}`.
 - **`Exit`** (`qstd::Variant`): `ExitRun{ GenId<ThreadTag> }`, `ExitIdle{}`, `ExitHalt{ uint8_t code }`.
-- **Single-entry discipline:** Every entry samples `hw.now()`, sweeps draining frames and DMA loans, handles the event (timers also expire blocked-call deadlines and lease grace deadlines), advances dying-domain teardown by a bounded budget, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, and re-arms `hw.set_timer(cpu, deadline)` with the earliest deadline. `hw.notify(cpu)` kicks a remote CPU when a thread running there must stop. *Not yet implemented:* per-entry CPU-time accounting (`SchedRecord.runtime_ns` is never advanced).
+- **Single-entry discipline:** Every entry samples `hw.now()`, sweeps draining frames and DMA loans, handles the event (timers also expire blocked-call deadlines and lease grace deadlines), advances dying-domain teardown by a bounded budget, settles stops and suspend waiters, selects the highest-priority runnable thread on `cpu`, and re-arms `hw.set_timer(cpu, deadline)` with the earliest deadline. `hw.notify(cpu)` kicks a remote CPU when a thread running there must stop. Right after sampling `hw.now()`, `account_running(cpu)` charges the time since that CPU's previous entry to the thread that was running on it (idle time is not charged).
 
 ---
 
@@ -52,8 +52,10 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - **Scheduling (`SchedRecord`):**
   - `Fixed` priority (`0..=63`), with a per-context `SchedCeiling` and an intrusive O(1) priority-bitmap run queue (`run_queue.cppm`).
   - Futex priority inheritance (`PriorityState{ base, boost, owned_waits }`, `propagate_pi_boost`).
-  - `SCHED_CONFIGURE` can set a `BudgetReplenishing{ budget, period }` spec, which is stored but **not yet enforced**: no throttling, no replenishment, and `runtime_ns` is never advanced.
-  - *Not yet implemented:* `TimeConstraint` (EDF-style) scheduling (`SCHED_CONFIGURE` returns `UNSUPPORTED`), density admission, deadline-miss tracking, and `SCHED_INFO` (no handler; returns `UNSUPPORTED`).
+  - `SCHED_CONFIGURE` can set a `BudgetReplenishing{ budget, period }` spec, which is stored but **not yet enforced**: no throttling and no replenishment.
+  - **CPU-time accounting:** each entry adds the elapsed interval to `runtime_ns` of the running thread's context, then of each ancestor reached through `charge_parent` (at most 16 levels). Destroying a context severs its children's charge links, because `parent` is a bare slot index and a reused slot must never be charged.
+  - **`SCHED_INFO`** (requires `SchedRight::Info`) returns the original Quark ABI v1 layout: `Time` → (`runtime_ns`, throttles, started threads bound to the context), `Class` → (`0` `Fixed`, priority, `0`), `Feedback` → (runnable, blocked, raises) of bound workqueue feedback. Throttles are `0` until budgets are enforced, and `Feedback` is all zeros because feedback cannot be bound yet.
+  - *Not yet implemented:* `TimeConstraint` (EDF-style) scheduling (`SCHED_CONFIGURE` returns `UNSUPPORTED`), density admission, deadline-miss tracking, and workqueue feedback binding (`SCHED_CONFIGURE` returns `UNSUPPORTED`).
 
 ---
 

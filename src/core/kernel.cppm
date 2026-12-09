@@ -50,6 +50,7 @@ class Kernel : protected KernelInvariantsBase {
     }
     now_ = hw.now();
     halted_.reset();
+    account_running(cpu);
     sweep_draining_frames(hw);
     sweep_draining_loans(hw);
     const auto entry_tid = current_[cpu.index()];
@@ -204,6 +205,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   }
   Kernel k(config, qstd::move(arenas));
   k.now_ = hw.now();
+  for (auto& rs : k.run_since_) rs = k.now_;
 
   // 1. Root domain (unlimited quota, root policy)
   auto root_dom_res = k.arenas_.domains.alloc(DomainRecord{});

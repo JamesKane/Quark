@@ -46,6 +46,44 @@ amd64_user_smoke_start:
     testq %rdi, %rdi
     jz   .Lfail_step1
 
+    // SchedInfo (0x17) on root_sched: Time -> (CPU ns, throttles = 0, bound threads >= 1),
+    // Class -> (0 = Fixed, priority, 0); a second Time read is non-zero and monotonic.
+    movl $0x51000017, %eax
+    movq 368(%rsp), %rdi
+    xorl %esi, %esi                   // SchedQuery::Time
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    testq %rsi, %rsi
+    jnz  .Lfail_step1
+    testq %rdx, %rdx
+    jz   .Lfail_step1
+    movq %rdi, %r12                   // r12 = first runtime_ns (r12 free until step 3)
+    movl $0x51000017, %eax
+    movq 368(%rsp), %rdi
+    movl $1, %esi                     // SchedQuery::Class
+    xorl %edx, %edx
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    testq %rdi, %rdi
+    jnz  .Lfail_step1
+    movl $0x51000017, %eax
+    movq 368(%rsp), %rdi
+    xorl %esi, %esi
+    xorl %edx, %edx
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    testq %rdi, %rdi
+    jz   .Lfail_step1
+    cmpq %r12, %rdi
+    jb   .Lfail_step1
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page=0x50)
     movl $0x51000018, %eax
     movl $1, %edi

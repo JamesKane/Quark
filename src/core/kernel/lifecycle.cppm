@@ -137,6 +137,15 @@ class KernelLifecycleBase : protected KernelHwBase {
     const auto* s = arenas_.scheds.get_idx(sched_idx);
     if (s == nullptr) return;
     const SlotIdx<DomainTag> owner = s->owner.idx;
+    // Sever children: `parent` is a bare slot index, so a reused slot would otherwise be
+    // charged (account_running) for a child's CPU time. Their time stops propagating here.
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      auto cidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      if (auto* c = arenas_.scheds.get_idx_mut(cidx); c != nullptr && c->parent == sched_idx) {
+        c->parent = {};
+        c->charge_parent = false;
+      }
+    }
     arenas_.scheds.release(sched_idx);
     refund_objects(owner, 1u);
   }
@@ -1149,6 +1158,31 @@ class KernelLifecycleBase : protected KernelHwBase {
                 ok();
               } else {
                 err(ValidationError::Unsupported);
+              }
+            },
+
+            // SCHED_INFO, with the result layout of the original Quark ABI v1 kernel:
+            //   Time     -> (CPU ns consumed by this context and its charging children,
+            //                budget throttles, started threads bound to it)
+            //   Class    -> Fixed: (0, priority, 0)  [TimeConstraint is not supported]
+            //   Feedback -> (runnable, blocked, raises) of bound workqueue feedback; none can
+            //               be bound yet (SCHED_CONFIGURE returns UNSUPPORTED), so (0, 0, 0)
+            // Throttles stay 0 until replenishing budgets are enforced.
+            [&](const req::SchedInfo& r) noexcept {
+              auto sres = resolve_sched(dom.idx, r.sched, SchedRights(SchedRight::Info));
+              if (!sres) { err(sres.error()); return; }
+              auto s = arenas_.scheds.get(sres->id);
+              if (!s) { err(CapError::Revoked); return; }
+              switch (r.query) {
+                case SchedQuery::Time:
+                  ok((*s)->runtime_ns, 0u, count_bound_threads(sres->id.idx));
+                  return;
+                case SchedQuery::Class:
+                  ok(0u, (*s)->priority.raw(), 0u);
+                  return;
+                case SchedQuery::Feedback:
+                  ok(0u, 0u, 0u);
+                  return;
               }
             },
 

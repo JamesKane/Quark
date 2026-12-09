@@ -45,6 +45,43 @@ arm64_user_smoke_start:
     cbnz x0, .Lfail
     cbz  x1, .Lfail
 
+    // SchedInfo (0x17) on root_sched: Time -> (CPU ns, throttles = 0, bound threads >= 1),
+    // Class -> (0 = Fixed, priority, 0); a second Time read is non-zero and monotonic.
+    mov  x16, #0x17
+    mov  x0, x21
+    mov  x1, #0               // SchedQuery::Time
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    cbnz x2, .Lfail
+    cbz  x3, .Lfail
+    mov  x22, x1              // x22 = first runtime_ns (x22 is set later to child_dom)
+    mov  x16, #0x17
+    mov  x0, x21
+    mov  x1, #1               // SchedQuery::Class
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    cbnz x1, .Lfail
+    mov  x16, #0x17
+    mov  x0, x21
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    cbz  x1, .Lfail
+    cmp  x1, x22
+    b.lo .Lfail
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
     mov  x16, #0x18
     mov  x0, #1

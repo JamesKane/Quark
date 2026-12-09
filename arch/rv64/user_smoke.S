@@ -37,6 +37,42 @@ rv64_user_smoke_start:
     bnez a0, .Lfail_step1
     beqz a1, .Lfail_step1
 
+    // SchedInfo (0x17) on root_sched: Time -> (CPU ns, throttles = 0, bound threads >= 1),
+    // Class -> (0 = Fixed, priority, 0); a second Time read is non-zero and monotonic.
+    li   a7, 0x51000017
+    mv   a0, s2
+    li   a1, 0                // SchedQuery::Time
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    bnez a2, .Lfail_step1
+    beqz a3, .Lfail_step1
+    mv   s3, a1               // s3 = first runtime_ns (s3 is set later to child_dom)
+    li   a7, 0x51000017
+    mv   a0, s2
+    li   a1, 1                // SchedQuery::Class
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    bnez a1, .Lfail_step1
+    li   a7, 0x51000017
+    mv   a0, s2
+    li   a1, 0
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    beqz a1, .Lfail_step1
+    bltu a1, s3, .Lfail_step1
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
     li   a7, 0x51000018
     li   a0, 1

@@ -45,7 +45,7 @@ A handler emulates the foreign call with `FAULT_RESOLVE(EmulateReturn)`, which w
 
 ## 2. Syscall Boundary & Batched Calls (`quark.abi`, `src/abi/`)
 
-`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 65 syscalls (`0x00`–`0x40`) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles 64 of the 65; `sched_info` is decoded but has no handler yet and returns `UNSUPPORTED`.
+`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 65 syscalls (`0x00`–`0x40`) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles all 65.
 - **Capability ops (`0x00`–`0x05`):** `cap_close`*, `cap_destroy`, `cap_attenuate`, `cap_copy`*, `cap_transfer`*, `cap_info`.
 - **Domains (`0x06`–`0x09`, `0x3B`):** `domain_create`, `domain_kill`, `domain_set_policy`, `domain_info`, `domain_root_region`.
 - **Threads & Faults (`0x0A`–`0x13`, `0x3A`):** `thread_create`, `thread_start`, `thread_exit`, `thread_yield`, `thread_suspend`, `thread_read_state`, `thread_write_state`, `thread_set_tls`, `fault_bind`, `fault_resolve`, `thread_interrupt`.

@@ -647,6 +647,90 @@ QTEST(bad_handle_kill_ignores_revoked_and_return_error_survives) {
 }
 
 // ---------------------------------------------------------------------------
+// 4d. SCHED_INFO with original Quark ABI v1 semantics, backed by per-entry CPU-time accounting
+// ---------------------------------------------------------------------------
+QTEST(sched_info_time_class_feedback_and_charge_chain) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  constexpr u64 kTime = 0, kClass = 1, kFeedback = 2;
+
+  // Root thread runs 1000 ns: charged to the root SchedContext at the next entry.
+  hw.advance_time(1000u);
+  auto root_t = invoke_syscall(k, hw, syscall::kSchedInfo, {h.root_sched.raw(), kTime, 0, 0, 0, 0});
+  QREQUIRE(root_t.has_value() && root_t->comp.status == Status::Ok);
+  QEXPECT(root_t->comp.r0 == 1000u);
+  QEXPECT(root_t->comp.r1 == 0u);  // throttles: budgets not enforced
+  QEXPECT(root_t->comp.r2 == 1u);  // the root thread is bound
+
+  // P: child of root, NOT charging root. C: child of P, charging P (flags: 0x1 charge, 0x2 unlimited).
+  auto p = invoke_syscall(k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(p.has_value() && p->comp.status == Status::Ok);
+  auto c = invoke_syscall(k, hw, syscall::kSchedCreate, {p->comp.r0, 0u, 0u, 0x3u, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {c->comp.r0, 0u, 70u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tc->comp.r0, c->comp.r0, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(k.current_thread(CpuId::boot()) != h.root_thread);  // worker (prio 70) runs
+
+  // Worker runs 5000 ns, then queries: charged to C and, through charge_parent, to P only.
+  hw.advance_time(5000u);
+  auto ct = invoke_syscall(k, hw, syscall::kSchedInfo, {c->comp.r0, kTime, 0, 0, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  QEXPECT(ct->comp.r0 == 5000u);
+  QEXPECT(ct->comp.r2 == 1u);
+  auto pt = invoke_syscall(k, hw, syscall::kSchedInfo, {p->comp.r0, kTime, 0, 0, 0, 0});
+  QREQUIRE(pt.has_value() && pt->comp.status == Status::Ok);
+  QEXPECT(pt->comp.r0 == 5000u);
+  QEXPECT(pt->comp.r2 == 0u);  // no thread bound directly to P
+  auto rt = invoke_syscall(k, hw, syscall::kSchedInfo, {h.root_sched.raw(), kTime, 0, 0, 0, 0});
+  QREQUIRE(rt.has_value());
+  QEXPECT(rt->comp.r0 == 1000u);  // P does not charge root: root unchanged
+
+  // Class: Fixed -> (0, priority, 0). Feedback: none bindable yet -> zeros.
+  auto cc = invoke_syscall(k, hw, syscall::kSchedInfo, {c->comp.r0, kClass, 0, 0, 0, 0});
+  QREQUIRE(cc.has_value() && cc->comp.status == Status::Ok);
+  QEXPECT(cc->comp.r0 == 0u && cc->comp.r1 == 70u && cc->comp.r2 == 0u);
+  auto cf = invoke_syscall(k, hw, syscall::kSchedInfo, {c->comp.r0, kFeedback, 0, 0, 0, 0});
+  QREQUIRE(cf.has_value() && cf->comp.status == Status::Ok);
+  QEXPECT(cf->comp.r0 == 0u && cf->comp.r1 == 0u && cf->comp.r2 == 0u);
+
+  // Requires SchedRight::Info; unknown query is Invalid.
+  const u16 no_info = static_cast<u16>(0x003Fu & ~static_cast<u16>(SchedRight::Info));
+  auto weak = dup_attenuated(k, hw, root_dom, c->comp.r0, no_info);
+  QREQUIRE(weak.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kSchedInfo, {*weak, kTime, 0, 0, 0, 0})->comp.status ==
+          Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kSchedInfo, {c->comp.r0, 3u, 0, 0, 0, 0})->comp.status ==
+          Status::Invalid);
+
+  // Destroying P severs C's charge link: a SchedContext reusing P's slot is never charged.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapDestroy, {p->comp.r0, 0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  auto p2 = invoke_syscall(k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(p2.has_value() && p2->comp.status == Status::Ok);
+  hw.advance_time(700u);  // worker still running on C
+  auto c2 = invoke_syscall(k, hw, syscall::kSchedInfo, {c->comp.r0, kTime, 0, 0, 0, 0});
+  QREQUIRE(c2.has_value());
+  QEXPECT(c2->comp.r0 == 5700u);
+  auto p2t = invoke_syscall(k, hw, syscall::kSchedInfo, {p2->comp.r0, kTime, 0, 0, 0, 0});
+  QREQUIRE(p2t.has_value() && p2t->comp.status == Status::Ok);
+  QEXPECT(p2t->comp.r0 == 0u);
+}
+
+// ---------------------------------------------------------------------------
 // 5. Rights matrix for Slice 5 syscalls
 // ---------------------------------------------------------------------------
 QTEST(lifecycle_rights_matrix) {
