@@ -486,67 +486,8 @@ class KernelLifecycleBase : protected KernelHwBase {
         --budget;
       }
     }
-    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ln = arenas_.loans.get_idx(idx); ln != nullptr && ln->owner.idx == dom_idx) {
-        detach_dma_loan(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.traps.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<TrapTag>::from_raw(static_cast<u32>(i));
-      if (const auto* tr = arenas_.traps.get_idx(idx); tr != nullptr && tr->owner.idx == dom_idx) {
-        destroy_trap(idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sr = arenas_.streams.get_idx(idx);
-          sr != nullptr && !sr->revoked && sr->owner.idx == dom_idx) {
-        destroy_stream(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.lines.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
-      if (const auto* lr = arenas_.lines.get_idx(idx); lr != nullptr && lr->owner.idx == dom_idx) {
-        destroy_line(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.windows.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<WindowTag>::from_raw(static_cast<u32>(i));
-      if (const auto* wr = arenas_.windows.get_idx(idx); wr != nullptr && wr->owner.idx == dom_idx) {
-        destroy_window(hw, idx);
-        --budget;
-      }
-    }
-    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
-      if (budget == 0) return;
-      auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
-      // A dying owner's leases end at once with no manager to finish them (LX6 is pending:
-      // Swift ends them only through handle closes).
-      if (const auto* lr = arenas_.leases.get_idx(idx);
-          lr != nullptr && lr->owner.idx == dom_idx && lr->parent.has_value()) {
-        const bool live = lr->state == LeaseState::Minted || lr->state == LeaseState::Held ||
-                          lr->state == LeaseState::Quiescing;
-        if (lr->state == LeaseState::Clear) {
-          finish_lease_ended(hw, idx);
-        } else if (live) {
-          begin_lease_end(hw, idx, qstd::nullopt, EndAck::Auto);
-        } else if (auto* lm = arenas_.leases.get_idx_mut(idx); lm && lm->state == LeaseState::Severing) {
-          lm->ack = EndAck::Auto;
-        }
-        if (arenas_.leases.get_idx(idx)) try_release_lease(hw, idx);
-        if (live) --budget;
-      }
-    }
+    // A lease's objects (windows, lines, streams, traps, parts, loans) and the leases this
+    // domain minted are not torn down by owner: they go with their handles or their lease (Swift).
 
     // 4. Unmap address space & release root region
     if (auto* d = arenas_.domains.get_idx_mut(dom_idx); d && d->root_region) {

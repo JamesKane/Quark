@@ -1017,28 +1017,11 @@ class KernelStateBase {
   void try_reap_dead_domain(SlotIdx<DomainTag> dom_idx) noexcept {
     const auto* d = arenas_.domains.get_idx(dom_idx);
     if (d == nullptr || d->phase != DomainPhase::Dead || d->children > 0) return;
-    // Don't reap while another domain still holds a live MemoryRecord, LeaseRecord, or LoanRecord owned by this domain
+    // Don't reap while another domain still holds a live MemoryRecord owned by this domain.
+    // Leases, streams and loans do not hold the domain (Swift): their owner ids go stale.
     for (usize i = 0; i < arenas_.memories.high_water(); ++i) {
       auto idx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(i));
       if (const auto* m = arenas_.memories.get_idx(idx); m != nullptr && m->owner == dom_idx) {
-        return;
-      }
-    }
-    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
-      auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
-      if (const auto* lr = arenas_.leases.get_idx(idx); lr != nullptr && lr->owner.idx == dom_idx) {
-        return;
-      }
-    }
-    for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
-      auto idx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
-      if (const auto* ln = arenas_.loans.get_idx(idx); ln != nullptr && ln->owner.idx == dom_idx) {
-        return;
-      }
-    }
-    for (usize i = 0; i < arenas_.streams.high_water(); ++i) {
-      auto idx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(i));
-      if (const auto* sr = arenas_.streams.get_idx(idx); sr != nullptr && sr->owner.idx == dom_idx) {
         return;
       }
     }

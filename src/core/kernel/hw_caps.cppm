@@ -97,11 +97,9 @@ class KernelHwBase : protected KernelIpcBase {
     const auto* sr = arenas_.streams.get_idx(sidx);
     // Once a stream is revoked, all its handles are dead; free it as soon as loans drain.
     if (sr == nullptr || sr->dma_loans > 0 || !sr->revoked) return;
-    const SlotIdx<DomainTag> owner = sr->owner.idx;
     const SlotIdx<LeaseTag> lease = sr->lease;
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
-    try_reap_dead_domain(owner);
   }
 
   template <HwDevice H>
@@ -122,12 +120,14 @@ class KernelHwBase : protected KernelIpcBase {
     if (auto* m = arenas_.memories.get_idx_mut(rec.memory); m && m->dma_loans > 0) {
       --m->dma_loans;
     }
-    refund_objects(rec.owner.idx, 1u);
+    // The charged domain may be gone: a domain is reaped without waiting for its loans (Swift),
+    // and the refund must not reach a domain that took its slot (C++ deviation: Swift refunds
+    // the slot).
+    if (arenas_.domains.names(rec.owner)) refund_objects(rec.owner.idx, 1u);
     release_memory_if_unreferenced(hw, rec.memory);
     if (arenas_.streams.names(rec.stream)) {
       release_stream_if_drained(hw, rec.stream.idx);
     }
-    try_reap_dead_domain(rec.owner.idx);
   }
 
   // Unmap a loan's IOVA pages and start an invalidation. Advancing `unmap_epoch` and dropping any
@@ -236,11 +236,10 @@ class KernelHwBase : protected KernelIpcBase {
         if (lr == nullptr || !lr->pending_sync) continue;
         if (lr->state == LoanState::Detaching) continue;  // the caller polls DMA_DETACH
         if (lr->state == LoanState::Quarantining) {
-          // Released by HW_OP(ReleaseQuarantine), unless nobody is left to release it.
+          // Released by HW_OP(ReleaseQuarantine) or the lease's sever, unless its stream is gone.
+          // The charged domain's death does not release it (Swift).
           const auto* st = arenas_.streams.named_mut(lr->stream);
-          const auto* owner_d = arenas_.domains.get_idx(lr->owner.idx);
-          const bool owner_dead = (owner_d == nullptr || owner_d->phase != DomainPhase::Alive);
-          if (st != nullptr && !st->revoked && !owner_dead) continue;
+          if (st != nullptr && !st->revoked) continue;
         }
         const SyncStatus ss = hw.sync_status(*lr->pending_sync);
         if (ss == SyncStatus::Done) {
@@ -253,7 +252,7 @@ class KernelHwBase : protected KernelIpcBase {
         }
       }
     }
-    // Retry failed IOMMU invalidations on revoked streams or dead-domain loans using a
+    // Retry failed IOMMU invalidations on revoked streams using a
     // rotating cursor & per-sweep stream budget (1 io_invalidate per stream; each stream
     // owns a dedicated device_ctx) so a permanently failing stream never starves others.
     if (failed_loans_ > 0 && arenas_.loans.high_water() > 0) {
@@ -271,9 +270,7 @@ class KernelHwBase : protected KernelIpcBase {
         if (lr == nullptr || !lr->sync_failed) continue;
         const auto* st = arenas_.streams.named_mut(lr->stream);
         if (st == nullptr) continue;
-        const auto* owner_d = arenas_.domains.get_idx(lr->owner.idx);
-        const bool owner_dead = (owner_d == nullptr || owner_d->phase != DomainPhase::Alive);
-        if (!st->revoked && !owner_dead) continue;
+        if (!st->revoked) continue;
 
         bool already_tried = false;
         for (usize t = 0; t < tried_count; ++t) {
@@ -375,7 +372,6 @@ class KernelHwBase : protected KernelIpcBase {
     if (sr == nullptr || sr->revoked || sr->severing) return;  // a severing stream belongs to its sever
     const auto sid = arenas_.streams.gen_id(sidx);
     if (!sid) return;
-    const SlotIdx<DomainTag> owner = sr->owner.idx;
     const SlotIdx<LeaseTag> lease = sr->lease;
     const SlotIdx<DeviceCtxTag> dctx = sr->device_ctx;
     notify_source_dead(hw, WaitSource{WaitSourceStream{*sid}});
@@ -400,7 +396,6 @@ class KernelHwBase : protected KernelIpcBase {
     }
     arenas_.streams.release(sidx);
     if (auto* l = arenas_.leases.get_idx_mut(lease); l && l->objects_used > 0) --l->objects_used;
-    try_reap_dead_domain(owner);
   }
 
   void destroy_trap(SlotIdx<TrapTag> tidx) noexcept {
@@ -732,7 +727,6 @@ class KernelHwBase : protected KernelIpcBase {
       const auto* l = arenas_.leases.get_idx(*cur);
       if (l == nullptr || l->state != LeaseState::Ended || l->total_handles > 0 || l->children > 0) return;
       const auto parent = l->parent;
-      const SlotIdx<DomainTag> owner = l->owner.idx;
       const auto claimed_part = l->claimed_part;
       if (auto lid = arenas_.leases.gen_id(*cur)) {
         notify_source_dead(hw, WaitSource{WaitSourceLease{*lid}});
@@ -747,7 +741,6 @@ class KernelHwBase : protected KernelIpcBase {
       if (parent) {
         if (auto* p = arenas_.leases.get_idx_mut(*parent); p && p->children > 0) --p->children;
       }
-      try_reap_dead_domain(owner);
       cur = parent;
     }
   }

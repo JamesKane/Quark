@@ -389,7 +389,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         // loans still charge the attaching domain.
         for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
           auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
-          if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->owner.idx == didx) {
+          if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->owner.idx == didx && arenas_.domains.names(ln->owner)) {
             ++actual_objects;
           }
         }
@@ -512,7 +512,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
       }
     }
-    // Verify no reclaimable Dead domain is left behind
+    // Verify no reclaimable Dead domain is left behind (only children and memories hold one)
     for (usize i = 0; i < arenas_.domains.high_water(); ++i) {
       auto didx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(i));
       const auto* d = arenas_.domains.get_idx(didx);
@@ -524,33 +524,6 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           if (const auto* m = arenas_.memories.get_idx(midx); m != nullptr && m->owner == didx) {
             has_held_res = true;
             break;
-          }
-        }
-        if (!has_held_res) {
-          for (usize j = 0; j < arenas_.leases.high_water(); ++j) {
-            auto lidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(j));
-            if (const auto* lr = arenas_.leases.get_idx(lidx); lr != nullptr && lr->owner.idx == didx) {
-              has_held_res = true;
-              break;
-            }
-          }
-        }
-        if (!has_held_res) {
-          for (usize j = 0; j < arenas_.loans.high_water(); ++j) {
-            auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(j));
-            if (const auto* ln = arenas_.loans.get_idx(lidx); ln != nullptr && ln->owner.idx == didx) {
-              has_held_res = true;
-              break;
-            }
-          }
-        }
-        if (!has_held_res) {
-          for (usize j = 0; j < arenas_.streams.high_water(); ++j) {
-            auto sidx = *SlotIdx<StreamTag>::from_raw(static_cast<u32>(j));
-            if (const auto* sr = arenas_.streams.get_idx(sidx); sr != nullptr && sr->owner.idx == didx) {
-              has_held_res = true;
-              break;
-            }
           }
         }
         if (!has_held_res) {
@@ -661,13 +634,11 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         if (actual != tr->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
       }
     }
-    // Verify LeaseRecord tree, generation-checked owner liveness, range containment & handle counts
+    // Verify LeaseRecord tree, range containment & handle counts. The owner may be gone: a
+    // domain is reaped without waiting for the leases it minted (Swift).
     for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
       auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
       if (const auto* lr = arenas_.leases.get_idx(idx)) {
-        if (!arenas_.domains.names(lr->owner)) {
-          return qstd::Unexpected{InvariantError::LeaseMalformed};
-        }
         if (lr->parent) {
           const auto* p = arenas_.leases.get_idx(*lr->parent);
           if (p == nullptr) return qstd::Unexpected{InvariantError::LeaseMalformed};
@@ -824,7 +795,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
     for (usize i = 0; i < arenas_.loans.high_water(); ++i) {
       auto lidx = *SlotIdx<LoanTag>::from_raw(static_cast<u32>(i));
       if (const auto* ln = arenas_.loans.get_idx(lidx)) {
-        if (!arenas_.memories.get_idx(ln->memory) || !arenas_.domains.names(ln->owner)) {
+        if (!arenas_.memories.get_idx(ln->memory)) {  // the charged domain may be gone
           return qstd::Unexpected{InvariantError::DmaLoanMismatch};
         }
         // The state agrees with the token and failure fields.

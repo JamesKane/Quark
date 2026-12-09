@@ -4408,4 +4408,164 @@ QTEST(an_ended_claim_does_not_refund_its_parent) {
   QEXPECT(extra == 8u);  // Swift: 10
 }
 
+// ---------------------------------------------------------------------------
+// LX6: a dying domain's lease objects go with their handles or their lease, and reaping does
+// not wait for them. Checked against the Swift kernel at a1f3ae4.
+// ---------------------------------------------------------------------------
+namespace {
+// Domain A (on cpu 1) holds a copy of the root's holder handle on a child lease, mints a stream
+// and attaches a loan charged to itself.
+struct Lx6Rig {
+  Booted b = smp2();
+  const CpuId c1{1};
+  u64 mgr{0}, hold{0}, a_h{0};
+  SlotIdx<DomainTag> a_dom = kRootDom;
+  bool ok{false};
+  explicit Lx6Rig(bool root_keeps_hold, bool a_mints_lease = false) {
+    if (!b.k) return;
+    map_scratch(b);
+    LeaseSpecWire sw{};
+    sw.rid_lo = 0x300u; sw.rid_hi = 0x30Fu;
+    sw.msi_budget = 8u; sw.object_quota = 10u;
+    sw.flags = LeaseSpecWire::kFlagHasRid;
+    put_in(b, kRootDom, kScratchVa, Span<const u8>(sw.to_bytes()));
+    mgr = b.sys(syscall::kLeaseMint, {b.h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0})->comp.r0;
+    hold = b.sys(syscall::kLeaseGrant, {mgr, 0x3FFu, 0, 0, 0, 0})->comp.r0;
+    const u16 hold_rights = static_cast<u16>(b.sys(syscall::kCapInfo, {hold, 0, 0, 0, 0, 0})->comp.r1);
+    auto ca = b.sys(syscall::kDomainCreate, {16u, 32u, 0u, 0, 0, 0});
+    a_h = ca->comp.r0;
+    const u64 base = b.cfg.user.base.raw;
+    auto th = b.sys(syscall::kThreadCreate, {a_h, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+    (void)b.sys(syscall::kThreadStart, {th->comp.r0, b.h.root_sched.raw(), 2u, 0, 0, 0});
+    if (!sim_entry(*b.k, b.hw, c1, EntryCrossCpu{}).holds<ExitRun>()) return;
+    a_dom = b.k->arenas().threads.get_idx(b.k->current_thread(c1)->idx)->domain.idx;
+    const u64 a_hold = km_copy(b, kRootDom, a_h, hold, hold_rights);
+    if (!root_keeps_hold) af_close(b, hold);
+    if (!b.hw.map_direct(a_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'2000ull}}, PageProt::ReadWrite,
+                         CoherenceClass::Cached)) return;
+    u64 use_hold = a_hold;
+    u16 rid = 0x301u;
+    if (a_mints_lease) {  // A's own child lease carries the stream
+      LeaseSpecWire sw2{};
+      sw2.rid_lo = 0x304u; sw2.rid_hi = 0x305u;
+      sw2.object_quota = 4u;
+      sw2.flags = LeaseSpecWire::kFlagHasRid;
+      put_in(b, a_dom, kScratchVa, Span<const u8>(sw2.to_bytes()));
+      auto am = sys_on(b, c1, syscall::kLeaseMint, {a_hold, kScratchVa, 0, 0, 0, 0});
+      if (!am || am->comp.status != Status::Ok) return;
+      auto ah = sys_on(b, c1, syscall::kLeaseGrant, {am->comp.r0, 0x3FFu, 0, 0, 0, 0});
+      if (!ah || ah->comp.status != Status::Ok) return;
+      use_hold = ah->comp.r0;
+      rid = 0x304u;
+    }
+    auto st = sys_on(b, c1, syscall::kHwMint, {use_hold, 3u, rid, 0, 0, 0});
+    auto mem = sys_on(b, c1, syscall::kMemCreate, {1u, u64(PageProt::ReadWrite), 0u, 0, 0, 0});
+    if (!st || !mem || st->comp.status != Status::Ok || mem->comp.status != Status::Ok) return;
+    auto ln = sys_on(b, c1, syscall::kDmaAttach, {st->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, 0});
+    ok = ln && ln->comp.status == Status::Ok;
+  }
+  void tick(u32 n) { for (u32 i = 0; i < n; ++i) (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{}); }
+  u32 loans() { return static_cast<u32>(b.k->arenas().loans.live_count()); }
+  const DomainRecord* dom(SlotIdx<DomainTag> d) { return b.k->arenas().domains.get_idx(d); }
+  u32 lease_phase() { return static_cast<u32>(b.sys(syscall::kLeaseQuery, {mgr, 0, 0, 0, 0, 0})->comp.r0); }
+};
+}  // namespace
+
+// Swift: A is freed at once though its loan is still quarantining; the lease (another holder
+// left) stays Held; the loan goes when the lease ends.
+QTEST(a_killed_lease_user_is_reaped_while_its_loan_still_drains) {
+  Lx6Rig r(true);
+  QREQUIRE(r.ok);
+  r.b.hw.pending_io_sync = true;
+  (void)r.b.sys(syscall::kDomainKill, {r.a_h, 0, 0, 0, 0, 0});
+  r.tick(60);
+  QEXPECT(r.b.k->check_invariants().has_value());
+  QEXPECT(r.dom(r.a_dom) == nullptr);
+  QEXPECT(r.loans() == 1u);
+  QEXPECT(r.lease_phase() == 2u);  // Held
+  r.b.hw.pending_io_sync = false;
+  r.tick(10);
+  // Swift: A's death does not release the quarantine; the lease's end does. C++ destroys the
+  // stream at its last handle close (CA6 remainder, awaiting decision), which frees the loan.
+  constexpr bool kStreamOutlivesLastClose = false;
+  if constexpr (kStreamOutlivesLastClose) QEXPECT(r.loans() == 1u);
+  QEXPECT(status_of(r.b.sys(syscall::kLeaseEnd, {r.mgr, 0, 0, 0, 0, 0})) == Status::Ok);
+  r.tick(20);
+  QEXPECT(r.b.k->check_invariants().has_value());
+  QEXPECT(r.loans() == 0u);
+  QEXPECT(r.lease_phase() == 5u);  // Clear: the manager acks
+}
+
+// Swift: the last holder's handle goes with A, ending the lease with the kernel's ack; with the
+// sync done the kill's own entry frees everything.
+QTEST(a_killed_last_holder_ends_the_lease) {
+  Lx6Rig r(false);
+  QREQUIRE(r.ok);
+  (void)r.b.sys(syscall::kDomainKill, {r.a_h, 0, 0, 0, 0, 0});
+  r.tick(60);
+  QEXPECT(r.b.k->check_invariants().has_value());
+  QEXPECT(r.dom(r.a_dom) == nullptr);
+  QEXPECT(r.loans() == 0u);
+  QEXPECT(r.lease_phase() == 6u);
+}
+
+// Swift: a failed sync stalls the lease's sever for good, with A already freed.
+QTEST(a_killed_holders_lease_stalls_on_a_failed_sync) {
+  Lx6Rig r(false);
+  QREQUIRE(r.ok);
+  r.b.hw.fail_io_sync = true;
+  (void)r.b.sys(syscall::kDomainKill, {r.a_h, 0, 0, 0, 0, 0});
+  r.tick(60);
+  QEXPECT(r.b.k->check_invariants().has_value());
+  QEXPECT(r.dom(r.a_dom) == nullptr);
+  QEXPECT(r.loans() == 1u);
+  QEXPECT(r.lease_phase() == 0x104u);
+}
+
+// Swift: a lease A minted, stalled after A's handles closed, does not hold A: A is freed and the
+// lease keeps its stale owner.
+QTEST(a_killed_domains_stalled_lease_does_not_hold_it) {
+  Lx6Rig r(true, true);
+  QREQUIRE(r.ok);
+  r.b.hw.fail_io_sync = true;
+  (void)r.b.sys(syscall::kDomainKill, {r.a_h, 0, 0, 0, 0, 0});
+  r.tick(60);
+  QEXPECT(r.b.k->check_invariants().has_value());
+  QEXPECT(r.dom(r.a_dom) == nullptr);
+  u32 stalled_of_a = 0;
+  for (u32 i = 0; i < r.b.k->arenas().leases.capacity(); ++i) {
+    const auto* l = r.b.k->arenas().leases.get_idx(*SlotIdx<LeaseTag>::from_raw(i));
+    if (l && l->owner.idx == r.a_dom && l->step == SeverStep::HardwareStalled) ++stalled_of_a;
+  }
+  QEXPECT(stalled_of_a == 1u);
+  QEXPECT(r.loans() == 1u);
+  QEXPECT(r.lease_phase() == 2u);  // the root's lease, still held by the root
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): a loan outliving its charged domain must
+// not refund the domain that reuses its slot. In Swift the new domain's count drops from 3 to 2
+// while it holds 3 objects.
+QTEST(a_dead_domains_loan_does_not_refund_its_slots_next_domain) {
+  Lx6Rig r(true);
+  QREQUIRE(r.ok);
+  r.b.hw.pending_io_sync = true;
+  (void)r.b.sys(syscall::kDomainKill, {r.a_h, 0, 0, 0, 0, 0});
+  r.tick(60);
+  QREQUIRE(r.dom(r.a_dom) == nullptr);
+  auto cc = r.b.sys(syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(cc.has_value() && cc->comp.status == Status::Ok);
+  QREQUIRE(r.dom(r.a_dom) != nullptr);  // C took A's slot
+  const u64 base = r.b.cfg.user.base.raw;
+  QREQUIRE(status_of(r.b.sys(syscall::kThreadCreate, {cc->comp.r0, base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0})) ==
+           Status::Ok);
+  const u32 used = r.dom(r.a_dom)->budget.objects.used().raw;
+  QEXPECT(r.b.k->check_invariants().has_value());
+  r.b.hw.pending_io_sync = false;
+  (void)r.b.sys(syscall::kLeaseEnd, {r.mgr, 0, 0, 0, 0, 0});
+  r.tick(20);
+  QEXPECT(r.loans() == 0u);
+  QEXPECT(r.dom(r.a_dom)->budget.objects.used().raw == used);
+  QEXPECT(r.b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")
