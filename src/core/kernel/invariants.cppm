@@ -51,8 +51,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       for (u64 p = 0; p < pages; ++p) {
         Translation t{region->owner.idx, Va{m->va_range.base.raw + p * gran}, qstd::nullopt, m->prot, false};
         if (const auto* ram = m->backing.get_if<MapBackingMemory>()) {
-          if (auto f = mem_get_frame(ram->memory, ram->page_offset.raw + static_cast<u32>(p))) {
-            t.frame = arenas_.frames.phys_of(*f);
+          if (auto e = mem_get_entry(ram->memory, ram->page_offset.raw + static_cast<u32>(p)); e && e->frame) {
+            t.frame = arenas_.frames.phys_of(*e->frame);
+            // A CoW page is read-only in hardware until its first write breaks the share.
+            if (e->cow && t.prot == PageProt::ReadWrite) t.prot = PageProt::ReadOnly;
           }
         } else if (const auto* win = m->backing.get_if<MapBackingWindow>()) {
           t.device = true;
@@ -849,6 +851,49 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
       }
       if (actual_frame_loans != fa->dma_loans) {
         return qstd::Unexpected{InvariantError::FrameLoanMismatch};
+      }
+    }
+    // Copy-on-write: a frame's sharers are the page entries naming it, and an entry of a frame
+    // with more than one sharer is CoW.
+    {
+      const usize nframes = arenas_.frames.capacity();
+      for (usize f = 0; f < nframes; ++f) {
+        auto fidx = *SlotIdx<FrameTag>::from_raw(static_cast<u32>(f));
+        auto view = arenas_.frames.get(fidx);
+        if (!view) continue;
+        const auto* fa = view->get_if<FrameAllocated>();
+        if (fa == nullptr) continue;
+        u32 refs = 0;
+        bool all_cow = true;
+        for (usize m = 0; m < arenas_.memories.high_water(); ++m) {
+          auto midx = *SlotIdx<MemoryTag>::from_raw(static_cast<u32>(m));
+          const auto* mem = arenas_.memories.get_idx(midx);
+          if (mem == nullptr) continue;
+          for (u32 p = 0; p < mem->page_count.raw(); ++p) {
+            auto e = mem_get_entry(midx, p);
+            if (e && e->frame == fidx) {
+              ++refs;
+              all_cow = all_cow && e->cow;
+            }
+          }
+        }
+        if (refs != fa->sharers || (refs > 1u && !all_cow)) {
+          return qstd::Unexpected{InvariantError::FrameTableMalformed};
+        }
+        // Its map count is the memory-mapping pages that resolve to it.
+        u32 maps = 0;
+        const u64 gran = granule_bytes(config_.granule);
+        for (usize mi = 0; mi < arenas_.mappings.high_water(); ++mi) {
+          const auto* mr = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(static_cast<u32>(mi)));
+          if (mr == nullptr) continue;
+          const auto* mb = mr->backing.template get_if<MapBackingMemory>();
+          if (mb == nullptr) continue;
+          const u32 n = static_cast<u32>(mr->va_range.len() / gran);
+          for (u32 p = 0; p < n; ++p) {
+            if (mem_get_frame(mb->memory, mb->page_offset.raw + p) == fidx) ++maps;
+          }
+        }
+        if (maps != fa->map_refs) return qstd::Unexpected{InvariantError::FrameTableMalformed};
       }
     }
     return check_thread_sched_invariants();

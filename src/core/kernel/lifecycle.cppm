@@ -718,6 +718,12 @@ class KernelLifecycleBase : protected KernelHwBase {
 
   template <HwDevice H>
   void handle_thread_fault(H& hw, CpuId cpu, GenId<ThreadTag> tid, FaultInfo info) noexcept {
+    // A write to a CoW page breaks the share and resumes the thread (Swift).
+    if (info.fault_class == FaultClass::MemoryAccess && (info.access & 2u) != 0u) {
+      if (const auto* t = arenas_.threads.get_idx(tid.idx); t != nullptr && arenas_.threads.names(tid)) {
+        if (try_handle_cow_write_fault(hw, t->domain.idx, info.address)) return;
+      }
+    }
     current_[cpu.index()].reset();
     deliver_fault_stage(hw, tid, info, FaultStage::Thread);
   }

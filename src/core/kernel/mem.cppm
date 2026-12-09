@@ -43,6 +43,83 @@ class KernelMemBase : protected KernelStateBase {
     return c->entries[offset];
   }
 
+  PageEntry* mem_entry_mut(SlotIdx<MemoryTag> mem_idx, u32 page) noexcept {
+    const auto* m = arenas_.memories.get_idx(mem_idx);
+    if (m == nullptr || page >= m->page_count.raw()) return nullptr;
+    auto cur = m->pages_head;
+    for (u32 n = page / static_cast<u32>(kPageChunkEntries); n > 0 && cur; --n) {
+      const auto* c = arenas_.page_chunks.get_idx(*cur);
+      if (c == nullptr) return nullptr;
+      cur = c->next;
+    }
+    if (!cur) return nullptr;
+    auto* c = arenas_.page_chunks.get_idx_mut(*cur);
+    return c == nullptr ? nullptr : &c->entries[page % static_cast<u32>(kPageChunkEntries)];
+  }
+
+  // Swift `tryHandleCowWriteFault` / `DMA_ATTACH`'s break: a CoW page gets a private copy (no
+  // charge: the clone paid for every page). C++ deviation: every mapping of the page is re-pointed
+  // at the copy (Swift re-points only the faulting VA, leaving other PTEs on the old frame, which
+  // its own hardware-agreement check flags). False if the page is not CoW or no frame is free.
+  template <HwDevice H>
+  bool break_cow_page(H& hw, SlotIdx<MemoryTag> mem_idx, u32 page) noexcept {
+    auto* entry = mem_entry_mut(mem_idx, page);
+    if (entry == nullptr || !entry->cow || !entry->frame) return false;
+    const auto* mem = arenas_.memories.get_idx(mem_idx);
+    if (mem == nullptr) return false;
+    const CoherenceClass coh = mem->coherence;
+    const SlotIdx<FrameTag> old_frame = *entry->frame;
+    auto new_frame = arenas_.frames.alloc();
+    if (!new_frame) return false;
+    hw.copy(arenas_.frames.phys_of(old_frame), arenas_.frames.phys_of(*new_frame));
+    *entry = PageEntry{*new_frame, false};
+
+    const u64 gran = granule_bytes(config_.granule);
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
+      const auto* mr = arenas_.mappings.get_idx(midx);
+      if (mr == nullptr) continue;
+      const auto* mb = mr->backing.template get_if<MapBackingMemory>();
+      if (mb == nullptr || mb->memory != mem_idx) continue;
+      const u32 n = static_cast<u32>(mr->va_range.len() / gran);
+      if (page < mb->page_offset.raw || page >= mb->page_offset.raw + n) continue;
+      const auto* reg = arenas_.regions.get_idx(mr->region);
+      if (reg == nullptr) continue;
+      const SlotIdx<DomainTag> space = reg->owner.idx;
+      const Va va{mr->va_range.base.raw + static_cast<u64>(page - mb->page_offset.raw) * gran};
+      if (mr->prot != PageProt::None) {
+        hw.unmap(space, va);
+        (void)hw.map(space, va, arenas_.frames.phys_of(*new_frame), mr->prot, coh);
+      }
+      const FlushEpoch ep = hw.flush(space);
+      note_frame_flush(hw, old_frame, ep);
+      arenas_.frames.dec_map_ref(old_frame, flush_done_fn(hw));
+      (void)arenas_.frames.inc_map_ref(*new_frame);
+    }
+    arenas_.frames.dec_sharer(old_frame, flush_done_fn(hw));
+    return true;
+  }
+
+  // Swift `handleThreadFault`'s CoW check: a write to a read-write memory mapping of a CoW page.
+  template <HwDevice H>
+  bool try_handle_cow_write_fault(H& hw, SlotIdx<DomainTag> dom_idx, u64 addr) noexcept {
+    const u64 gran = granule_bytes(config_.granule);
+    const u64 page_va = addr & ~(gran - 1u);
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
+      const auto* mr = arenas_.mappings.get_idx(midx);
+      if (mr == nullptr) continue;
+      const auto* reg = arenas_.regions.get_idx(mr->region);
+      if (reg == nullptr || reg->owner.idx != dom_idx) continue;
+      if (page_va < mr->va_range.base.raw || page_va >= mr->va_range.base.raw + mr->va_range.len()) continue;
+      const auto* mb = mr->backing.template get_if<MapBackingMemory>();
+      if (mb == nullptr || mr->prot != PageProt::ReadWrite) continue;
+      const u32 page = mb->page_offset.raw + static_cast<u32>((page_va - mr->va_range.base.raw) / gran);
+      return break_cow_page(hw, mb->memory, page);
+    }
+    return false;
+  }
+
   template <HwDevice H>
   void release_memory_if_unreferenced(
       const H& hw, SlotIdx<MemoryTag> mem_idx) noexcept {
@@ -201,6 +278,12 @@ class KernelMemBase : protected KernelStateBase {
       qstd::Optional<HandleId> target) noexcept {
     auto resolved = resolve_memory(dom.idx, src_h, MemoryRights(MemoryRight::Clone));
     if (!resolved) return qstd::Unexpected{resolved.error()};
+    GenId<DomainTag> owner_dom = dom;
+    if (target) {
+      auto td = resolve_domain(dom.idx, *target, DomainRights(DomainRight::Install));
+      if (!td) return qstd::Unexpected{td.error()};
+      owner_dom = td->id;
+    }
     auto src_mem_res = arenas_.memories.get(resolved->id);
     if (!src_mem_res) return qstd::Unexpected{SyscallError{CapError::Revoked}};
     const MemoryRecord src = **src_mem_res;
@@ -217,28 +300,124 @@ class KernelMemBase : protected KernelStateBase {
       }
     }
 
-    auto dst_h = sys_mem_create(hw, dom, src.page_count, out_prot, src.coherence, target);
-    if (!dst_h) return qstd::Unexpected{dst_h.error()};
-    auto dst_cap = cap_lookup(dom.idx, *dst_h);
-    if (!dst_cap || !dst_cap->template holds<MemoryCap>()) {
-      return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    // Swift `sysMemCloneCow`: frames and the object are charged for every page up front; pages
+    // are shared copy-on-write, except loaned pages and exec mints, which are copied.
+    const bool minting_exec = out_prot == PageProt::ReadExec && src.max_prot != PageProt::ReadExec;
+    if (!minting_exec && !page_prot_permitted_by(out_prot, src.max_prot)) {
+      return qstd::Unexpected{SyscallError{ValidationError::WxViolation}};
     }
-    const auto dst_mid = dst_cap->template get<MemoryCap>().id;
-
-    // Copy contents frame-by-frame and sync icache for ReadExec
-    for (u32 p = 0; p < src.page_count.raw(); ++p) {
-      auto sf = mem_get_frame(resolved->id.idx, p);
-      auto df = mem_get_frame(dst_mid.idx, p);
-      if (sf && df) {
-        const PhysFrame spf = arenas_.frames.phys_of(*sf);
-        const PhysFrame dpf = arenas_.frames.phys_of(*df);
-        hw.copy(spf, dpf);
-        if (out_prot == PageProt::ReadExec) {
-          hw.sync_instructions(dpf);
+    const u32 npages = src.page_count.raw();
+    if (auto f = charge_frames(owner_dom.idx, npages); !f) return qstd::Unexpected{f.error()};
+    if (auto c = charge_objects(owner_dom.idx, 1u); !c) {
+      refund_frames(owner_dom.idx, npages);
+      return qstd::Unexpected{c.error()};
+    }
+    // Empty page chunks, then the record.
+    qstd::Optional<SlotIdx<PageChunkTag>> head{};
+    qstd::Optional<SlotIdx<PageChunkTag>> tail{};
+    auto free_chunks = [&]() noexcept {
+      auto cur = head;
+      while (cur) {
+        const SlotIdx<PageChunkTag> cid = *cur;
+        qstd::Optional<SlotIdx<PageChunkTag>> next{};
+        if (const auto* chunk = arenas_.page_chunks.get_idx(cid)) {
+          next = chunk->next;
+          for (usize k = 0; k < kPageChunkEntries; ++k) {
+            if (chunk->entries[k].frame) arenas_.frames.dec_sharer(*chunk->entries[k].frame, flush_done_fn(hw));
+          }
         }
+        arenas_.page_chunks.release(cid);
+        cur = next;
+      }
+    };
+    auto fail = [&](SyscallError e) noexcept -> qstd::Expected<HandleId, SyscallError> {
+      refund_frames(owner_dom.idx, npages);
+      refund_objects(owner_dom.idx, 1u);
+      return qstd::Unexpected{e};
+    };
+    const u32 nchunks = (npages + static_cast<u32>(kPageChunkEntries) - 1u) / static_cast<u32>(kPageChunkEntries);
+    for (u32 ci = 0; ci < nchunks; ++ci) {
+      auto cid = arenas_.page_chunks.alloc(PageChunkRecord{});
+      if (!cid) { free_chunks(); return fail(SyscallError{cid.error()}); }
+      if (tail) {
+        if (auto* t = arenas_.page_chunks.get_idx_mut(*tail)) t->next = cid->idx;
+      } else {
+        head = cid->idx;
+      }
+      tail = cid->idx;
+    }
+    auto dst = arenas_.memories.alloc(MemoryRecord{
+        .owner = owner_dom.idx,
+        .page_count = src.page_count,
+        .max_prot = out_prot,
+        .coherence = src.coherence,
+        .pages_head = head,
+        .handle_refs = 0,
+        .map_refs = 0,
+        .dma_loans = 0,
+    });
+    if (!dst) { free_chunks(); return fail(SyscallError{dst.error()}); }
+    auto undo = [&]() noexcept -> qstd::Expected<HandleId, SyscallError> {
+      free_chunks();
+      arenas_.memories.release(dst->idx);
+      return fail(SyscallError{ResourceError::ArenaExhausted});
+    };
+    const SlotIdx<MemoryTag> src_idx = resolved->id.idx;
+    for (u32 p = 0; p < npages; ++p) {
+      auto* se = mem_entry_mut(src_idx, p);
+      auto* de = mem_entry_mut(dst->idx, p);
+      if (se == nullptr || de == nullptr || !se->frame) {
+        if (minting_exec) return undo();
+        continue;
+      }
+      const SlotIdx<FrameTag> sf = *se->frame;
+      bool loaned = false;
+      if (auto view = arenas_.frames.get(sf)) {
+        if (const auto* fa = view->template get_if<FrameAllocated>()) loaned = fa->dma_loans > 0;
+      }
+      if (minting_exec || loaned) {
+        auto df = arenas_.frames.alloc();
+        if (!df) return undo();
+        hw.copy(arenas_.frames.phys_of(sf), arenas_.frames.phys_of(*df));
+        if (minting_exec) hw.sync_instructions(arenas_.frames.phys_of(*df));
+        *de = PageEntry{*df, false};
+        continue;
+      }
+      if (!arenas_.frames.inc_sharer(sf)) return undo();
+      se->cow = true;
+      *de = PageEntry{sf, true};
+    }
+    if (!minting_exec) {
+      // Write-protect the source's read-write mappings and flush. C++ deviation: only its CoW
+      // pages (Swift protects every page, leaving a loaned page read-only and not CoW, so a
+      // write to it faults for good).
+      const u64 gran = granule_bytes(config_.granule);
+      for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+        auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
+        const auto* mr = arenas_.mappings.get_idx(midx);
+        if (mr == nullptr || mr->prot != PageProt::ReadWrite) continue;
+        const auto* mb = mr->backing.template get_if<MapBackingMemory>();
+        if (mb == nullptr || mb->memory != src_idx) continue;
+        const auto* reg = arenas_.regions.get_idx(mr->region);
+        if (reg == nullptr) continue;
+        const SlotIdx<DomainTag> space = reg->owner.idx;
+        const u32 n = static_cast<u32>(mr->va_range.len() / gran);
+        for (u32 k = 0; k < n; ++k) {
+          auto e = mem_get_entry(src_idx, mb->page_offset.raw + k);
+          if (!e || !e->cow) continue;
+          hw.protect(space, Va{mr->va_range.base.raw + static_cast<u64>(k) * gran}, PageProt::ReadOnly);
+        }
+        (void)hw.flush(space);
       }
     }
-    return *dst_h;
+    auto h = cap_insert(dom.idx, MemoryCap{*dst, memory_rights_for(out_prot)});
+    if (!h) {
+      // Drops the clone's shares; the source keeps its pages marked CoW (a later write breaks
+      // them as the sole sharer), as in Swift.
+      release_memory_if_unreferenced(hw, dst->idx);
+      return qstd::Unexpected{h.error()};
+    }
+    return *h;
   }
 
   template <HwDevice H>

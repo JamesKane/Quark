@@ -1615,6 +1615,15 @@ class KernelHwBase : protected KernelIpcBase {
                   err(ValidationError::Conflict); return;
                 }
               }
+              // Break CoW on the attached pages before pinning (Swift). Not undone if a later check
+              // fails. C++ deviation: the break re-points the user mappings too, so the CPU and the
+              // device see the same frame.
+              for (u32 i = 0; i < r.pages.raw(); ++i) {
+                auto e = mem_get_entry(mres->id.idx, r.page.raw + i);
+                if (e && e->cow && !break_cow_page(hw, mres->id.idx, r.page.raw + i)) {
+                  err(ResourceError::ArenaExhausted); return;
+                }
+              }
               // Every page must have a frame before anything is charged or pinned (Swift).
               for (u32 i = 0; i < r.pages.raw(); ++i) {
                 if (!mem_get_frame(mres->id.idx, r.page.raw + i)) {

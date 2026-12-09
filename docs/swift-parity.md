@@ -22,7 +22,7 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | done |
 | SMP | Sched | Per-CPU kick flags, `kick_others` on every entry, kick on kill; `THREAD_SUSPEND` of a thread running elsewhere blocks the caller until stopped (`settleSuspendWaiters`) | M | done |
 | RQ | Sched | Run-queue arrival: yield `max(arrival, now) + 1`, preempt `now`, wake `max(arrival, now)`, resume and fault resolution keep `arrival` (`ThreadOps.swift:218-233, 1109-1134, 1205-1224`) | S | done |
-| D | Memory | Real copy-on-write: frame sharing, CoW write-fault break, loaned pages copied, source write-protect + flush, `DMA_ATTACH` breaks CoW | L | todo |
+| D | Memory | Real copy-on-write: frame sharing, CoW write-fault break, loaned pages copied, source write-protect + flush, `DMA_ATTACH` breaks CoW | L | done: `a_cow_clone_shares_frames_until_a_write_fault_copies_one`, `a_cow_write_fault_with_no_free_frame_is_delivered`, `memory_regions_wx_and_cow`, `dma_attach_detach_and_fail_closed_quarantine` (un-gated), SU3 (un-gated); three deviations below; sharer and map-count invariants added; mutation-checked |
 | E | Memory | K-bounded step machines (`startMemCloneOp`, `startMemBreakOp`, `startRegionInstallOp`): library API only, no syscall uses them in Swift | M | todo |
 | L1 | Hardware | Six-state lease lifecycle with ordered resumable sever steps and `hardwareStalled` fail-closed; timer-driven quiesce/sever | L | done: `begin_lease_end` / `advance_lease_sever` / `finish_lease_ended` / `on_lease_handle_closed` / `try_release_lease` port the Swift machine (32 steps per advance, timer-driven); `swift_parity::lease_tree_containment_and_ordered_sever` (end half), `lease_hardware_stalled_fail_closed`, `lease_end_release_and_done_follow_the_swift_phases`, `closing_the_last_lease_handles_ends_the_lease`, `a_parent_sever_waits_for_its_children`, `a_sever_waits_for_the_window_tlb_flush`, `a_stalled_sever_keeps_its_loans_pinned`; mutation-checked. Objects of one kind are severed in arena order (Swift: newest first), which only orders their `revoked` events |
 | L2 | Hardware | `LEASE_QUERY` / `STREAM_QUERY` result layouts | S | done: selector 0 `(phase, grace, quiescing in subtree)`, stalled `0x104`; selector 5 `(holders, managers, 0)` |
@@ -99,7 +99,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BudgetTests (4) | | done (`swift_parity`: four ports plus policy, retire, kill and rebind tests) |
 | CapDirectoryTests (1) | | done (`swift_parity`) |
 | HwAgreementTests (5) | | done (`swift_parity`) |
-| HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | partial: all six ported and passing (`lease_tree_containment_and_ordered_sever`, `lease_hardware_stalled_fail_closed` and four DMA tests); one assertion gated on D (real CoW) |
+| HwAndAddrTests (6) | `swift_parity::dma_*`, `quarantine_release_*`, `loaned_pages_*` | done: all six ported and passing (`lease_tree_containment_and_ordered_sever`, `lease_hardware_stalled_fail_closed` and four DMA tests) |
 | IoFaultsTests (3) | `swift_parity::io_fault_*` | done |
 | IpcValidationTests (4) | | done (`swift_parity`: all four, including `lease_handle_counts_survive_copy_transfer_and_attenuation`) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
@@ -115,7 +115,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |
 | TimeoutsTests (4) | | done (`swift_parity`) |
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |
-| VerticalSliceTests (5) | `vertical_slice_*` | partial (D) |
+| VerticalSliceTests (5) | `memory_regions_wx_and_cow`; `vertical_slice_*` are C++-native | partial: `memoryRegionsWxAndCow` ported; the other four still to port |
 
 ## Swift reference updates (d9189ad .. a1f3ae4)
 
@@ -127,7 +127,7 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 |---|---|---|---|
 | SU1 | AuditFix | `unmapRemovesEveryMappingInTheRangeNotJustSixteen` (RG1 now Swift behaviour) | done: `af_unmap_removes_every_mapping_in_the_range_not_just_sixteen` |
 | SU2 | AuditFix | `aNoneMappingBecomesAccessibleAfterProtect` (RG3: Swift still installs no PTE for None, but protect re-installs) | done: `af_a_none_mapping_becomes_accessible_after_protect` (REGION_MAP installs no PTE for `None`; protect unmaps and re-installs each page from its backing) |
-| SU3 | AuditFix | `protectingACowPageToReadWriteKeepsItReadOnlyInHardware` | partial: `af_protecting_a_cow_page_to_read_write_keeps_it_read_only_in_hardware`; map and protect install a CoW page read-only, but the assertion is gated on D (MEM_CLONE_COW copies eagerly, so no page is CoW yet) |
+| SU3 | AuditFix | `protectingACowPageToReadWriteKeepsItReadOnlyInHardware` | done: `af_protecting_a_cow_page_to_read_write_keeps_it_read_only_in_hardware` (un-gated with D) |
 | SU4 | AuditFix | `aBatchThatStopsOnALaterFaultStillFlushes` (BA6) | done: `af_a_batch_that_stops_on_a_later_fault_still_flushes` |
 | SU5 | AuditFix | `framesWaitForAnIncompleteShootdownBeforeReuse` (48aa339 `flushHeld` frames vs C++ draining frames) | done: `af_frames_wait_for_an_incomplete_shootdown_before_reuse` |
 | SU6 | AuditFix | `aRetiredSchedIsRefundedAndFreedWithItsLastChild` (A retire) | done: `af_a_retired_sched_is_refunded_and_freed_with_its_last_child` |
@@ -170,6 +170,9 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | CA6 (remainder): closing the last handle of a window, line, stream or trap destroys it | The object persists until its lease ends, `CAP_DESTROY` or owner teardown (c145a81 left these lease-owned objects alone) | Not yet justified by an escape test; Swift ends them with their lease's sever. Parts now follow Swift (they persist until their lease's sever). Awaiting your decision |
 | A claimed part's child lease is not charged to its parent, and nothing is refunded when it ends (`an_ended_claim_does_not_refund_its_parent`) | Charges nothing at `PART_CLAIM` but refunds `quota + 1` and the MSI budget at `Ended` | Swift bug: the parent forgets its parts' charges, so a quota-10 lease ends up holding 12 parts (checked against `a1f3ae4`) |
 | A loan that outlives its charged domain refunds nothing when it ends (`a_dead_domains_loan_does_not_refund_its_slots_next_domain`) | `unpinAndFreeLoan` refunds `loan.charged`, a bare slot index | Swift bug: the domain reusing the slot is under-counted (Swift `a1f3ae4`: `objectQuotaMismatch(domain: 1, used: 2, accounted: 3)` while it holds 3 objects) |
+| A CoW break re-points every mapping of the page (`a_cow_break_repoints_every_mapping_of_the_page`) | Re-points only the faulting VA | Swift bug: another mapping keeps the old frame (`hardwareDisagrees(2)` against `a1f3ae4`) and a write through it is delivered as a fault |
+| `DMA_ATTACH`'s CoW break re-points the user mappings (`a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame`) | The device gets the copy, the CPU keeps the old frame | Swift bug: CPU and device see different memory (`hardwareDisagrees(2)` against `a1f3ae4`) |
+| The clone write-protects only the source's CoW pages (`a_cow_clone_leaves_a_loaned_page_writable`) | Protects the whole mapping | Swift bug: a loaned page (copied, not CoW) stays read-only, so a write to it is delivered as a fault (against `a1f3ae4`) |
 | A: throttled-thread scans walk the thread arena, and replenish walks the context arena | Intrusive `th` index of contexts with throttled threads; `quietRunning` fast path | Same order and outcomes; Swift's indices are only an optimisation |
 | IP3: `WAITSET_WATCH` also sets initial bits for a lease past `Held` (`lease_quiescing` while Quiescing/Severing, `lease_clear` once Clear/Ended; streams follow Swift: no initial bits) | Only endpoint-readable and line-pending initial bits | Avoids a lost event for a watcher that registers after the transition |
 | `THREAD_SET_TLS` does not store tls0/tls1 in the thread record | Stores them in `Thread.tls0/tls1` | Swift never reads them back (only hashing); the HAL frame holds the values |

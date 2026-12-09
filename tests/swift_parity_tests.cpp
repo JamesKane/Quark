@@ -2281,11 +2281,8 @@ QTEST(dma_attach_detach_and_fail_closed_quarantine) {
   const u32 before = free_frames(b);
   auto at = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 1u});
   QREQUIRE(at.has_value() && at->comp.status == Status::Ok);
-  // Swift attach breaks CoW on the shared pages (2 new frames). C++ clones copy eagerly until
-  // ledger item D (real CoW), so the attach takes no frames here. Flip this when D lands.
-  constexpr bool kRealCow = false;
-  if constexpr (kRealCow) QEXPECT(free_frames(b) == before - 2u);
-  else QEXPECT(free_frames(b) == before);
+  // The attach breaks CoW on the shared pages: 2 new frames.
+  QEXPECT(free_frames(b) == before - 2u);
   QEXPECT(iommu_count(b, 0u) == 2u);
   QEXPECT(close_h(b, at->comp.r0) == Status::Ok);
   QEXPECT(iommu_count(b, 0u) == 0u);
@@ -3343,9 +3340,7 @@ QTEST(af_protecting_a_cow_page_to_read_write_keeps_it_read_only_in_hardware) {
   const u64 clone = b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
   QEXPECT(af_map_one(b, r.region, clone, 0u, 0u, PageProt::ReadOnly) == Status::Ok);
   QEXPECT(af_range_op(b, syscall::kRegionProtect, r.region, r.base, 1u, PageProt::ReadWrite) == Status::Ok);
-  // MEM_CLONE_COW copies eagerly until real CoW lands (item D), so the clone owns its frame.
-  constexpr bool kRealCow = false;
-  if constexpr (kRealCow) QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
 }
 
 QTEST(af_a_batch_that_stops_on_a_later_fault_still_flushes) {
@@ -4635,6 +4630,190 @@ QTEST(new_thread_starts_with_entry_state_and_tls_reaches_frame) {
   QEXPECT(read_u64_le(Span<const u8>(img), 17 * 8) == 0x202u);
   QEXPECT(read_u64_le(Span<const u8>(img), 18 * 8) == 0xAAA0u);
   QEXPECT(read_u64_le(Span<const u8>(img), 19 * 8) == 0xBBB0u);
+}
+
+// ---------------------------------------------------------------------------
+// D: real copy-on-write. Checked against the Swift kernel at a1f3ae4.
+// ---------------------------------------------------------------------------
+namespace {
+Optional<u64> cow_frame(Booted& b, SlotIdx<DomainTag> dom, u64 va) {
+  auto m = b.hw.lookup_mapping(dom, va);
+  if (!m) return nullopt;
+  return m->frame.addr.raw;
+}
+// A write fault at `va`; true if the faulting thread kept running (the fault was absorbed).
+bool cow_write_fault(Booted& b, u64 va) {
+  const auto before = b.k->current_thread(CpuId::boot());
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(),
+                  EntryFault{FaultInfo{.fault_class = FaultClass::MemoryAccess, .access = 2u, .address = va,
+                                       .pc = b.cfg.user.base.raw + 0x2'0004u, .code = 0}});
+  return b.k->current_thread(CpuId::boot()) == before;
+}
+}  // namespace
+
+// Swift: the clone takes no frames; the source's PTE goes read-only; a write fault copies the
+// page (one frame) and resumes the thread with the PTE read-write.
+QTEST(a_cow_clone_shares_frames_until_a_write_fault_copies_one) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 2u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  const Array<u8, 4> pat{0xC0, 0xFF, 0xEE, 0x11};
+  QREQUIRE(b.hw.write_user(dom, *UserPtr::from_raw(r.base + 8u), Span<const u8>(pat)).has_value());
+  const u32 before = free_frames(b);
+  auto cl = b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0});
+  QREQUIRE(cl.has_value() && cl->comp.status == Status::Ok);
+  QEXPECT(free_frames(b) == before);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(b.k->check_invariants().has_value());
+  const auto old = cow_frame(b, dom, r.base);
+  QEXPECT(cow_write_fault(b, r.base));
+  QEXPECT(free_frames(b) == before - 1u);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(cow_frame(b, dom, r.base) != old);
+  Array<u8, 4> got{};
+  QREQUIRE(b.hw.read_user(dom, *UserPtr::from_raw(r.base + 8u), Span<u8>(got)).has_value());
+  QEXPECT(got == pat);  // the copy carries the page's contents
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+  // The clone, now the frame's sole sharer, still breaks on its first write (Swift copies anyway).
+  QEXPECT(af_map_one(b, r.region, cl->comp.r0, 0u, 1u, PageProt::ReadWrite) == Status::Ok);
+  const u64 cva = r.base + kAfPage;
+  QEXPECT(af_pte(b, dom, cva) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(cow_write_fault(b, cva));
+  QEXPECT(af_pte(b, dom, cva) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): a break re-points every mapping of the
+// page. Swift re-points only the faulting VA: the other PTE keeps the old frame
+// (hardwareDisagrees(2)) and a write through it is delivered as a real fault.
+QTEST(a_cow_break_repoints_every_mapping_of_the_page) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 2u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 1u, PageProt::ReadWrite) == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(cow_write_fault(b, r.base));
+  QEXPECT(cow_frame(b, dom, r.base) == cow_frame(b, dom, r.base + kAfPage));
+  QEXPECT(af_pte(b, dom, r.base + kAfPage) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): DMA_ATTACH's break re-points the user
+// mapping too. In Swift the device gets the copy while the CPU keeps the old frame.
+QTEST(a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})) == Status::Ok);
+  const u64 st = b.sys(syscall::kHwMint, {b.h.lease_hold.raw(), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  QREQUIRE(status_of(b.sys(syscall::kDmaAttach, {st, r.mem, 0u, 0x100u, 1u, 0u})) == Status::Ok);
+  QEXPECT(!hw_disagreement(*b.k, b.hw).has_value());
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// C++ deviation (escape shown against Swift a1f3ae4): the clone write-protects only the source's
+// CoW pages. Swift protects the whole mapping, so a loaned page (copied, not CoW) stays
+// read-only and a write to it is delivered as a fault.
+QTEST(a_cow_clone_leaves_a_loaned_page_writable) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 2u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_map_one(b, r.region, r.mem, 1u, 1u, PageProt::ReadWrite) == Status::Ok);
+  const u64 st = b.sys(syscall::kHwMint, {b.h.lease_hold.raw(), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  QREQUIRE(status_of(b.sys(syscall::kDmaAttach, {st, r.mem, 0u, 0x100u, 1u, 0u})) == Status::Ok);
+  QREQUIRE(status_of(b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(af_pte(b, dom, r.base + kAfPage) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// Swift: a clone needs no free frame; a write fault with none free is delivered.
+QTEST(a_cow_write_fault_with_no_free_frame_is_delivered) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  auto hog = b.sys(syscall::kMemCreate, {free_frames(b), kAfRw, 0, 0, 0, 0});
+  QREQUIRE(hog.has_value() && hog->comp.status == Status::Ok);
+  QREQUIRE(free_frames(b) == 0u);
+  QEXPECT(status_of(b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(!cow_write_fault(b, r.base));  // delivered: the root thread had no fault handler
+}
+
+namespace {
+u64 vs_map(Booted& b, u64 region, u64 backing, u32 pages, u64 va_page, PageProt prot) {
+  MapItem mi{};
+  mi.prot = static_cast<u8>(prot);
+  mi.backing = backing; mi.backing_page = 0; mi.pages = pages; mi.va_page = va_page;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(mi.to_bytes()));
+  auto c = b.sys(syscall::kRegionMap, {region, kScratchVa, 1u, 0, 0, 0});
+  QEXPECT(c.has_value() && c->comp.r0 == 1u);
+  Array<u8, MapItem::kSize> out{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa), Span<u8>(out));
+  return read_u64_le(Span<const u8>(out), 0x20);
+}
+}  // namespace
+
+QTEST(memory_regions_wx_and_cow) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 va_orig = vs_map(b, b.h.root_region.raw(), mem, 2u, ~u64{0}, PageProt::ReadWrite);
+  const char* text = "QUARK-COW-TEST";
+  Array<u8, 14> orig{};
+  for (usize i = 0; i < 14; ++i) orig[i] = static_cast<u8>(text[i]);
+  QREQUIRE(b.hw.write_user(kRootDom, *UserPtr::from_raw(va_orig), Span<const u8>(orig)).has_value());
+
+  const u64 clone = b.sys(syscall::kMemCloneCow, {mem, 0xFFu, 0, 0, 0, 0})->comp.r0;
+  const u64 va_clone = vs_map(b, b.h.root_region.raw(), clone, 2u, ~u64{0}, PageProt::ReadWrite);
+  Array<u8, 14> rb{};
+  QEXPECT(b.hw.read_user(kRootDom, *UserPtr::from_raw(va_clone), Span<u8>(rb)).has_value() && rb == orig);
+  QEXPECT(b.hw.lookup_mapping(kRootDom, va_clone)->prot == PageProt::ReadOnly);
+
+  const char* mtext = "MUTATED-CLONE!";
+  Array<u8, 14> mut{};
+  for (usize i = 0; i < 14; ++i) mut[i] = static_cast<u8>(mtext[i]);
+  QEXPECT(!b.hw.write_user(kRootDom, *UserPtr::from_raw(va_clone), Span<const u8>(mut)).has_value());
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(),
+                  EntryFault{FaultInfo{.fault_class = FaultClass::MemoryAccess, .access = 2u, .address = va_clone,
+                                       .pc = b.cfg.user.base.raw + 0x1'0010u, .code = 0}});
+  QEXPECT(b.k->check_invariants().has_value());
+  QEXPECT(b.hw.write_user(kRootDom, *UserPtr::from_raw(va_clone), Span<const u8>(mut)).has_value());
+  QEXPECT(b.hw.read_user(kRootDom, *UserPtr::from_raw(va_orig), Span<u8>(rb)).has_value() && rb == orig);
+  QEXPECT(b.hw.read_user(kRootDom, *UserPtr::from_raw(va_clone), Span<u8>(rb)).has_value() && rb == mut);
+
+  // Executable mint copies the frames and syncs the icache for each.
+  const u64 icache_before = b.hw.sync_icache_count;
+  const u64 exec = b.sys(syscall::kMemCloneCow, {mem, u64(PageProt::ReadExec), 0, 0, 0, 0})->comp.r0;
+  QEXPECT(b.hw.sync_icache_count == icache_before + 2u);
+  auto rx = b.sys(syscall::kRegionCreate, {b.h.root_region.raw(), ~u64{0}, 4u, u64((ProtSet::read() | ProtSet::exec()).bits), 0, 0});
+  QREQUIRE(rx.has_value() && rx->comp.status == Status::Ok);
+  const u64 va_rx = vs_map(b, rx->comp.r0, exec, 2u, 0u, PageProt::ReadExec);
+  RangeItem bad{};
+  bad.prot = static_cast<u8>(PageProt::ReadWrite);
+  bad.va = va_rx; bad.pages = 2u;
+  put_in(b, kRootDom, kScratchVa, Span<const u8>(bad.to_bytes()));
+  QEXPECT(b.sys(syscall::kRegionProtect, {rx->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 0u);
 }
 
 QTEST_MAIN("swift_parity")
