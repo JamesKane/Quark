@@ -104,7 +104,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | IpcValidationTests (4) | | done (`swift_parity`: all four, including `lease_handle_counts_survive_copy_transfer_and_attenuation`) |
 | KillMidCallTests (7) | | done (`swift_parity`; exposed the run-queue arrival rules, now Swift's) |
 | ModelCheckTests (2) | `bfs_suspend_fault_interleavings`, `bfs_ipc_move_and_teardown_interleavings` | done |
-| QuotaTests (1) | seeded fuzz | partial |
+| QuotaTests (1) | `fuzz_quota_conservation_across_domains` | done: same seeds and `Rng`; counters creates/child/kills/clones/maps 846/190/333/238/99 (Swift `a1f3ae4`: 844/193/330/240/99); catches a dropped child-domain endpoint refund (seed 4) |
 | RegionTreeTests (1) | | done (`swift_parity`) |
 | RegisterStateTests (2) | `register_access_needs_stopped_thread_and_validates_image`, `new_thread_starts_with_entry_state_and_tls_reaches_frame` | done |
 | SettleSuspendTests (2) | | done (`swift_parity`; `defaultBuildIsFullyHardened` belongs to I, the bench knobs) |

@@ -5633,4 +5633,146 @@ QTEST(bfs_mem_op_step_interleavings) {
   QEXPECT(out.report->visited_states > 10u);
 }
 
+// ---------------------------------------------------------------------------
+// QuotaTests (Swift a1f3ae4): seeded fuzz of quota conservation across domains.
+// ---------------------------------------------------------------------------
+QTEST(fuzz_quota_conservation_across_domains) {
+  u64 creates = 0, child_creates = 0, kills = 0, clones = 0, maps = 0;
+  for (u64 seed = 1; seed <= 60u; ++seed) {
+    Rng rng{seed};
+    auto mp = SimMachine::boot();
+    QREQUIRE(mp != nullptr);
+    SimMachine& m = *mp;
+    const SlotIdx<DomainTag> root = mc_dom(m);
+    auto map_scratch_for = [&](SlotIdx<DomainTag> d) {
+      (void)m.hw.map_direct(d, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull + u64{d.raw()} * 0x1000u}},
+                            PageProt::ReadWrite, CoherenceClass::Cached);
+    };
+    map_scratch_for(root);
+    const u64 root_sched = m.h.root_sched.raw();
+    std::map<u32, std::vector<u64>> objs{};
+    std::map<u32, std::vector<u64>> doms{{root.raw(), {HandleId::self_handle().raw()}}};
+    std::map<u32, std::vector<u64>> regions{{root.raw(), {m.h.root_region.raw()}}};
+    auto pick = [&](const std::vector<u64>& v) -> Optional<u64> {
+      if (v.empty()) return nullopt;
+      return v[rng.range(v.size())];
+    };
+    for (u32 step = 0; step < 250u; ++step) {
+      if (!m.k->current_thread(CpuId::boot())) {
+        m.hw.advance_time(1u + rng.range(300u));
+        (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntryTimer{});
+      } else {
+        const SlotIdx<DomainTag> dom = mc_dom(m);
+        if (!m.hw.lookup_mapping(dom, kScratchVa)) map_scratch_for(dom);
+        const u32 key = dom.raw();
+        switch (rng.range(17u)) {
+          case 0:
+          case 1:
+            (void)mc_sys(m, syscall::kThreadYield);
+            break;
+          case 2:
+            if (auto c = mc_sys(m, syscall::kEndpointCreate); c && c->status == Status::Ok) {
+              objs[key].push_back(c->r0);
+              ++creates;
+              if (dom != root) ++child_creates;
+            }
+            break;
+          case 3:
+            if (auto c = mc_sys(m, syscall::kSignalCreate); c && c->status == Status::Ok) objs[key].push_back(c->r0);
+            break;
+          case 4:
+            if (auto c = mc_sys(m, syscall::kWaitSetCreate); c && c->status == Status::Ok) objs[key].push_back(c->r0);
+            break;
+          case 5:
+            if (auto c = mc_sys(m, syscall::kMemCreate, {1u + rng.range(2u), u64(PageProt::ReadWrite), 0, 0, 0, 0});
+                c && c->status == Status::Ok) {
+              objs[key].push_back(c->r0);
+            }
+            break;
+          case 6:
+          case 7:
+            if (auto h = pick(objs[key])) {
+              std::erase(objs[key], *h);
+              (void)mc_sys(m, syscall::kCapDestroy, {*h, 0, 0, 0, 0, 0});
+            }
+            break;
+          case 8: {
+            const u64 a0 = 2u + rng.range(6u);
+            const u64 a1 = 6u + rng.range(20u);
+            if (auto c = mc_sys(m, syscall::kDomainCreate, {a0, a1, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+              doms[key].push_back(c->r0);
+              regions[key].push_back(c->r1);
+            }
+            break;
+          }
+          case 9:
+            if (auto d = pick(doms[key])) {
+              const u64 pc = 0x20000u + 0x1000u * rng.range(4u);
+              if (auto c = mc_sys(m, syscall::kThreadCreate, {*d, pc, 0x30000u, 0, 0, 0}); c && c->status == Status::Ok) {
+                (void)mc_sys(m, syscall::kThreadStart, {c->r0, root_sched, 0, 0, 0, 0});
+              }
+            }
+            break;
+          case 10: {
+            std::vector<u64> victims{};
+            for (u64 d : doms[key]) {
+              if (d != HandleId::self_handle().raw()) victims.push_back(d);
+            }
+            if (auto d = pick(victims)) {
+              if (auto c = mc_sys(m, syscall::kDomainKill, {*d, 0, 0, 0, 0, 0}); c && c->status == Status::Ok) ++kills;
+            }
+            break;
+          }
+          case 11:
+            if (auto ep = pick(objs[key])) {
+              mc_write(m, kScratchVa + 0x200u, Span<const u8>(MsgBlock{}.to_bytes()));
+              const u64 dl = m.hw.now_ns + 1u + rng.range(200u);
+              (void)mc_sys(m, syscall::kIpcCall, {*ep, kScratchVa + 0x200u, dl, 0, 0, 0});
+            }
+            break;
+          case 12:
+            if (auto ep = pick(objs[key])) (void)mc_sys(m, syscall::kIpcRecv, {*ep, kScratchVa + 0x500u, 0, 0, 0, 0});
+            break;
+          case 13:
+            if (auto mem = pick(objs[key])) {
+              if (auto c = mc_sys(m, syscall::kMemCloneCow, {*mem, 0, 0, 0, 0, 0}); c && c->status == Status::Ok) {
+                objs[key].push_back(c->r0);
+                ++clones;
+              }
+            }
+            break;
+          case 14: {
+            auto mem = pick(objs[key]);
+            if (!mem) break;
+            auto reg = pick(regions[key]);
+            if (!reg) break;
+            MapItem it{};
+            it.prot = u8(PageProt::ReadWrite); it.backing = *mem; it.backing_page = 0; it.pages = 1u; it.va_page = ~u64{0};
+            mc_write(m, kScratchVa + 0x600u, Span<const u8>(it.to_bytes()));
+            if (auto c = mc_sys(m, syscall::kRegionMap, {*reg, kScratchVa + 0x600u, 1u, 0, 0, 0}); c && c->r0 == 1u) ++maps;
+            break;
+          }
+          default:
+            m.hw.advance_time(1u + rng.range(200u));
+            (void)sim_entry(*m.k, m.hw, CpuId::boot(), EntryTimer{});
+            break;
+        }
+      }
+      if (auto inv = m.k->check_invariants(); !inv.has_value()) {
+        std::fprintf(stderr, "  seed %llu step %u: %s\n", static_cast<unsigned long long>(seed), step,
+                     invariant_error_name(inv.error()));
+        QEXPECT(false);
+        return;
+      }
+    }
+  }
+  std::fprintf(stderr, "  creates %llu child %llu kills %llu clones %llu maps %llu\n", (unsigned long long)creates,
+               (unsigned long long)child_creates, (unsigned long long)kills, (unsigned long long)clones,
+               (unsigned long long)maps);
+  QEXPECT(child_creates > 50u);
+  QEXPECT(clones > 20u && maps > 20u);
+  QEXPECT(kills > 50u);
+  QEXPECT(creates > 200u);
+}
+
 QTEST_MAIN("swift_parity")
