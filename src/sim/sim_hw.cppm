@@ -311,6 +311,8 @@ class SimHw {
   u32 io_sync_pending_polls{0};
   u64 next_io_sync_seq{1};
   u32 io_invalidates{0};  // Swift `ioInvalidates`: IOTLB invalidations issued
+  bool fail_next_io_invalidate{false};  // the next io_invalidate's token alone reports Failed
+  std::set<u64> failed_io_tokens{};
   mutable std::map<u64, u32> token_pending_polls{};
   qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
@@ -634,6 +636,10 @@ class SimHw {
     const u64 seq = (next_io_sync_seq++) & 0xFFFF'FFFFull;
     const u64 ctx_bits = static_cast<u64>(context.raw() & 0x7FFF'FFFFu) << 32u;
     const IoSyncToken tok{ctx_bits | seq};
+    if (fail_next_io_invalidate) {
+      fail_next_io_invalidate = false;
+      failed_io_tokens.insert(tok.raw);
+    }
     if (io_sync_pending_polls > 0u) {
       token_pending_polls[tok.raw] = io_sync_pending_polls;
     }
@@ -652,7 +658,7 @@ class SimHw {
     if (auto it = ctx_sync_override.find(ctx); it != ctx_sync_override.end()) {
       return it->second;
     }
-    if (fail_io_sync) return SyncStatus::Failed;
+    if (fail_io_sync || failed_io_tokens.contains(tok.raw)) return SyncStatus::Failed;
     if (pending_io_sync) return SyncStatus::Pending;
     return SyncStatus::Done;
   }

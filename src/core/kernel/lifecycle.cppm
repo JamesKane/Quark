@@ -1499,6 +1499,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               (*t)->lifecycle = ThreadActive{sres->id.idx, ExecReady{(*t)->prio.effective()}, now_};
               KernelThreadStore ts{&arenas_};
               rq_sync_k(ts, tres->id.idx);
+              spent_check_ = true;  // Swift `sysThreadStart`
               ok();
             },
 

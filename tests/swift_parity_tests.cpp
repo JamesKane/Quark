@@ -5460,6 +5460,28 @@ QTEST(releasing_a_loan_closed_with_a_failed_invalidation_issues_a_fresh_one) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// Swift `releaseQuarantinedLoans`: when the close-time invalidation failed but the fresh one the
+// release issues is already done, the loan is freed and the release answers OK in that call.
+QTEST(a_release_whose_fresh_invalidation_is_done_frees_the_loan_at_once) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 loan = b.sys(syscall::kDmaAttach, {stream, mem, 0u, 0x100u, 2u, 1u})->comp.r0;
+  b.hw.fail_next_io_invalidate = true;  // only the close's invalidation fails
+  CloseItem ci{};
+  ci.h = loan;
+  put(b, kScratchVa + 0xF00u, Span<const u8>(ci.to_bytes()));
+  QEXPECT(b.sys(syscall::kCapClose, {kScratchVa + 0xF00u, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  QEXPECT(b.k->arenas().loans.live_count() == 1u);
+  const u32 issued = b.hw.io_invalidates;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(b.hw.io_invalidates == issued + 1u);
+  QEXPECT(b.k->arenas().loans.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST(a_sole_owner_cow_break_holds_the_old_frame_until_its_shootdown) {
   Booted b;
   QREQUIRE(b.k.has_value());
@@ -5478,6 +5500,192 @@ QTEST(a_sole_owner_cow_break_holds_the_old_frame_until_its_shootdown) {
   b.hw.complete_flushes();
   (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
   QEXPECT(b.k->arenas().frames.draining_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+namespace {
+void run_until(Booted& b, GenId<ThreadTag> want) {
+  for (u32 i = 0; i < 8u; ++i) {
+    if (b.k->current_thread(CpuId::boot()) == Optional<GenId<ThreadTag>>{want}) return;
+    (void)b.sys(syscall::kThreadYield, {0, 0, 0, 0, 0, 0});
+  }
+  QEXPECT(false);  // never scheduled
+}
+std::vector<u32> child_domains(Booted& b) {
+  std::vector<u32> out{};
+  const auto& a = b.k->arenas();
+  for (u32 i = 0; i < a.domains.capacity(); ++i) {
+    const auto* d = a.domains.get_idx(*SlotIdx<DomainTag>::from_raw(i));
+    if (d != nullptr && d->parent) out.push_back(i);
+  }
+  return out;
+}
+// Copies `h` into the domain named by `dom_h`; returns the child's handle.
+u64 give(Booted& b, u64 dom_h, u64 h, u16 mask) {
+  CopyItem it{};
+  it.mask = mask;
+  it.h = h;
+  put(b, kScratchVa + 0x900u, Span<const u8>(it.to_bytes()));
+  QEXPECT(status_of(b.sys(syscall::kCapCopy, {dom_h, kScratchVa + 0x900u, 1u, 0, 0, 0})) == Status::Ok);
+  Array<u8, 24> raw{};
+  (void)b.hw.read_user(kRootDom, *UserPtr::from_raw(kScratchVa + 0x900u), Span<u8>(raw));
+  return read_u64_le(Span<const u8>(raw), 0x10);
+}
+}  // namespace
+
+QTEST(a_loan_outliving_its_domain_does_not_refund_the_slots_next_domain) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto root_t = *b.k->current_thread(CpuId::boot());
+  map_scratch(b);
+  const auto& a = b.k->arenas();
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  const u64 mem = b.sys(syscall::kMemCreate, {2u, u64(PageProt::ReadWrite), 0, 0, 0, 0})->comp.r0;
+  const u64 dom_h = b.sys(syscall::kDomainCreate, {8u, 24u, 0u, 0, 0, 0})->comp.r0;
+  QREQUIRE(child_domains(b).size() == 1u);
+  const u32 child = child_domains(b)[0];
+  const u64 c_stream = give(b, dom_h, stream, StreamRights::all().bits);
+  const u64 c_mem = give(b, dom_h, mem, MemoryRights::all().bits);
+  const u64 base = b.cfg.user.base.raw;
+  const u64 th = b.sys(syscall::kThreadCreate, {dom_h, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kThreadStart, {th, b.h.root_sched.raw(), 0, 0, 0, 0});
+  Optional<GenId<ThreadTag>> child_t{};
+  for (u32 i = 0; i < a.threads.capacity(); ++i) {
+    const auto idx = *SlotIdx<ThreadTag>::from_raw(i);
+    const auto* t = a.threads.get_idx(idx);
+    if (t != nullptr && t->domain.idx.raw() == child) child_t = a.threads.gen_id(idx);
+  }
+  QREQUIRE(child_t.has_value());
+  run_until(b, *child_t);
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {c_stream, c_mem, 0u, 0x100u, 2u, 1u})) == Status::Ok);
+
+  // The child dies with the loan open and the IOTLB unable to confirm the invalidation: the
+  // loan outlives it, quarantined.
+  run_until(b, root_t);
+  b.hw.fail_io_sync = true;
+  (void)b.sys(syscall::kDomainKill, {dom_h, 0, 0, 0, 0, 0});
+  (void)b.sys(syscall::kCapClose, {0, 0, 0, 0, 0, 0});  // let teardown run
+  for (u32 i = 0; i < 300u && !child_domains(b).empty(); ++i) {
+    (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryTimer{});
+  }
+  QEXPECT(child_domains(b).empty());
+  QEXPECT(a.loans.live_count() == 1u);
+
+  // A new domain takes the slot and spends objects; then the quarantine is released.
+  run_until(b, root_t);
+  const u64 dom2 = b.sys(syscall::kDomainCreate, {8u, 24u, 0u, 0, 0, 0})->comp.r0;
+  QEXPECT(child_domains(b) == std::vector<u32>{child});
+  QEXPECT(status_of(b.sys(syscall::kThreadCreate, {dom2, base + 0x2'0000u, base + 0x3'0000u, 0, 0, 0})) == Status::Ok);
+  const auto cslot = *SlotIdx<DomainTag>::from_raw(child);
+  const u32 used = a.domains.get_idx(cslot)->budget.objects.used().raw;
+  QEXPECT(b.k->check_invariants().has_value());
+  b.hw.fail_io_sync = false;
+  QEXPECT(status_of(b.sys(syscall::kHwOp, {stream, 1u, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(a.loans.live_count() == 0u);
+  QEXPECT(a.domains.get_idx(cslot)->budget.objects.used().raw == used);  // nothing refunded to it
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+// AuditFixTests' CoW section as Swift bd9095f writes it (setups and assertions unmodified); the
+// earlier escape tests above stay as extra cases.
+namespace {
+struct TwoCow { u64 base; u64 mem; };
+// `mem` (one page, cloned CoW) mapped read-write at the region's first two pages.
+TwoCow two_mappings_of_a_cow_page(Booted& b) {
+  map_scratch(b);
+  const auto r = af_region_and_memory(b, 2u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 1u, PageProt::ReadWrite) == Status::Ok);
+  (void)b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0});
+  return TwoCow{r.base, r.mem};
+}
+Status run_break(Booted& b, SlotIdx<MemoryTag> mem) {
+  b.k->start_mem_break_op(mem, MemPage{0});
+  for (u32 i = 0; i < 100u; ++i) {
+    auto r = b.k->step_mem_op(b.hw, mem, 4u);
+    if (r.kind != StepKind::Done) continue;
+    return r.result->has_value() ? Status::Ok : r.result->error().status();
+  }
+  return Status::Invalid;
+}
+bool hw_clean(Booted& b) { return !hw_disagreement(*b.k, b.hw).has_value(); }
+}  // namespace
+
+QTEST(swift_a_dma_attach_cow_break_keeps_cpu_and_device_on_one_frame) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto dom = af_dom(b);
+  const TwoCow t = two_mappings_of_a_cow_page(b);
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {stream, t.mem, 0u, 0x100u, 1u, 1u})) == Status::Ok);
+  QEXPECT(cow_frame(b, dom, t.base) == cow_frame(b, dom, t.base + kAfPage));
+  QEXPECT(hw_clean(b));
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(swift_a_cow_clone_leaves_a_loaned_page_writable) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 2u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  QEXPECT(af_map_one(b, r.region, r.mem, 1u, 1u, PageProt::ReadWrite) == Status::Ok);
+  const u64 stream = b.sys(syscall::kHwMint, {boot_hold(b), 3u, 0x0100u, 0, 0, 0})->comp.r0;
+  QEXPECT(status_of(b.sys(syscall::kDmaAttach, {stream, r.mem, 0u, 0x100u, 1u, 1u})) == Status::Ok);  // loans page 0
+  (void)b.sys(syscall::kMemCloneCow, {r.mem, 0xFFu, 0, 0, 0, 0});
+  QEXPECT(af_pte(b, dom, r.base) == Optional<PageProt>{PageProt::ReadWrite});
+  QEXPECT(af_pte(b, dom, r.base + kAfPage) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(hw_clean(b));
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(swift_a_break_op_on_a_page_that_is_not_cow_keeps_it_mapped) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const auto dom = af_dom(b);
+  const auto r = af_region_and_memory(b, 1u);
+  QEXPECT(af_map_one(b, r.region, r.mem, 0u, 0u, PageProt::ReadWrite) == Status::Ok);
+  const auto before = cow_frame(b, dom, r.base);
+  QEXPECT(run_break(b, sm_first_user_memory(b)) == Status::Ok);
+  QEXPECT(cow_frame(b, dom, r.base) == before);
+  QEXPECT(hw_clean(b));
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(swift_a_break_op_whose_flush_fails_keeps_the_page_mapped) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto dom = af_dom(b);
+  const TwoCow t = two_mappings_of_a_cow_page(b);
+  const auto before = cow_frame(b, dom, t.base);
+  b.hw.fail_flushes = true;
+  QEXPECT(run_break(b, sm_first_user_memory(b)) == Status::Busy);
+  b.hw.fail_flushes = false;
+  QEXPECT(before.has_value() && cow_frame(b, dom, t.base) == before);
+  QEXPECT(cow_frame(b, dom, t.base + kAfPage) == before);
+  QEXPECT(af_pte(b, dom, t.base) == Optional<PageProt>{PageProt::ReadOnly});
+  QEXPECT(hw_clean(b));
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
+QTEST(swift_a_break_op_with_no_free_frame_keeps_the_page_mapped) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto dom = af_dom(b);
+  const TwoCow t = two_mappings_of_a_cow_page(b);
+  const auto before = cow_frame(b, dom, t.base);
+  for (u64 pages : {256u, 16u, 1u}) {
+    for (;;) {
+      auto c = b.sys(syscall::kMemCreate, {pages, u64(PageProt::ReadWrite), 0, 0, 0, 0});
+      if (!c || c->comp.status != Status::Ok) break;
+    }
+  }
+  QEXPECT(run_break(b, sm_first_user_memory(b)) == Status::NoMemory);
+  QEXPECT(before.has_value() && cow_frame(b, dom, t.base) == before);
+  QEXPECT(cow_frame(b, dom, t.base + kAfPage) == before);
+  QEXPECT(hw_clean(b));
   QEXPECT(b.k->check_invariants().has_value());
 }
 
