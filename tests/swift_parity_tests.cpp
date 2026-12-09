@@ -17,6 +17,7 @@ import quark.abi;
 import quark.core;
 import quark.sim;
 import quark.sim.checker;
+import quark.sim.counting;
 
 using namespace qstd;
 using namespace quark::abi;
@@ -5773,6 +5774,58 @@ QTEST(fuzz_quota_conservation_across_domains) {
   QEXPECT(clones > 20u && maps > 20u);
   QEXPECT(kills > 50u);
   QEXPECT(creates > 200u);
+}
+
+// ---------------------------------------------------------------------------
+// quark_bench (Swift `QuarkBench`, ledger I): the hardware operations each Tier 1 benchmark op
+// requests, as Swift's `quark-bench` reports them against a1f3ae4.
+// ---------------------------------------------------------------------------
+QTEST(bench_ops_request_the_same_hardware_operations_as_swift) {
+  HostKernelBacking backing{};
+  CountingHw<SimHw> hw{SimHw{Granule::K4}, {}};
+  const BootConfig cfg{};
+  auto r = Kernel::boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(r.has_value());
+  Kernel k = move(r->kernel);
+  const auto tid = *k.current_thread(CpuId::boot());
+  const auto dom = k.arenas().threads.get(tid).value()->domain.idx;
+  constexpr u64 va = 0x0000'7000'0000ull;
+  QREQUIRE(hw.inner.map_direct(dom, Va{va}, PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite,
+                               CoherenceClass::Cached).has_value());
+  auto sys = [&](u32 n, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0) {
+    (void)k.entry(hw, CpuId::boot(), EntrySyscall{n, {a0, a1, a2, 0, 0, 0}});
+    return *k.last_completion(tid);
+  };
+  struct Want { u64 total, mem, flush, sync; };
+  auto measure = [&](auto op, Want w) {
+    op();  // warm up
+    const HwCounts before = hw.counts;
+    op();
+    const HwCounts d = hw.counts.since(before);
+    QEXPECT(d.total() == w.total && d.mem_ops() == w.mem && d.flush == w.flush && d.sync_instructions == w.sync);
+  };
+  measure([&] { (void)sys(syscall::kTimeNow); }, {1, 0, 0, 0});
+  measure([&] { (void)sys(0x3FFFu); }, {1, 0, 0, 0});
+  const u64 sig = sys(syscall::kSignalCreate).r0;
+  measure([&] { (void)sys(syscall::kCapInfo, sig); }, {1, 0, 0, 0});
+  measure([&] {
+    const u64 mem = sys(syscall::kMemCreate, 1u, u64(PageProt::ReadWrite)).r0;
+    const u64 rx = sys(syscall::kMemCloneCow, mem, u64(PageProt::ReadExec)).r0;
+    (void)sys(syscall::kCapDestroy, rx);
+    (void)sys(syscall::kCapDestroy, mem);
+  }, {7, 3, 0, 1});
+  RaiseItem raise{};
+  raise.signal = sys(syscall::kSignalCreate).r0;
+  raise.bits = 1u;
+  QREQUIRE(hw.inner.write_user(dom, *UserPtr::from_raw(va), Span<const u8>(raise.to_bytes())).has_value());
+  measure([&] { (void)sys(syscall::kSignalRaise, va, 1u); }, {3, 0, 0, 0});
+  QEXPECT(HardeningKnobs::is_hardened());
+  // A read through a const wrapper (as the kernel reads IPC messages) still counts.
+  const u64 reads = hw.counts.read_user;
+  Array<u8, 8> buf{};
+  const auto& chw = hw;
+  QEXPECT(chw.read_user(dom, *UserPtr::from_raw(va), Span<u8>(buf)).has_value());
+  QEXPECT(hw.counts.read_user == reads + 1u);
 }
 
 QTEST_MAIN("swift_parity")

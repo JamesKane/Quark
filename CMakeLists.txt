@@ -76,6 +76,16 @@ if(QUARK_HOST_BUILD)
     add_test(NAME ${name} COMMAND ${name})
   endfunction()
 
+  # Tier 1 benchmark (Swift `quark-bench`); the smoke test runs a few iterations of each.
+  add_executable(quark_bench src/bench/main.cpp)
+  target_link_libraries(quark_bench PRIVATE quark_sim quark_core quark_abi quark_std)
+  target_compile_options(quark_bench PRIVATE -Wall -Wextra -Wpedantic -Werror
+    $<$<BOOL:${QUARK_ENABLE_SANITIZERS}>:-fsanitize=address,undefined -fno-omit-frame-pointer>)
+  if(QUARK_ENABLE_SANITIZERS)
+    target_link_options(quark_bench PRIVATE -fsanitize=address,undefined)
+  endif()
+  add_test(NAME quark_bench_smoke COMMAND quark_bench --iters 20 --warmup 2)
+
   quark_add_host_test(quark_std_tests tests/qstd_tests.cpp quark_std)
   quark_add_host_test(quark_abi_tests tests/abi_tests.cpp quark_abi quark_std)
   quark_add_host_test(quark_abi_conformance_tests tests/abi_conformance_tests.cpp quark_abi quark_std)
