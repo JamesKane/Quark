@@ -18,8 +18,8 @@ Status: `todo`, `partial`, `done` (C++ test named), `deviation` (see below).
 | Q8 | Boot | BootInfo fills `pci.hold`, mmio base/len[4], rid/bus lo/hi, `pciMsi`/`pciWired` (`BootInfo.swift:6-49`) | S | todo |
 | Q9 | Threads | `THREAD_CREATE` charges 3 objects and preallocates Fault + Call records (`ThreadOps.swift:60-137`) | S-M | done |
 | A | Sched | Replenishing budget enforcement: windows, throttling, replenish, throttle lists, `chargedChildren` deferred release (replaces the child sever in `cb42786`), budgeted-parent creation rules, budget-aware timer arming, `SCHED_INFO` throttles | L | done |
-| B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | todo |
-| C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | todo |
+| B | Sched | TimeConstraint: priority 97, density admission (`tcDensityPpm` 700000 × cpus), deadline misses, `SCHED_INFO` Class `(misses, 97, 1)` | M | done |
+| C | Sched | Workqueue feedback ops 3/4 store/clear the binding (Raise right on the signal) instead of `UNSUPPORTED` | S | done |
 | SMP | Sched | Per-CPU kick flags, `kick_others` on every entry, kick on kill; `THREAD_SUSPEND` of a thread running elsewhere blocks the caller until stopped (`settleSuspendWaiters`) | M | todo |
 | D | Memory | Real copy-on-write: frame sharing, CoW write-fault break, loaned pages copied, source write-protect + flush, `DMA_ATTACH` breaks CoW | L | todo |
 | E | Memory | K-bounded step machines (`startMemCloneOp`, `startMemBreakOp`, `startRegionInstallOp`): library API only, no syscall uses them in Swift | M | todo |
@@ -101,7 +101,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | SmpTests (6) | | todo (SMP) |
 | StepMachinesTests (4) | | todo (E, G) |
 | TeardownTests (2) | | todo (verify) |
-| TimeConstraintTests (3) | | todo (B) |
+| TimeConstraintTests (3) | | done (`swift_parity`: three ports plus admission rounding, no-miss, ceiling and feedback tests) |
 | TimeoutsTests (4) | | todo (verify) |
 | UserPointersTests (2) | `swift_parity::user_pointers_*` (2) | done |
 | VerticalSliceTests (5) | `vertical_slice_*` | partial (D) |

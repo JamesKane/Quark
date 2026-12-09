@@ -1248,6 +1248,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   err(PolicyError::Denied); return;
                 }
                 (*s)->priority = fp->priority;
+                (*s)->tc.reset();  // a TimeConstraint context becomes fixed and unlimited (Swift)
                 const Priority new_prio = fp->priority.as_priority();
                 KernelThreadStore ts{&arenas_};
                 for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
@@ -1271,12 +1272,32 @@ class KernelLifecycleBase : protected KernelHwBase {
                 if (sb->spec.holds<BudgetUnlimited>() && (*s)->charge_parent) {
                   err(PolicyError::Denied); return;
                 }
+                if ((*s)->tc) (*s)->priority = FixedPriority::default_priority();
+                (*s)->tc.reset();
                 (*s)->replenish = replenishment_of(sb->spec);
+                rebase_bound_threads(sres->id.idx);
                 spent_check_ = true;
                 release_throttled(sres->id.idx);
                 ok();
+              } else if (const auto* st = r.op.get_if<SchedSetTimeConstraint>()) {
+                if (!(*s)->ceiling.allow_time_constraint) { err(PolicyError::Denied); return; }
+                const Constraint c{.budget = st->budget_ns, .constraint = st->constraint_ns,
+                                   .period = st->period_ns};
+                if (!tc_admits(sres->id.idx, c)) { err(ValidationError::Conflict); return; }
+                (*s)->tc = c;
+                (*s)->replenish.reset();
+                rebase_bound_threads(sres->id.idx);
+                spent_check_ = true;
+                release_throttled(sres->id.idx);
+                ok();
+              } else if (const auto* fb = r.op.get_if<SchedBindWorkqueueFeedback>()) {
+                auto sig = resolve_signal(dom.idx, fb->signal, SignalRights(SignalRight::Raise));
+                if (!sig) { err(sig.error()); return; }
+                (*s)->feedback = FeedbackBinding{.signal = sig->id, .target_concurrency = fb->target_concurrency};
+                ok();
               } else {
-                err(ValidationError::Unsupported);
+                (*s)->feedback.reset();  // SchedClearWorkqueueFeedback
+                ok();
               }
             },
 
@@ -1298,10 +1319,18 @@ class KernelLifecycleBase : protected KernelHwBase {
                      count_bound_threads(sres->id.idx));
                   return;
                 case SchedQuery::Class:
-                  ok(0u, (*s)->priority.raw(), 0u);
+                  if ((*s)->tc) {
+                    ok((*s)->tc->misses, kTimeConstraintPriority, 1u);
+                  } else {
+                    ok(0u, (*s)->priority.raw(), 0u);
+                  }
                   return;
                 case SchedQuery::Feedback:
-                  ok(0u, 0u, 0u);
+                  if (const auto& f = (*s)->feedback) {
+                    ok(f->runnable, f->blocked, f->raises);
+                  } else {
+                    ok(0u, 0u, 0u);
+                  }
                   return;
               }
             },

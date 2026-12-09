@@ -82,6 +82,7 @@ class Kernel : protected KernelInvariantsBase {
     }
 
     advance_dying_domains(hw);
+    tc_sweep();
     throttle_exhausted(cpu);
     settle_stop(cpu, entry_tid);
 

@@ -194,12 +194,65 @@ struct Replenishment {
   constexpr bool operator==(const Replenishment&) const noexcept = default;
 };
 
+/// A TimeConstraint (EDF-style) reservation (Swift `Constraint`): `budget` of CPU within
+/// `constraint` of each window of `period`. A window opens when work is waiting (or on a charge
+/// after the previous window), setting the deadline `constraint` after its start.
+struct Constraint {
+  Duration budget{};
+  Duration constraint{};
+  Duration period{};
+  Duration used{};
+  qstd::Optional<Instant> period_end{};
+  qstd::Optional<Instant> pending_deadline{};
+  u64 misses{0};
+
+  constexpr bool window_over(Instant now) const noexcept { return !period_end || now >= *period_end; }
+  constexpr void start_window(Instant now) noexcept {
+    used = Duration::zero();
+    period_end = now.saturating_add(period);
+    pending_deadline = now.saturating_add(constraint);
+  }
+  /// Density `budget / constraint` in parts per million, rounded up.
+  /// Budget never exceeds constraint, so the result is at most 1 000 000; it is found by binary
+  /// search with 128-bit products only (no 128-bit division, which bare metal cannot link).
+  constexpr u64 density_ppm() const noexcept {
+    using u128 = unsigned __int128;
+    const u128 target = static_cast<u128>(budget.ns) * 1'000'000u;
+    const u128 c = constraint.ns;
+    u64 lo = 0, hi = 1'000'000u;  // largest q with q * c <= target
+    if (static_cast<u128>(hi) * c <= target) return hi;
+    while (lo + 1u < hi) {
+      const u64 mid = lo + (hi - lo) / 2u;
+      if (static_cast<u128>(mid) * c <= target) lo = mid; else hi = mid;
+    }
+    return static_cast<u128>(lo) * c == target ? lo : lo + 1u;
+  }
+  constexpr bool operator==(const Constraint&) const noexcept = default;
+};
+
+/// A workqueue feedback binding (`SCHED_CONFIGURE` op 3). Its counters are reported by
+/// `SCHED_INFO(Feedback)`; like the Swift kernel, nothing updates them yet.
+struct FeedbackBinding {
+  GenId<SignalTag> signal;
+  u32 target_concurrency{0};
+  u32 runnable{0};
+  u32 blocked{0};
+  u64 raises{0};
+  constexpr bool operator==(const FeedbackBinding&) const noexcept = default;
+};
+
+/// TimeConstraint contexts run at this base priority (above every fixed priority).
+inline constexpr u8 kTimeConstraintPriority = 97;
+
 struct SchedRecord {
   GenId<DomainTag> owner;
   FixedPriority priority{FixedPriority::default_priority()};
   SchedCeiling ceiling{SchedCeiling::root()};
-  /// Empty: unlimited.
+  /// Empty: unlimited (unless `tc` is set).
   qstd::Optional<Replenishment> replenish{};
+  /// Set: the context runs under a TimeConstraint instead of its fixed priority and budget.
+  qstd::Optional<Constraint> tc{};
+  qstd::Optional<FeedbackBinding> feedback{};
   /// The context this one's CPU time is also charged to (`SCHED_CREATE` charge_parent).
   qstd::Optional<SlotIdx<SchedTag>> charge_parent{};
   /// Live contexts charging this one. A destroyed context with charged children is retired:
@@ -211,9 +264,37 @@ struct SchedRecord {
   qstd::Optional<SlotIdx<ThreadTag>> throttled_head{};
   u64 runtime_ns{0};
 
-  constexpr bool unlimited() const noexcept { return !replenish.has_value(); }
+  constexpr bool unlimited() const noexcept { return !replenish && !tc; }
 
-  constexpr Priority base_priority() const noexcept { return priority.as_priority(); }
+  constexpr Priority base_priority() const noexcept {
+    return tc ? Priority{kTimeConstraintPriority} : priority.as_priority();
+  }
+  /// Charges `elapsed` CPU time ending at `now` to the budget or constraint.
+  constexpr void charge(Instant now, Duration elapsed) noexcept {
+    if (tc) {
+      if (tc->window_over(now)) tc->start_window(now);
+      tc->used = tc->used.saturating_add(elapsed);
+      if (tc->used.ns > tc->budget.ns) tc->used = tc->budget;
+    } else if (replenish) {
+      replenish->charge(now, elapsed);
+    }
+  }
+  constexpr qstd::Optional<Instant> exhausted_until(Instant now) const noexcept {
+    if (tc) {
+      if (!tc->period_end) return qstd::nullopt;
+      if (now < *tc->period_end && tc->used.ns >= tc->budget.ns) return *tc->period_end;
+      return qstd::nullopt;
+    }
+    return replenish ? replenish->exhausted_until(now) : qstd::nullopt;
+  }
+  constexpr qstd::Optional<Duration> remaining(Instant now) const noexcept {
+    if (tc) {
+      if (tc->window_over(now)) return tc->budget;
+      return tc->used.ns >= tc->budget.ns ? Duration::zero() : Duration{tc->budget.ns - tc->used.ns};
+    }
+    if (replenish) return replenish->remaining(now);
+    return qstd::nullopt;
+  }
   constexpr bool operator==(const SchedRecord&) const noexcept = default;
 };
 
@@ -768,6 +849,9 @@ struct BootConfig {
   VaRange user{*VaRange::create(Va{0x0001'0000'0000ull}, 0x0000'8000'0000ull)};
   UserPtr init_pc{*UserPtr::from_raw(0x0001'0001'0000ull)};
   UserPtr init_sp{*UserPtr::from_raw(0x0001'0002'1000ull)};
+  /// TimeConstraint admission: summed density (budget / constraint, ppm) of all TimeConstraint
+  /// contexts may not exceed this times `cpus` (Swift `tcDensityPpm`).
+  u32 tc_density_ppm{700'000};
   constexpr bool operator==(const BootConfig&) const noexcept = default;
 };
 

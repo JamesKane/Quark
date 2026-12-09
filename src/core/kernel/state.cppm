@@ -546,9 +546,9 @@ class KernelStateBase {
       if (s == nullptr) break;
       u64 sum = 0;
       s->runtime_ns = qstd::add_overflow(s->runtime_ns, elapsed, sum) ? ~u64{0} : sum;
-      if (s->replenish) {
-        s->replenish->charge(now_, Duration{elapsed});
-        if (s->replenish->exhausted_until(now_)) spent_check_ = true;
+      if (!s->unlimited()) {
+        s->charge(now_, Duration{elapsed});
+        if (s->exhausted_until(now_)) spent_check_ = true;
       }
       next = s->charge_parent;
     }
@@ -569,7 +569,7 @@ class KernelStateBase {
     for (u32 depth = 0; depth < kMaxSchedChargeChain && sched; ++depth) {
       const auto* s = arenas_.scheds.get_idx(*sched);
       if (s == nullptr) return qstd::nullopt;
-      if (s->replenish && s->replenish->exhausted_until(now_)) return sched;
+      if (s->exhausted_until(now_)) return sched;
       sched = s->charge_parent;
     }
     return qstd::nullopt;
@@ -683,7 +683,7 @@ class KernelStateBase {
       const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
       const auto* s = arenas_.scheds.get_idx(sidx);
       if (s == nullptr || !s->throttled_head) continue;
-      if (!s->replenish || !s->replenish->exhausted_until(now_)) release_throttled(sidx);
+      if (!s->exhausted_until(now_)) release_throttled(sidx);
     }
   }
 
@@ -711,6 +711,65 @@ class KernelStateBase {
     }
   }
 
+  /// Whether a thread bound to `sched` is ready or running (Swift `schedHasRunnable`).
+  bool sched_has_runnable(SlotIdx<SchedTag> sched) const noexcept {
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto* t = arenas_.threads.get_idx(*SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i)));
+      const auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act == nullptr || act->sched != sched) continue;
+      if (act->exec.holds<ExecReady>() || act->exec.holds<ExecRunning>()) return true;
+    }
+    return false;
+  }
+
+  /// Entry step before throttling (Swift `tcSweep`): a TimeConstraint deadline that passes while
+  /// work waits with budget unspent is a miss; waiting work opens a new window.
+  void tc_sweep() noexcept {
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      auto* s = arenas_.scheds.get_idx_mut(sidx);
+      if (s == nullptr || !s->tc) continue;
+      const bool waiting = sched_has_runnable(sidx);
+      auto& c = *s->tc;
+      if (c.pending_deadline && now_ >= *c.pending_deadline) {
+        if (waiting && c.used.ns < c.budget.ns) ++c.misses;
+        c.pending_deadline.reset();
+      }
+      if (waiting && c.window_over(now_)) c.start_window(now_);
+    }
+  }
+
+  /// TimeConstraint admission (Swift `tcAdmits`): the summed density of every live TimeConstraint
+  /// context but `skip`, plus `candidate`, within `tc_density_ppm * cpus`.
+  bool tc_admits(SlotIdx<SchedTag> skip, const Constraint& candidate) const noexcept {
+    u64 total = candidate.density_ppm();
+    for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
+      const auto sidx = *SlotIdx<SchedTag>::from_raw(static_cast<u32>(i));
+      const auto* s = arenas_.scheds.get_idx(sidx);
+      if (s == nullptr || sidx == skip || !arenas_.scheds.gen_id(sidx) || !s->tc) continue;
+      u64 sum = 0;
+      total = qstd::add_overflow(total, s->tc->density_ppm(), sum) ? ~u64{0} : sum;
+    }
+    return total <= u64{config_.tc_density_ppm} * u64{config_.cpus};
+  }
+
+  /// Re-applies `sched`'s base priority to its bound threads (Swift `rebaseBoundThreads`).
+  void rebase_bound_threads(SlotIdx<SchedTag> sched) noexcept {
+    const auto* s = arenas_.scheds.get_idx(sched);
+    if (s == nullptr) return;
+    const Priority base = s->base_priority();
+    KernelThreadStore ts{&arenas_};
+    for (usize i = 0; i < arenas_.threads.high_water(); ++i) {
+      const auto tidx = *SlotIdx<ThreadTag>::from_raw(static_cast<u32>(i));
+      auto* t = arenas_.threads.get_idx_mut(tidx);
+      auto* act = t ? t->lifecycle.get_if<ThreadActive>() : nullptr;
+      if (act == nullptr || act->sched != sched) continue;
+      t->prio.base = base;
+      if (auto* rdy = act->exec.get_if<ExecReady>()) rdy->queued_level = t->prio.effective();
+      rq_sync(rq_, ts, tidx);
+    }
+  }
+
   /// Budget-driven timer deadlines (Swift `nextWakeup`): the end of each spent window that has
   /// throttled threads, and when the running thread's chain will run out.
   qstd::Optional<Instant> budget_wakeup(CpuId cpu) const noexcept {
@@ -718,8 +777,10 @@ class KernelStateBase {
     auto note = [&](Instant t) noexcept { if (!best || t < *best) best = t; };
     for (usize i = 0; i < arenas_.scheds.high_water(); ++i) {
       const auto* s = arenas_.scheds.get_idx(*SlotIdx<SchedTag>::from_raw(static_cast<u32>(i)));
-      if (s == nullptr || !s->throttled_head || !s->replenish) continue;
-      if (auto until = s->replenish->exhausted_until(now_)) note(*until);
+      if (s == nullptr) continue;
+      if (s->tc && s->tc->pending_deadline) note(*s->tc->pending_deadline);
+      if (!s->throttled_head) continue;
+      if (auto until = s->exhausted_until(now_)) note(*until);
     }
     if (auto cur = current_[cpu.index()]) {
       const auto* t = arenas_.threads.get_idx(cur->idx);
@@ -728,7 +789,7 @@ class KernelStateBase {
       for (u32 depth = 0; depth < kMaxSchedChargeChain && next; ++depth) {
         const auto* s = arenas_.scheds.get_idx(*next);
         if (s == nullptr) break;
-        if (s->replenish) note(now_.saturating_add(s->replenish->remaining(now_)));
+        if (auto rem = s->remaining(now_)) note(now_.saturating_add(*rem));
         next = s->charge_parent;
       }
     }

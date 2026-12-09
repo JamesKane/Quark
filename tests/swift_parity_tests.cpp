@@ -83,7 +83,7 @@ struct Booted {
   Optional<Kernel> k{};
   BootHandles h{};
 
-  Booted() {
+  explicit Booted(BootConfig c = BootConfig{}) : cfg(c) {
     auto r = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
     if (r.has_value()) {
       k = Optional<Kernel>{move(r->kernel)};
@@ -972,6 +972,173 @@ QTEST(killing_a_throttled_thread_unlinks_it) {
   QREQUIRE(status_of(b.sys(syscall::kDomainKill, {dc->comp.r0, 0, 0, 0, 0, 0})) == Status::Ok);
   for (u32 i = 0; i < 8; ++i) (void)tick_to(b, t0 + 200u + i);
   QEXPECT(b.k->check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
+// TimeConstraint scheduling (Swift `TimeConstraintTests`) and workqueue feedback binding
+// ---------------------------------------------------------------------------
+namespace {
+u64 new_sched(Booted& b) {
+  auto r = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  return (r && r->comp.status == Status::Ok) ? r->comp.r0 : 0u;
+}
+Status set_tc(Booted& b, u64 s, u64 budget, u64 constraint, u64 period) {
+  return status_of(b.sys(syscall::kSchedConfigure, {s, 2u, budget, constraint, period, 0}));
+}
+Optional<Exit> start_on(Booted& b, u64 sched) {
+  const u64 base = b.cfg.user.base.raw;
+  auto tc = b.sys(syscall::kThreadCreate,
+                  {HandleId::self_handle().raw(), base + 0x2'0000u, base + 0x3'0000u, 0u, 0, 0});
+  if (!tc || tc->comp.status != Status::Ok) return nullopt;
+  auto st = b.sys(syscall::kThreadStart, {tc->comp.r0, sched, 0u, 0, 0, 0});
+  if (!st) return nullopt;
+  return st->exit;
+}
+Completion info_class(Booted& b, u64 s) {
+  auto r = b.sys(syscall::kSchedInfo, {s, 1u, 0, 0, 0, 0});
+  return r ? r->comp : Completion{Status::Invalid, 0, 0, 0};
+}
+}  // namespace
+
+QTEST(admission_bounds_summed_density) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 a = new_sched(b), bb = new_sched(b), c = new_sched(b);
+  QREQUIRE(a != 0u && bb != 0u && c != 0u);
+  QEXPECT(set_tc(b, a, 400u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, bb, 300u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, c, 1u, 1000u, 2000u) == Status::Conflict);
+  QEXPECT(set_tc(b, a, 390u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, c, 10u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, a, 400u, 1000u, 2000u) == Status::Conflict);
+  (void)b.sys(syscall::kSchedConfigure, {bb, 1u, 0u, 0u, 0, 0});
+  QEXPECT(set_tc(b, a, 400u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, bb, 400u, 1000u, 2000u) == Status::Conflict);
+  (void)b.sys(syscall::kCapDestroy, {a, 0, 0, 0, 0, 0});
+  QEXPECT(set_tc(b, bb, 400u, 1000u, 2000u) == Status::Ok);
+}
+
+QTEST(bound_threads_take_time_constraint_priority) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const auto init = *b.k->current_thread(CpuId::boot());
+  const u64 s = new_sched(b);
+  auto ex = start_on(b, s);
+  QREQUIRE(ex.has_value());
+  QEXPECT(runs(*ex, init));
+  auto r = b.sys(syscall::kSchedConfigure, {s, 2u, 100u, 1000u, 2000u, 0});
+  QREQUIRE(r.has_value() && r->comp.status == Status::Ok);
+  QEXPECT(r->exit.holds<ExitRun>() && r->exit.get<ExitRun>().thread != init);
+  const auto c = info_class(b, s);
+  QEXPECT(c.r1 == kTimeConstraintPriority);
+  QEXPECT(c.r2 == 1u);
+}
+
+QTEST(deadline_passed_without_budget_is_miss) {
+  BootConfig cfg{};
+  cfg.tc_density_ppm = 1'000'000u;
+  Booted b(cfg);
+  QREQUIRE(b.k.has_value());
+  const u64 t0 = b.hw.now_ns;
+  const u64 a = new_sched(b), bb = new_sched(b);
+  QEXPECT(set_tc(b, a, 300u, 600u, 2000u) == Status::Ok);
+  QEXPECT(set_tc(b, bb, 200u, 400u, 2000u) == Status::Ok);
+  const auto init = *b.k->current_thread(CpuId::boot());
+  auto ea = start_on(b, a);
+  QREQUIRE(ea.has_value() && ea->holds<ExitRun>());
+  const auto a_thread = ea->get<ExitRun>().thread;
+  QREQUIRE(a_thread != init);
+  (void)start_on(b, bb);
+
+  const Exit e1 = tick_to(b, t0 + 300u);
+  QREQUIRE(e1.holds<ExitRun>());
+  const auto t1 = e1.get<ExitRun>().thread;
+  QEXPECT(t1 != a_thread && t1 != init);
+  QEXPECT(info_class(b, bb).r0 == 0u);
+  (void)tick_to(b, t0 + 400u);
+  QEXPECT(info_class(b, bb).r0 == 1u);
+  (void)tick_to(b, t0 + 600u);
+  QEXPECT(info_class(b, a).r0 == 0u);
+  (void)tick_to(b, t0 + 900u);
+  QEXPECT(info_class(b, bb).r0 == 1u);
+}
+
+QTEST(time_constraint_needs_the_ceiling_and_fixed_priority_reverts) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 s = new_sched(b);
+  QREQUIRE(set_tc(b, s, 100u, 1000u, 2000u) == Status::Ok);
+  QEXPECT(info_class(b, s).r1 == kTimeConstraintPriority);
+  // Setting a fixed priority makes it a fixed, unlimited context again.
+  QREQUIRE(status_of(b.sys(syscall::kSchedConfigure, {s, 0u, 20u, 0, 0, 0})) == Status::Ok);
+  const auto c = info_class(b, s);
+  QEXPECT(c.r0 == 0u && c.r1 == 20u && c.r2 == 0u);
+  auto& arenas = const_cast<KernelArenas&>(b.k->arenas());
+  for (usize i = 0; i < arenas.scheds.high_water(); ++i) {
+    if (auto* sr = arenas.scheds.get_idx_mut(*SlotIdx<SchedTag>::from_raw(static_cast<u32>(i)))) {
+      sr->ceiling.allow_time_constraint = false;
+    }
+  }
+  QEXPECT(set_tc(b, s, 100u, 1000u, 2000u) == Status::PolicyDenied);
+}
+
+QTEST(workqueue_feedback_binds_and_clears) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 s = new_sched(b);
+  auto sg = b.sys(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(sg.has_value() && sg->comp.status == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {s, 3u, sg->comp.r0, 4u, 0, 0})) == Status::Ok);
+  auto f = b.sys(syscall::kSchedInfo, {s, 2u, 0, 0, 0, 0});
+  QREQUIRE(f.has_value() && f->comp.status == Status::Ok);
+  QEXPECT(f->comp.r0 == 0u && f->comp.r1 == 0u && f->comp.r2 == 0u);
+  // The signal must carry Raise.
+  Array<u8, CopyItem::kSize> ci{};
+  write_u64_le(Span<u8>(ci), 0x08, sg->comp.r0);
+  write_u16_le(Span<u8>(ci), 0x04, SignalRights(SignalRight::Watch).bits);
+  map_scratch(b);
+  put(b, kScratchVa, Span<const u8>(ci));
+  auto cp = b.sys(syscall::kCapCopy, {HandleId::self_handle().raw(), kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(cp.has_value() && cp->comp.r0 == 1u);
+  Array<u8, CopyItem::kSize> back{};
+  QREQUIRE(b.hw.read_user(SlotIdx<DomainTag>::from_raw(0).value(), *UserPtr::from_raw(kScratchVa),
+                          Span<u8>(back)));
+  const u64 watch_only = read_u64_le(Span<u8>(back), 0x10);
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {s, 3u, watch_only, 4u, 0, 0})) ==
+          Status::NoRights);
+  QEXPECT(status_of(b.sys(syscall::kSchedConfigure, {s, 4u, 0, 0, 0, 0})) == Status::Ok);
+}
+
+QTEST(admission_rounds_density_up) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  const u64 a = new_sched(b), c = new_sched(b);
+  // 1/3 is 333333.3 ppm, counted as 333334; with 366667 ppm the sum is 700001 > 700000.
+  QEXPECT(set_tc(b, a, 1u, 3u, 10u) == Status::Ok);
+  QEXPECT(set_tc(b, c, 366'667u, 1'000'000u, 2'000'000u) == Status::Conflict);
+  QEXPECT(set_tc(b, c, 366'666u, 1'000'000u, 2'000'000u) == Status::Ok);
+}
+
+QTEST(deadline_with_no_waiting_work_is_not_a_miss_and_arms_the_timer) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 t0 = b.hw.now_ns;
+  const auto init = *b.k->current_thread(CpuId::boot());
+  auto ws = b.sys(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  const u64 s = new_sched(b);
+  QREQUIRE(set_tc(b, s, 200u, 400u, 2000u) == Status::Ok);
+  auto ex = start_on(b, s);
+  QREQUIRE(ex.has_value() && ex->holds<ExitRun>() && ex->get<ExitRun>().thread != init);
+  // The TimeConstraint thread blocks at once; init runs. Its window (opened at t0) still has a
+  // pending deadline at t0 + 400, so the timer is armed for it.
+  const Exit blk = sim_entry(*b.k, b.hw, CpuId::boot(),
+                             EntrySyscall{syscall::kWaitSetWait, {ws->comp.r0, kScratchVa, 1u, ~u64{0}, 0, 0}});
+  QREQUIRE(runs(blk, init));
+  QEXPECT(b.hw.timers[0] && b.hw.timers[0]->ns == t0 + 400u);
+  (void)tick_to(b, t0 + 400u);
+  QEXPECT(info_class(b, s).r0 == 0u);
 }
 
 QTEST_MAIN("swift_parity")

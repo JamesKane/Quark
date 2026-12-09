@@ -66,8 +66,13 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
   - The last live thread of a domain exiting (`THREAD_EXIT`, or the `TerminateThread` fault disposition) tears the domain down; an unstarted thread counts as live. `THREAD_START` range-checks a pinned CPU before checking the thread's state; a floating thread's home is the boot CPU. A `SuspendRecord` outlives a killed target until its token is closed.
   - `SCHED_BIND` requires a started (`Active`) thread; a created-but-unstarted or dying one returns `INVALID`.
   - **Destroying a context unbinds its threads** (`ThreadActive::sched` becomes empty), following the original kernel's "unscheduled" state. An unbound thread is parked: the run queue never holds it, even when it is `ExecReady`. A running one is descheduled at once, and its completion is delivered when it runs again; a blocked one parks when woken. `SCHED_BIND` to a live context resumes it. A context that later reuses the slot neither counts, charges nor re-prioritises such a thread.
-  - **`SCHED_INFO`** (requires `SchedRight::Info`) returns the original Quark ABI v1 layout: `Time` → (`runtime_ns`, throttles, started threads bound to the context), `Class` → (`0` `Fixed`, priority, `0`), `Feedback` → (runnable, blocked, raises) of bound workqueue feedback. `Feedback` is all zeros because feedback cannot be bound yet.
-  - *Not yet implemented:* `TimeConstraint` (EDF-style) scheduling (`SCHED_CONFIGURE` returns `UNSUPPORTED`), density admission, deadline-miss tracking, and workqueue feedback binding (`SCHED_CONFIGURE` returns `UNSUPPORTED`).
+  - **`SCHED_INFO`** (requires `SchedRight::Info`) returns the original Quark ABI v1 layout: `Time` → (`runtime_ns`, throttles, started threads bound to the context), `Class` → (`0` `Fixed`, priority, `0`), `Feedback` → (runnable, blocked, raises) of bound workqueue feedback.
+  - **TimeConstraint** (`SCHED_CONFIGURE` op 2: budget ≤ constraint ≤ period):
+    - **Priority:** the context's threads run at base priority 97, above every fixed priority.
+    - **Admission:** needs `SchedCeiling.allow_time_constraint` (`POLICY_DENIED`). The summed density (budget / constraint, in ppm, rounded up) of all live TimeConstraint contexts must stay within `BootConfig.tc_density_ppm` (default 700 000) × `cpus`, otherwise `CONFLICT`.
+    - **Windows:** a window opens when work is waiting, or on a charge after the previous window, and sets a deadline `constraint` after its start. A deadline that passes while work waits and budget is unspent counts a miss (`SCHED_INFO(Class)` = `(misses, 97, 1)`). The budget throttles like a replenishing budget, and pending deadlines arm the timer.
+    - **Switching back:** setting a fixed priority turns the context into a fixed, unlimited context; setting a budget turns it into a fixed context at the default priority.
+  - **Workqueue feedback:** op 3 binds a signal (requires `Raise`) and a target concurrency; op 4 clears the binding. `SCHED_INFO(Feedback)` reports the binding's counters, which, as in the original kernel, nothing updates yet.
 
 ---
 
