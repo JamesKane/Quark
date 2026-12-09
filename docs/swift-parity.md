@@ -153,7 +153,7 @@ The Swift kernel at `../quark` became a git repository with fixes made after the
 | SU27 | Objects | `closingTheLastHandleDestroysAnEndpointAndWakesItsReceiver` (c145a81: Swift adopts CA6 for endpoints, signals, WaitSets) | todo |
 | SU28 | Objects | `aCopiedCapInAQueuedCallKeepsItsObjectUntilDelivered` (c145a81: a cap copied into a queued `IPC_CALL` counts as a reference; C++ `ipc.cppm` `CallCapCopied` does not) | todo |
 | SU29 | Objects | `aCopiedCapDiscardedWithItsCallReleasesTheObject` | todo |
-| SU26 | IPC | REPLY_RECV ended by THREAD_SUSPEND / interrupt after replying reports `r1 = 1` (d9189ad; C++ hard-codes 0 in `lifecycle.cppm`) | todo |
+| SU26 | IPC | REPLY_RECV ended by THREAD_SUSPEND / interrupt after replying reports `r1 = 1` (d9189ad; C++ hard-codes 0 in `lifecycle.cppm`) | done: `an_interrupted_reply_recv_after_replying_reports_replied_prior` (`with_replied_prior` on every wake and on THREAD_INTERRUPT) |
 
 ## Deviations (kept deliberately)
 

@@ -22,9 +22,21 @@ class KernelIpcBase : protected KernelMemBase {
   // -------------------------------------------------------------------------
   static constexpr u32 kMaxPiDepth = 4;
 
+  /// Swift `withRepliedPrior` (doc 02 §IPC): when the receive half of REPLY_RECV fails after the
+  /// reply went out, `r1 = 1`, whether it fails at once or later (timeout, endpoint destroyed,
+  /// interrupt).
+  static constexpr Completion with_replied_prior(const ExecState& exec, Completion comp) noexcept {
+    if (comp.status == Status::Ok) return comp;
+    const auto* blk = exec.get_if<ExecBlocked>();
+    const auto* rcv = blk ? blk->reason.get_if<BlockIpcReceive>() : nullptr;
+    if (rcv != nullptr && rcv->replied_prior) comp.r1 = 1u;
+    return comp;
+  }
+
   void wake_thread_with_completion(GenId<ThreadTag> tid, Completion comp) noexcept {
     auto t = arenas_.threads.get_mut(tid);
     if (!t) return;
+    if (const auto* act0 = (*t)->lifecycle.get_if<ThreadActive>()) comp = with_replied_prior(act0->exec, comp);
     (*t)->last_completion = comp;
     if (auto* act = (*t)->lifecycle.get_if<ThreadActive>()) {
       if (act->exec.holds<ExecBlocked>()) {

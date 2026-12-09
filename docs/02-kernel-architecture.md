@@ -103,7 +103,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - **Synchronous `Endpoint`/`Call`/`ReplyToken`:**
   - `ipc_call` validates all arguments and capabilities before allocating a `CallRecord`; moved capabilities are marked `CapSlotReserved` and transferred atomically at `ipc_recv`.
   - Failed `ipc_reply` consumes nothing (linear capabilities cannot be lost).
-  - `ipc_reply_recv` validates the receive endpoint and buffer before replying; if receive fails post-reply, `r1 = 1`.
+  - `ipc_reply_recv` validates the receive endpoint and buffer before replying; if receive fails post-reply, `r1 = 1`, whether it fails at once or later (timeout, endpoint destroyed, `THREAD_INTERRUPT`). Every wake of a post-reply receive with a non-`OK` status goes through `with_replied_prior`.
   - Caller timeout or death moves an in-progress call to `Abandoned`; server/endpoint death wakes callers with `Status::PeerDead` and restores reserved moved caps.
 - **Coalescing `Signal` & `WaitSet`:** Registrations are stored in an intrusive AVL tree keyed by unique `RegKey`; events coalesce in place on a ready queue so notifications are never dropped.
 - **Futex (`AddrWait` / `AddrWake`):** Supports private and shared 32/64-bit waits with priority-inheritance owner handoff.

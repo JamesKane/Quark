@@ -3530,6 +3530,24 @@ QTEST(af_reply_recv_that_times_out_after_replying_reports_replied_prior) {
   QEXPECT(c.has_value() && c->r1 == 1u);
 }
 
+// SU26 (Swift d9189ad `withRepliedPrior`): an interrupt ending REPLY_RECV's receive after the
+// reply went out reports r1 = 1.
+QTEST(an_interrupted_reply_recv_after_replying_reports_replied_prior) {
+  Booted b;
+  QREQUIRE(b.k.has_value());
+  auto s = af_call_in_progress(b, ~u64{0});
+  QREQUIRE(s.has_value());
+  put_in(b, af_dom(b), kScratchVa + 0x800u, Span<const u8>(MsgBlock{}.to_bytes()));
+  const Exit e = sim_entry(*b.k, b.hw, CpuId::boot(),
+                           EntrySyscall{syscall::kIpcReplyRecv, {s->token, s->ep, kScratchVa + 0x800u, ~u64{0}, 0, 0}});
+  QREQUIRE(runs(e, s->client));
+  QEXPECT(status_of(b.sys(syscall::kThreadSuspend, {b.h.init_thread.raw(), 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(status_of(b.sys(syscall::kThreadInterrupt, {b.h.init_thread.raw(), 0, 0, 0, 0, 0})) == Status::Ok);
+  auto c = b.k->last_completion(s->server);
+  QEXPECT(c.has_value() && c->status == Status::Interrupted);
+  QEXPECT(c.has_value() && c->r1 == 1u);
+}
+
 QTEST(af_destroying_an_endpoint_does_not_wake_an_abandoned_caller) {
   Booted b;
   QREQUIRE(b.k.has_value());

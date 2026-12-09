@@ -1643,9 +1643,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                   }
                   if (auto tm = arenas_.threads.get_mut(tres->id)) {
                     if (auto* act = (*tm)->lifecycle.get_if<ThreadActive>()) {
+                      (*tm)->last_completion = with_replied_prior(act->exec, Completion{Status::Interrupted, 0, 0, 0});
                       act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
                     }
-                    (*tm)->last_completion = Completion{Status::Interrupted, 0, 0, 0};
                   }
                 }
               } else if (const auto* inf = act0->exec.get_if<ExecInFault>()) {
