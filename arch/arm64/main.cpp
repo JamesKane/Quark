@@ -696,6 +696,7 @@ struct Arm64Hw {
     }
     tmp.spsr_el1 = (tmp.spsr_el1 & 0xF000'0000ull) | kUserSpsrBase;  // NZCV only; EL0t + FIQ masked
     trap_frames[thr.index()] = tmp;
+    completion_pending[thr.index()] = false;
     return {};
   }
 
