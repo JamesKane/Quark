@@ -32,9 +32,6 @@ _start:
     movw $0x3FB, %dx
     movb $0x03, %al
     outb %al, %dx
-    movw $0x3FA, %dx
-    movb $0xC7, %al
-    outb %al, %dx
     movw $0x3FC, %dx
     movb $0x0B, %al
     outb %al, %dx
