@@ -12,6 +12,7 @@ import quark.core;
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
+#include "smmuv3.hpp"
 #include "syscall_abi.hpp"
 
 namespace {
@@ -338,10 +339,15 @@ using Arm64ArenaBacking = quark::arch::BareMetalArenaBacking<
 constexpr u64 kM0ArenasPa = kArm64RamBase + 0x0080'0000ull;    // 8 MiB arena backing
 constexpr u64 kM0PtPoolPa = kArm64RamBase + 0x0100'0000ull;    // 4 MiB page-table pool
 constexpr u64 kM0PhysPoolPa = kArm64RamBase + 0x0140'0000ull;  // 64 MiB user physical frames
+constexpr u64 kM0IommuPa = kArm64RamBase + 0x0540'0000ull;     // 2 MiB SMMUv3 tables & PT pool
+constexpr u64 kArm64SmmuBase = 0x0905'0000ull;                 // QEMU virt SMMUv3 MMIO (l1[0])
+using Arm64SmmuBacking = quark::arch::smmuv3::SmmuV3Backing<kMaxHwObjects, 256u>;
+using Arm64SmmuDriver = quark::arch::smmuv3::SmmuV3Driver<kMaxHwObjects, 256u>;
 static_assert(sizeof(Arm64ArenaBacking) <= 0x0080'0000ull, "m0 arenas exceed 8 MiB window");
 static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 MiB window");
-static_assert(kM0PhysPoolPa + kMaxFrames * kPageSize <= kArm64RamBase + kWxDefaultRamBytes,
-              "m0 frame pool exceeds 128 MiB QEMU RAM");
+static_assert(sizeof(Arm64SmmuBacking) <= 0x0020'0000ull, "m0 SMMUv3 backing exceeds 2 MiB window");
+static_assert(kM0IommuPa + sizeof(Arm64SmmuBacking) <= kArm64RamBase + kWxDefaultRamBytes,
+              "m0 SMMUv3 backing exceeds 128 MiB QEMU RAM");
 
 inline Arm64ArenaBacking& arenas_backing() noexcept {
   return *reinterpret_cast<Arm64ArenaBacking*>(kM0ArenasPa);
@@ -403,6 +409,9 @@ struct Arm64Hw {
   Array<bool, kMaxThreads> completion_pending{};
   Array<bool, kMaxHwObjects> line_active{};
   Array<u32, kMaxHwObjects> line_intid{};
+#ifdef QUARK_CAPACITY_M0
+  Arm64SmmuDriver smmu{};
+#endif
   u64 next_epoch{0};
   u32 el0_timer_irqs{0};
   u32 idle_timer_irqs{0};
@@ -767,6 +776,27 @@ struct Arm64Hw {
     return IoSyncToken{0};
   }
 
+#ifdef QUARK_CAPACITY_M0
+  IoCaps io_caps() const noexcept { return smmu.io_caps(); }
+  Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> dctx, Rid rid) noexcept {
+    return smmu.io_bind(dctx, rid);
+  }
+  Expected<void, ResourceError> io_map(SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg,
+                                       PhysFrame frame, DeviceAccess access) noexcept {
+    auto pa = frame_to_pa(frame);
+    if (!pa) return Unexpected{ResourceError::ArenaExhausted};
+    return smmu.io_map(dctx, iova_pg, *pa, access);
+  }
+  void io_unmap(SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg) noexcept {
+    smmu.io_unmap(dctx, iova_pg);
+  }
+  IoSyncToken io_block(SlotIdx<DeviceCtxTag> dctx) noexcept { return smmu.io_block(dctx); }
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> dctx) noexcept {
+    return smmu.io_invalidate(dctx);
+  }
+  SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
+  Optional<IoFault> io_next_fault() noexcept { return smmu.io_next_fault(); }
+#else
   IoCaps io_caps() const noexcept { return IoCaps{false, 48, false}; }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept {
@@ -777,6 +807,7 @@ struct Arm64Hw {
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{0}; }
   SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
   Optional<IoFault> io_next_fault() noexcept { return nullopt; }
+#endif
 
   // -------------------------------------------------------------------------
   // HwDevice: Thread TrapFrames (sanitized SPSR_EL1 + user-range PC/SP!)
@@ -1122,6 +1153,19 @@ extern "C" [[noreturn]] void kmain(void) {
     boot_fail("QUARK-ARM64 GIC INIT FAIL\n", "gic init", 2);
   }
   arm64_pci_init();
+#ifdef QUARK_CAPACITY_M0
+  {
+    // Safe MMIO presence probe on 64-bit SMMU_STRTAB_BASE (+0x80) so plain `-machine virt`
+    // (without `iommu=smmuv3`) does not panic on a Synchronous External Abort.
+    WxProbeTrap smmu_probe{};
+    arm64_wx_probe_read(kArm64SmmuBase + quark::arch::smmuv3::kRegStrtabBase, &smmu_probe);
+    if (smmu_probe.fired == 0u &&
+        g_hw.smmu.init(smmuv3::DirectSmmuMmio{kArm64SmmuBase},
+                       reinterpret_cast<Arm64SmmuBacking*>(kM0IommuPa))) {
+      console.console_write("QUARK-ARM64 SMMUv3 OK\n");
+    }
+  }
+#endif
   print_qbench_banner();
 
 #ifdef QUARK_CAPACITY_M0

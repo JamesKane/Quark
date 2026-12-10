@@ -21,6 +21,8 @@ void arch_console_write(const char*) {}
 
 #include "bare_metal_runtime.hpp"
 #include "pci_ecam.hpp"
+#include "smmuv3.hpp"
+#include "vtd.hpp"
 
 namespace {
 
@@ -294,11 +296,133 @@ void test_k4_pci_ecam_and_boot_config() {
   CHECK(k.check_invariants().has_value());
 }
 
+void test_k4_smmuv3_and_vtd_drivers() {
+  // 1. Mock ARM SMMUv3 MMIO verifying init, STE/CD encoding, Stage-1 map/unmap/block, CMDQ sync, EVENTQ fault
+  struct MockSmmuMmio {
+    u32 idr0{(1u << 1u) | (1u << 3u)};  // S1P=1, AArch64 TTF=1
+    u32 idr5{2u};                       // OAS=40-bit
+    u32 cr0{0};
+    u32 irq_ctrl{0};
+    u32 cmdq_prod{0};
+    u32 cmdq_cons{0};
+    u32 eventq_prod{0};
+    u32 eventq_cons{0};
+    u64 strtab_base{0};
+    u32 cmds_executed{0};
+
+    u32 read32(u32 off) const noexcept {
+      switch (off) {
+        case quark::arch::smmuv3::kRegIdr0: return idr0;
+        case quark::arch::smmuv3::kRegIdr5: return idr5;
+        case quark::arch::smmuv3::kRegCr0Ack: return cr0;
+        case quark::arch::smmuv3::kRegIrqCtrlAck: return irq_ctrl;
+        case quark::arch::smmuv3::kRegCmdqCons: return cmdq_cons;
+        case quark::arch::smmuv3::kRegEventqProd: return eventq_prod;
+        default: return 0u;
+      }
+    }
+    void write32(u32 off, u32 val) noexcept {
+      switch (off) {
+        case quark::arch::smmuv3::kRegCr0: cr0 = val; break;
+        case quark::arch::smmuv3::kRegIrqCtrl: irq_ctrl = val; break;
+        case quark::arch::smmuv3::kRegCmdqProd:
+          cmdq_prod = val;
+          cmdq_cons = val;  // Synchronous execution in mock
+          ++cmds_executed;
+          break;
+        case quark::arch::smmuv3::kRegEventqCons: eventq_cons = val; break;
+        default: break;
+      }
+    }
+    void write64(u32 off, u64 val) noexcept {
+      if (off == quark::arch::smmuv3::kRegStrtabBase) strtab_base = val;
+    }
+    void barrier_write() noexcept {}
+    void barrier_full() noexcept {}
+  };
+
+  auto* smmu_backing = new quark::arch::smmuv3::SmmuV3Backing<8u, 32u>{};
+  MockSmmuMmio smmu_mmio{};
+  quark::arch::smmuv3::SmmuV3Driver<8u, 32u, MockSmmuMmio> smmu{};
+  CHECK(smmu.init(smmu_mmio, smmu_backing));
+  CHECK(smmu.active());
+  CHECK(smmu.io_caps().confines && smmu.io_caps().iova_bits == 39u);
+
+  const auto dctx0 = *SlotIdx<DeviceCtxTag>::from_raw(0u);
+  CHECK(smmu.io_bind(dctx0, Rid{0x10u}).has_value());
+  CHECK((smmu_backing->strtab[0x10u].dw[0] & 0xFu) == 0xBu);  // V=1, Config=0b101
+  CHECK(smmu.io_map(dctx0, IoPage{0x100u}, 0x4200'0000ull, DeviceAccess::ReadWrite).has_value());
+  const u64 pte = smmu.debug_read_pte(0u, 0x0010'0000ull);
+  CHECK((pte & quark::arch::smmuv3::kPteAddrMask) == 0x4200'0000ull);
+  CHECK((pte & quark::arch::smmuv3::kPteApRw) != 0u);
+  smmu.io_unmap(dctx0, IoPage{0x100u});
+  CHECK(smmu.debug_read_pte(0u, 0x0010'0000ull) == 0ull);
+  (void)smmu.io_invalidate(dctx0);
+  (void)smmu.io_block(dctx0);
+  CHECK((smmu_backing->strtab[0x10u].dw[0] & 1ull) == 0ull);  // V=0 fail-closed
+  delete smmu_backing;
+
+  // 2. Mock Intel VT-d MMIO verifying init, Root/Context entries, 4-level SLPT map/unmap/block
+  struct MockVtdMmio {
+    u32 ver{0x10u};
+    u64 cap{(4ull << 8u) | (16ull << 24u) | (1ull << 40u)};  // SAGAW=48b, FRO=0x100, NFR=2
+    u64 ecap{(32ull << 8u)};                                 // IRO=0x200
+    u32 gsts{0};
+    u64 rtaddr{0};
+    u64 ccmd{0};
+    u64 iotlb{0};
+
+    u32 read32(u32 off) const noexcept {
+      if (off == quark::arch::vtd::kRegVer) return ver;
+      if (off == quark::arch::vtd::kRegGsts) return gsts;
+      return 0u;
+    }
+    u64 read64(u32 off) const noexcept {
+      if (off == quark::arch::vtd::kRegCap) return cap;
+      if (off == quark::arch::vtd::kRegEcap) return ecap;
+      if (off == quark::arch::vtd::kRegCcmd) return ccmd & ~(1ull << 63u);
+      if (off == 0x208u) return iotlb & ~(1ull << 63u);
+      return 0ull;
+    }
+    void write32(u32 off, u32 val) noexcept {
+      if (off == quark::arch::vtd::kRegGcmd) gsts = val;
+    }
+    void write64(u32 off, u64 val) noexcept {
+      if (off == quark::arch::vtd::kRegRtaddr) rtaddr = val;
+      if (off == quark::arch::vtd::kRegCcmd) ccmd = val;
+      if (off == 0x208u) iotlb = val;
+    }
+    void barrier() noexcept {}
+  };
+
+  auto* vtd_backing = new quark::arch::vtd::VtdBacking<8u, 32u>{};
+  MockVtdMmio vtd_mmio{};
+  quark::arch::vtd::VtdDriver<8u, 32u, MockVtdMmio> vtd{};
+  CHECK(vtd.init(vtd_mmio, vtd_backing));
+  CHECK(vtd.active() && vtd.four_level());
+  CHECK(vtd.io_caps().confines && vtd.io_caps().iova_bits == 48u);
+
+  CHECK(vtd.io_bind(dctx0, Rid{0x18u}).has_value());
+  CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 1ull);
+  CHECK(vtd.io_map(dctx0, IoPage{0x200u}, 0x0300'0000ull, DeviceAccess::ReadOnly).has_value());
+  const u64 spte = vtd.debug_read_pte(0u, 0x0020'0000ull);
+  CHECK((spte & quark::arch::vtd::kSlptAddrMask) == 0x0300'0000ull);
+  CHECK((spte & (quark::arch::vtd::kSlptRead | quark::arch::vtd::kSlptWrite)) ==
+        quark::arch::vtd::kSlptRead);
+  vtd.io_unmap(dctx0, IoPage{0x200u});
+  CHECK(vtd.debug_read_pte(0u, 0x0020'0000ull) == 0ull);
+  (void)vtd.io_invalidate(dctx0);
+  (void)vtd.io_block(dctx0);
+  CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 0ull);
+  delete vtd_backing;
+}
+
 }  // namespace
 
 int main() {
   test_k8_board_lease_and_root_image();
   test_k4_pci_ecam_and_boot_config();
+  test_k4_smmuv3_and_vtd_drivers();
   if (g_failures != 0) {
     std::fprintf(stderr, "k1_k8_boot_tests: %d failure(s)\n", g_failures);
     return 1;

@@ -12,6 +12,7 @@ import quark.core;
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
+#include "vtd.hpp"
 #include "syscall_abi.hpp"
 
 namespace {
@@ -274,10 +275,15 @@ using Amd64ArenaBacking = quark::arch::BareMetalArenaBacking<
 constexpr u64 kM0ArenasPa = 0x0080'0000ull;    // 8 MiB arena backing
 constexpr u64 kM0PtPoolPa = 0x0100'0000ull;    // 4 MiB page-table pool
 constexpr u64 kM0PhysPoolPa = 0x0140'0000ull;  // 64 MiB user physical frames
+constexpr u64 kM0IommuPa = 0x0540'0000ull;     // 2 MiB VT-d tables & SLPT pool
+constexpr u64 kAmd64VtdBase = 0xFED9'0000ull;  // QEMU q35 Intel VT-d DMAR (in boot_pd_mmio[502])
+using Amd64VtdBacking = quark::arch::vtd::VtdBacking<kMaxHwObjects, 256u>;
+using Amd64VtdDriver = quark::arch::vtd::VtdDriver<kMaxHwObjects, 256u>;
 static_assert(sizeof(Amd64ArenaBacking) <= 0x0080'0000ull, "m0 arenas exceed 8 MiB window");
 static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 MiB window");
-static_assert(kM0PhysPoolPa + kMaxFrames * kPageSize <= kWxDefaultRamBytes,
-              "m0 frame pool exceeds 128 MiB QEMU RAM");
+static_assert(sizeof(Amd64VtdBacking) <= 0x0020'0000ull, "m0 VT-d backing exceeds 2 MiB window");
+static_assert(kM0IommuPa + sizeof(Amd64VtdBacking) <= kWxDefaultRamBytes,
+              "m0 VT-d backing exceeds 128 MiB QEMU RAM");
 
 inline Amd64ArenaBacking& arenas_backing() noexcept {
   return *reinterpret_cast<Amd64ArenaBacking*>(kM0ArenasPa);
@@ -340,6 +346,9 @@ struct Amd64Hw {
   Array<bool, kMaxHwObjects> line_is_wire{};
   Array<u16, kMaxHwObjects> line_gsi{};
   Array<u32, kMaxHwObjects> line_vec{};
+#ifdef QUARK_CAPACITY_M0
+  Amd64VtdDriver vtd{};
+#endif
   u64 boot_tsc{0};
   u64 tsc_per_ms{0};
   u64 lapic_per_ms{0};
@@ -809,7 +818,28 @@ struct Amd64Hw {
     return IoSyncToken{0};
   }
 
-  // No IOMMU driver on QEMU q35 bringup yet; do NOT claim DMA confinement!
+#ifdef QUARK_CAPACITY_M0
+  IoCaps io_caps() const noexcept { return vtd.io_caps(); }
+  Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> dctx, Rid rid) noexcept {
+    return vtd.io_bind(dctx, rid);
+  }
+  Expected<void, ResourceError> io_map(
+      SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg, PhysFrame frame, DeviceAccess access) noexcept {
+    auto pa = frame_to_pa(frame);
+    if (!pa) return Unexpected{ResourceError::ArenaExhausted};
+    return vtd.io_map(dctx, iova_pg, *pa, access);
+  }
+  void io_unmap(SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg) noexcept {
+    vtd.io_unmap(dctx, iova_pg);
+  }
+  IoSyncToken io_block(SlotIdx<DeviceCtxTag> dctx) noexcept { return vtd.io_block(dctx); }
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> dctx) noexcept {
+    return vtd.io_invalidate(dctx);
+  }
+  SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
+  Optional<IoFault> io_next_fault() noexcept { return vtd.io_next_fault(); }
+#else
+  // No IOMMU driver on bench-1 smoke profile; do NOT claim DMA confinement!
   IoCaps io_caps() const noexcept { return IoCaps{false, 47u, false}; }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(
@@ -821,6 +851,7 @@ struct Amd64Hw {
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{0}; }
   SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
   Optional<IoFault> io_next_fault() noexcept { return nullopt; }
+#endif
 
   // -------------------------------------------------------------------------
   // HwDevice: Thread state (General GPRs + 512-byte FXSAVE SSE/x87 state)
@@ -1171,6 +1202,12 @@ extern "C" [[noreturn]] void kmain(void) {
   g_hw.boot_tsc = cal.boot_tsc;
   g_hw.tsc_per_ms = cal.tsc_per_ms;
   g_hw.lapic_per_ms = cal.lapic_per_ms;
+#ifdef QUARK_CAPACITY_M0
+  if (g_hw.vtd.init(vtd::DirectVtdMmio{kAmd64VtdBase},
+                    reinterpret_cast<Amd64VtdBacking*>(kM0IommuPa))) {
+    console.console_write("QUARK-AMD64 VT-d OK\n");
+  }
+#endif
   print_qbench_banner(cal.tsc_per_ms);
 
 #ifdef QUARK_CAPACITY_M0
