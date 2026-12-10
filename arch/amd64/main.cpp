@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "pci_ecam.hpp"
 #include "syscall_abi.hpp"
 
 namespace {
@@ -65,6 +66,8 @@ constexpr usize kMaxEndpoints = 256;
 constexpr usize kMaxSignals = 64;
 constexpr usize kMaxScheds = 64;
 constexpr usize kMaxSuspends = 32;
+constexpr usize kMaxHwObjects = 30;   // Vectors 33..62 (fits IDT 33..63 device IRQ range)
+constexpr usize kMaxWaitSets = 32;
 constexpr usize kMaxFrames = 16384;   // 64 MiB user physical RAM pool
 constexpr usize kMaxPtPages = 1024;   // 4 MiB Ring 3 page-table pool
 #else
@@ -81,6 +84,8 @@ constexpr usize kMaxEndpoints = 8;
 constexpr usize kMaxSignals = 8;
 constexpr usize kMaxScheds = 8;
 constexpr usize kMaxSuspends = 8;
+constexpr usize kMaxHwObjects = 4;
+constexpr usize kMaxWaitSets = 4;
 constexpr usize kMaxFrames = 64;
 constexpr usize kMaxPtPages = 64;
 #endif
@@ -106,9 +111,47 @@ constexpr u32 kLapicInitCnt = 0x380u;
 constexpr u32 kLapicCurCnt = 0x390u;
 constexpr u32 kLapicDivCfg = 0x3E0u;
 constexpr u32 kTimerVec = 32u;
+constexpr u32 kDeviceVecBase = 33u;
+constexpr u64 kIoapicBase = 0xFEC0'0000ull;  // Mapped in boot_pd_mmio[502], U=0, NX
+[[maybe_unused]] constexpr u64 kAmd64PciMmioBase = 0x8000'0000ull;
+[[maybe_unused]] constexpr u64 kAmd64PciMmioSize = 0x7EC0'0000ull;  // 0x8000'0000..0xFEBF'FFFF (below IOAPIC)
 
 inline volatile u32* lapic_reg(u32 off) noexcept {
   return reinterpret_cast<volatile u32*>(kLapicBase + off);
+}
+
+inline u32 ioapic_read(u32 reg) noexcept {
+  *reinterpret_cast<volatile u32*>(kIoapicBase + 0x00u) = reg;
+  return *reinterpret_cast<const volatile u32*>(kIoapicBase + 0x10u);
+}
+
+inline void ioapic_write(u32 reg, u32 val) noexcept {
+  *reinterpret_cast<volatile u32*>(kIoapicBase + 0x00u) = reg;
+  *reinterpret_cast<volatile u32*>(kIoapicBase + 0x10u) = val;
+}
+
+inline void ioapic_set_mask(u16 gsi, bool masked) noexcept {
+  if (gsi >= 24u) return;
+  const u32 reg = 0x10u + static_cast<u32>(gsi) * 2u;
+  u32 lo = ioapic_read(reg);
+  if (masked) {
+    lo |= (1u << 16u);
+  } else {
+    lo &= ~(1u << 16u);
+  }
+  ioapic_write(reg, lo);
+}
+
+inline void ioapic_route(u16 gsi, u32 vec, TriggerMode trigger) noexcept {
+  if (gsi >= 24u || vec < kDeviceVecBase || vec > 63u) return;
+  const u32 reg_lo = 0x10u + static_cast<u32>(gsi) * 2u;
+  const u32 reg_hi = reg_lo + 1u;
+  u32 lo = vec & 0xFFu;
+  if (trigger == TriggerMode::Level) {
+    lo |= (1u << 13u) | (1u << 15u);  // Active-low, level-triggered (PCI INTx)
+  }
+  ioapic_write(reg_hi, 0u);  // Physical destination: BSP APIC ID 0
+  ioapic_write(reg_lo, lo);  // Unmasked
 }
 
 inline void outb(u16 port, u8 val) noexcept {
@@ -222,7 +265,8 @@ FaultInfo decode_ring3_exception(u64 vec, u64 err, u64 cr2, u64 rip) noexcept {
 
 using Amd64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxDomains, kMaxThreads, kMaxMemories, kMaxPageChunks, kMaxRegions, kMaxMappings,
-    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends>;
+    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
+    kMaxHwObjects, kMaxWaitSets>;
 
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
@@ -292,14 +336,35 @@ struct Amd64Hw {
   Array<u64*, kMaxDomains> domain_pml4{};
   Array<Amd64TrapFrame, kMaxThreads> trap_frames{};
   Array<bool, kMaxThreads> completion_pending{};
+  Array<bool, kMaxHwObjects> line_active{};
+  Array<bool, kMaxHwObjects> line_is_wire{};
+  Array<u16, kMaxHwObjects> line_gsi{};
+  Array<u32, kMaxHwObjects> line_vec{};
   u64 boot_tsc{0};
   u64 tsc_per_ms{0};
   u64 lapic_per_ms{0};
   u64 next_epoch{0};
   u32 ring3_timer_irqs{0};
   u32 idle_timer_irqs{0};
+  u32 line_irqs{0};
   u32 mark_mask{0};
   bool timer_armed{false};
+
+  bool has_active_lines() const noexcept {
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i]) return true;
+    }
+    return false;
+  }
+
+  Optional<SlotIdx<LineTag>> find_line_by_vec(u32 vec) const noexcept {
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i] && line_vec[i] == vec) {
+        return SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+      }
+    }
+    return nullopt;
+  }
 
   static Optional<u64> frame_to_pa(PhysFrame f) noexcept {
     if (f.addr.raw < kPageSize || (f.addr.raw & (kPageSize - 1ull)) != 0u) return nullopt;
@@ -636,11 +701,47 @@ struct Amd64Hw {
   }
 
   // -------------------------------------------------------------------------
-  // HwDevice: PCI/Port/IRQ/IOMMU stubs (QEMU q35 bringup)
+  // HwDevice: PCI Mechanism #1 (0xCF8/0xCFC), Port I/O, IOAPIC & LAPIC MSI (K4)
   // -------------------------------------------------------------------------
-  u32 config_read(Rid, u16, AccessWidth) noexcept { return 0u; }
-  void config_write(Rid, u16, AccessWidth, u32) noexcept {}
-  void function_control(Rid, FunctionMode) noexcept {}
+  static u32 pci_cf8_addr(Rid rid, u16 offset) noexcept {
+    return 0x8000'0000u | (static_cast<u32>(rid.raw) << 8u) | static_cast<u32>(offset & 0xFCu);
+  }
+
+  u32 config_read(Rid rid, u16 offset, AccessWidth width) noexcept {
+    const u32 bytes = static_cast<u32>(width);
+    if (static_cast<u32>(offset) + bytes > 256u || (offset & (bytes - 1u)) != 0u) {
+      return 0xFFFF'FFFFu;
+    }
+    outl(0x0CF8u, pci_cf8_addr(rid, offset));
+    const u16 data_port = static_cast<u16>(0x0CFCu + (offset & 3u));
+    switch (width) {
+      case AccessWidth::B1: return inb(data_port);
+      case AccessWidth::B2: return inw(data_port);
+      case AccessWidth::B4: return inl(data_port);
+    }
+    return 0xFFFF'FFFFu;
+  }
+
+  void config_write(Rid rid, u16 offset, AccessWidth width, u32 val) noexcept {
+    const u32 bytes = static_cast<u32>(width);
+    if (static_cast<u32>(offset) + bytes > 256u || (offset & (bytes - 1u)) != 0u) {
+      return;
+    }
+    outl(0x0CF8u, pci_cf8_addr(rid, offset));
+    const u16 data_port = static_cast<u16>(0x0CFCu + (offset & 3u));
+    switch (width) {
+      case AccessWidth::B1: outb(data_port, static_cast<u8>(val)); break;
+      case AccessWidth::B2: outw(data_port, static_cast<u16>(val)); break;
+      case AccessWidth::B4: outl(data_port, val); break;
+    }
+  }
+
+  void function_control(Rid rid, FunctionMode mode) noexcept {
+    auto rd = [this](Rid r, u16 off, AccessWidth w) noexcept { return config_read(r, off, w); };
+    auto wr = [this](Rid r, u16 off, AccessWidth w, u32 v) noexcept { config_write(r, off, w, v); };
+    pci_apply_function_control(rd, wr, rid, mode);
+  }
+
   u32 port_read(u16 port, AccessWidth width) noexcept {
     switch (width) {
       case AccessWidth::B1: return inb(port);
@@ -658,16 +759,55 @@ struct Amd64Hw {
   }
 
   Expected<MsiMessage, ValidationError> msi_route(
-      SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
-    return MsiMessage{PhysAddr{0}, 0u};
+      SlotIdx<LineTag> line, Rid, u16, CpuId) noexcept {
+    if (line.index() >= kMaxHwObjects) return Unexpected{ValidationError::InvalidRange};
+    const u32 vec = kDeviceVecBase + static_cast<u32>(line.index());
+    line_active[line.index()] = true;
+    line_is_wire[line.index()] = false;
+    line_gsi[line.index()] = 0u;
+    line_vec[line.index()] = vec;
+    // x86 LAPIC MSI: physical destination APIC ID 0, edge-triggered fixed vector
+    return MsiMessage{PhysAddr{kLapicBase}, vec};
   }
+
   Expected<void, ValidationError> wire_route(
-      SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+      SlotIdx<LineTag> line, u16 wire, TriggerMode trigger, CpuId) noexcept {
+    if (line.index() >= kMaxHwObjects || wire >= 24u) {
+      return Unexpected{ValidationError::InvalidRange};
+    }
+    const u32 vec = kDeviceVecBase + static_cast<u32>(line.index());
+    line_active[line.index()] = true;
+    line_is_wire[line.index()] = true;
+    line_gsi[line.index()] = wire;
+    line_vec[line.index()] = vec;
+    ioapic_route(wire, vec, trigger);
     return {};
   }
-  void line_mask(SlotIdx<LineTag>) noexcept {}
-  void line_unmask(SlotIdx<LineTag>) noexcept {}
-  IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
+
+  void line_mask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()] && line_is_wire[line.index()]) {
+      ioapic_set_mask(line_gsi[line.index()], true);
+    }
+  }
+
+  void line_unmask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()] && line_is_wire[line.index()]) {
+      ioapic_set_mask(line_gsi[line.index()], false);
+    }
+  }
+
+  IoSyncToken line_unroute(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()]) {
+      if (line_is_wire[line.index()]) {
+        ioapic_set_mask(line_gsi[line.index()], true);
+      }
+      line_active[line.index()] = false;
+      line_is_wire[line.index()] = false;
+      line_gsi[line.index()] = 0u;
+      line_vec[line.index()] = 0u;
+    }
+    return IoSyncToken{0};
+  }
 
   // No IOMMU driver on QEMU q35 bringup yet; do NOT claim DMA confinement!
   IoCaps io_caps() const noexcept { return IoCaps{false, 47u, false}; }
@@ -1056,6 +1196,8 @@ extern "C" [[noreturn]] void kmain(void) {
   }
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB Ring 3 stack below child stacks
+  cfg.pci_mmio0 = PhysRange::create(PhysAddr{kAmd64PciMmioBase}, kAmd64PciMmioSize);
+  cfg.pci_wire_range = WireRange{0u, 23u};
   if (bootfs_img.size() > 0u) {
     cfg.root_image_va = 0x0001'1000'0000ull;
     cfg.root_image_len = bootfs_img.size();
@@ -1101,15 +1243,23 @@ extern "C" [[noreturn]] void kmain(void) {
       }
 
       if (cur_exit.holds<ExitIdle>()) {
-        if (!g_hw.timer_armed) {
+        if (!g_hw.timer_armed && !g_hw.has_active_lines()) {
           console.console_write("QUARK-AMD64 RING3 FAIL (idle no timer)\n");
           break;
         }
-        amd64_wait_idle_irq();
-        lapic_timer_disable();
-        g_hw.timer_armed = false;
-        ++g_hw.idle_timer_irqs;
-        cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        const u64 wake_vec = amd64_wait_idle_irq();
+        if (wake_vec == kTimerVec) {
+          lapic_timer_disable();
+          g_hw.timer_armed = false;
+          ++g_hw.idle_timer_irqs;
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(wake_vec))) {
+          ++g_hw.line_irqs;
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
+          lapic_eoi();
+        } else {
+          lapic_eoi();
+        }
         continue;
       }
 
@@ -1165,6 +1315,10 @@ extern "C" [[noreturn]] void kmain(void) {
           ++g_hw.ring3_timer_irqs;
           lapic_eoi();
           cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(tr.vec))) {
+          ++g_hw.line_irqs;
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
+          lapic_eoi();
         } else {
           amd64_ring0_panic(tr.vec, tr.err, tf->rip, tr.cr2);
         }

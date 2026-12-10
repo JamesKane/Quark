@@ -20,6 +20,7 @@ void arch_console_write(const char*) {}
 }
 
 #include "bare_metal_runtime.hpp"
+#include "pci_ecam.hpp"
 
 namespace {
 
@@ -166,10 +167,138 @@ void test_k8_board_lease_and_root_image() {
   CHECK(std::memcmp(bf_read, fake_bootfs, sizeof(fake_bootfs)) == 0);
 }
 
+void test_k4_pci_ecam_and_boot_config() {
+  // 1. Verify ECAM address math (BDF -> bus<<20 | dev<<15 | fn<<12 | off)
+  CHECK(quark::arch::pci_ecam_addr(0x3000'0000ull, Rid{0x0000u}, 0x00u) == 0x3000'0000ull);
+  CHECK(quark::arch::pci_ecam_addr(0x40'1000'0000ull, Rid{static_cast<u16>((2u << 8u) | (5u << 3u) | 3u)},
+                                   0x40u) ==
+        0x40'1000'0000ull + (2ull << 20u) + (5ull << 15u) + (3ull << 12u) + 0x40ull);
+
+  // 2. Synthetic bus-0 PCI config space with:
+  //    - 00:00.0 host bridge (class 0x06, skipped by BAR allocator)
+  //    - 00:01.0 virtio endpoint with 32-bit 4 KiB BAR0 + 64-bit 16 KiB BAR4
+  struct FakeDev {
+    bool present{false};
+    u8 cfg[256]{};
+    u32 bar_mask[6]{};
+    u32 bar_flags[6]{};
+  };
+  FakeDev devs[32]{};
+  auto put16 = [](u8* p, u16 off, u16 v) {
+    p[off] = static_cast<u8>(v & 0xFFu);
+    p[off + 1] = static_cast<u8>(v >> 8u);
+  };
+  auto put32 = [](u8* p, u16 off, u32 v) {
+    for (u16 i = 0; i < 4; ++i) p[off + i] = static_cast<u8>((v >> (i * 8u)) & 0xFFu);
+  };
+  auto get32 = [](const u8* p, u16 off) -> u32 {
+    return static_cast<u32>(p[off]) | (static_cast<u32>(p[off + 1]) << 8u) |
+           (static_cast<u32>(p[off + 2]) << 16u) | (static_cast<u32>(p[off + 3]) << 24u);
+  };
+
+  // Host bridge 00:00.0
+  devs[0].present = true;
+  put16(devs[0].cfg, 0x00u, 0x1B36u);
+  put16(devs[0].cfg, 0x02u, 0x0008u);
+  devs[0].cfg[0x0Bu] = 0x06u;
+
+  // Virtio endpoint 00:01.0
+  devs[1].present = true;
+  put16(devs[1].cfg, 0x00u, 0x1AF4u);
+  put16(devs[1].cfg, 0x02u, 0x1044u);
+  put16(devs[1].cfg, 0x04u, 0x0007u);
+  devs[1].cfg[0x0Bu] = 0x00u;
+  devs[1].bar_mask[0] = 0xFFFF'F000u;  // 4 KiB 32-bit MMIO BAR0
+  devs[1].bar_flags[0] = 0x0u;
+  devs[1].bar_mask[4] = 0xFFFF'C000u;  // 16 KiB 64-bit MMIO BAR4/5
+  devs[1].bar_flags[4] = 0xCu;         // 64-bit prefetchable
+  devs[1].bar_mask[5] = 0xFFFF'FFFFu;
+  put32(devs[1].cfg, 0x20u, 0xCu);
+
+  auto rd = [&](Rid rid, u16 off, AccessWidth w) noexcept -> u32 {
+    const u16 dev = static_cast<u16>((rid.raw >> 3u) & 0x1Fu);
+    const u16 fn = static_cast<u16>(rid.raw & 7u);
+    if (rid.bus() != 0u || fn != 0u || !devs[dev].present || off >= 256u) {
+      return 0xFFFF'FFFFu;
+    }
+    const u32 v = get32(devs[dev].cfg, static_cast<u16>(off & ~3u));
+    const u32 shift = (off & 3u) * 8u;
+    switch (w) {
+      case AccessWidth::B1: return (v >> shift) & 0xFFu;
+      case AccessWidth::B2: return (v >> shift) & 0xFFFFu;
+      case AccessWidth::B4: return v;
+    }
+    return 0xFFFF'FFFFu;
+  };
+  auto wr = [&](Rid rid, u16 off, AccessWidth w, u32 val) noexcept {
+    const u16 dev = static_cast<u16>((rid.raw >> 3u) & 0x1Fu);
+    const u16 fn = static_cast<u16>(rid.raw & 7u);
+    if (rid.bus() != 0u || fn != 0u || !devs[dev].present || off >= 256u) return;
+    if (w == AccessWidth::B4 && off >= 0x10u && off < 0x28u) {
+      const usize b = (off - 0x10u) / 4u;
+      const u32 masked = (val & devs[dev].bar_mask[b]) | devs[dev].bar_flags[b];
+      put32(devs[dev].cfg, off, masked);
+      return;
+    }
+    if (w == AccessWidth::B2) {
+      put16(devs[dev].cfg, off, static_cast<u16>(val));
+    } else if (w == AccessWidth::B4) {
+      put32(devs[dev].cfg, off, val);
+    } else {
+      devs[dev].cfg[off] = static_cast<u8>(val);
+    }
+  };
+
+  const u32 found = quark::arch::pci_assign_bus0_bars(rd, wr, 0x4000'0000ull, 0x4000'0000ull);
+  CHECK(found == 2u);
+  // BAR0 assigned at 0x4000'0000 (4 KiB), BAR4 naturally aligned to 16 KiB at 0x4000'4000
+  CHECK((get32(devs[1].cfg, 0x10u) & ~0xFu) == 0x4000'0000u);
+  CHECK((get32(devs[1].cfg, 0x20u) & ~0xFu) == 0x4000'4000u);
+  CHECK(get32(devs[1].cfg, 0x24u) == 0u);
+  CHECK((rd(Rid{8u}, 0x04u, AccessWidth::B2) & 0x07u) == 0u);  // Decode disabled until claimed
+
+  // 3. Verify pci_apply_function_control toggles MEM and BUS_MASTER bits
+  quark::arch::pci_apply_function_control(rd, wr, Rid{8u}, FunctionMode::Decode);
+  CHECK((rd(Rid{8u}, 0x04u, AccessWidth::B2) & 0x07u) == 0x02u);
+  quark::arch::pci_apply_function_control(rd, wr, Rid{8u}, FunctionMode::DecodeAndMaster);
+  CHECK((rd(Rid{8u}, 0x04u, AccessWidth::B2) & 0x07u) == 0x06u);
+  quark::arch::pci_apply_function_control(rd, wr, Rid{8u}, FunctionMode::Off);
+  CHECK((rd(Rid{8u}, 0x04u, AccessWidth::B2) & 0x07u) == 0x00u);
+
+  // 4. Verify BootConfig::pci_mmio0 and pci_wire_range propagate into BootInfo::pci
+  HostKernelBacking backing(HostKernelCapacities::standard());
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.pci_mmio0 = PhysRange::create(PhysAddr{0x4000'0000ull}, 0x4000'0000ull);
+  cfg.pci_wire_range = WireRange{32u, 127u};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  CHECK(booted.has_value());
+  if (!booted) return;
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0u).value();
+  Array<u8, BootInfo::kSize> raw{};
+  CHECK(hw.read_user(root_dom, booted->handles.boot_info_va, Span<u8>{raw.data(), raw.size()})
+            .has_value());
+  const BootInfo bi = BootInfo::from_bytes(Span<const u8>{raw.data(), raw.size()});
+  CHECK(bi.pci.mmio_base[0] == 0x4000'0000ull);
+  CHECK(bi.pci.mmio_len[0] == 0x4000'0000ull);
+  // Wire 31 must be rejected (outside [32, 127]); wire 35 must succeed.
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kHwMint, {bi.pci.hold, 2u /* Wire */, 31u, 1u /* Level */, 0, 0}});
+  auto wc_bad = k.last_completion(booted->handles.root_thread);
+  CHECK(wc_bad.has_value() && wc_bad->status != Status::Ok);
+  (void)sim_entry(k, hw, CpuId::boot(),
+                  EntrySyscall{syscall::kHwMint, {bi.pci.hold, 2u /* Wire */, 35u, 1u /* Level */, 0, 0}});
+  auto wc_ok = k.last_completion(booted->handles.root_thread);
+  CHECK(wc_ok.has_value() && wc_ok->status == Status::Ok && wc_ok->r0 != 0u);
+  CHECK(k.check_invariants().has_value());
+}
+
 }  // namespace
 
 int main() {
   test_k8_board_lease_and_root_image();
+  test_k4_pci_ecam_and_boot_config();
   if (g_failures != 0) {
     std::fprintf(stderr, "k1_k8_boot_tests: %d failure(s)\n", g_failures);
     return 1;

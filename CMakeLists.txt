@@ -121,6 +121,7 @@ if(QUARK_HOST_BUILD)
     ${QUARK_ABI_MODULES}
     ${QUARK_CORE_MODULES}
     "${CMAKE_SOURCE_DIR}/arch/common/kernel_wx.hpp"
+    "${CMAKE_SOURCE_DIR}/arch/common/pci_ecam.hpp"
     "${CMAKE_SOURCE_DIR}/arch/common/syscall_abi.hpp"
     "${CMAKE_SOURCE_DIR}/arch/common/rv64_state_check.hpp"
     "${CMAKE_SOURCE_DIR}/arch/common/main.cpp"
@@ -308,6 +309,7 @@ set(QUARK_KERNEL_CPP_SOURCES
   "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_arenas.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/bare_metal_runtime.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/kernel_wx.hpp"
+  "${CMAKE_SOURCE_DIR}/arch/common/pci_ecam.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/syscall_abi.hpp"
   "${CMAKE_SOURCE_DIR}/arch/common/rv64_state_check.hpp"
   "${QUARK_ARCH_MAIN}"

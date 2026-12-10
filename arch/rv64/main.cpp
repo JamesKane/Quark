@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "pci_ecam.hpp"
 #include "syscall_abi.hpp"
 #include "rv64_state_check.hpp"
 
@@ -59,6 +60,8 @@ constexpr usize kMaxEndpoints = 256;
 constexpr usize kMaxSignals = 64;
 constexpr usize kMaxScheds = 64;
 constexpr usize kMaxSuspends = 32;
+constexpr usize kMaxHwObjects = 32;
+constexpr usize kMaxWaitSets = 32;
 constexpr usize kMaxFrames = 16384;   // 64 MiB user physical RAM pool
 constexpr usize kMaxPtPages = 1024;   // 4 MiB U-mode page-table pool
 #else
@@ -75,13 +78,48 @@ constexpr usize kMaxEndpoints = 8;
 constexpr usize kMaxSignals = 8;
 constexpr usize kMaxScheds = 8;
 constexpr usize kMaxSuspends = 8;
+constexpr usize kMaxHwObjects = 4;
+constexpr usize kMaxWaitSets = 4;
 constexpr usize kMaxFrames = 64;
 constexpr usize kMaxPtPages = 48;
 #endif
 constexpr u64 kPageSize = 4096ull;
 constexpr u64 kRv64RamBase = 0x8000'0000ull;
+[[maybe_unused]] constexpr u64 kRv64EcamBase = 0x3000'0000ull;
+[[maybe_unused]] constexpr u64 kRv64PciMmioBase = 0x4000'0000ull;
+[[maybe_unused]] constexpr u64 kRv64PciMmioLen = 0x4000'0000ull;
+constexpr u64 kPlicBase = 0x0C00'0000ull;
+constexpr usize kMaxPlicIrqs = 128u;
 // Sv39 lower canonical half: bit 38 must be 0 -> user VA space is [0, 2^38)
 constexpr u64 kRv64VaLimit = 1ull << 38u;
+
+inline volatile u32* plic_mmio(u64 off) noexcept {
+  return reinterpret_cast<volatile u32*>(kPlicBase + off);
+}
+
+void plic_init_s_hart0() noexcept {
+  for (u32 w = 0u; w < kMaxPlicIrqs / 32u; ++w) {
+    *plic_mmio(0x2080u + w * 4u) = 0u;  // Disable all IRQs on hart 0 S-mode (context 1)
+  }
+  *plic_mmio(0x20'1000u) = 0u;  // Threshold = 0 (accept priority >= 1)
+}
+
+void plic_enable_irq(u32 irq) noexcept {
+  if (irq == 0u || irq >= kMaxPlicIrqs) return;
+  *plic_mmio(static_cast<u64>(irq) * 4u) = 1u;
+  volatile u32* en = plic_mmio(0x2080u + (irq / 32u) * 4u);
+  *en = *en | (1u << (irq % 32u));
+  asm volatile("csrs sie, %0" : : "r"(1ull << 9u));  // Enable SEIE
+}
+
+void plic_disable_irq(u32 irq) noexcept {
+  if (irq == 0u || irq >= kMaxPlicIrqs) return;
+  volatile u32* en = plic_mmio(0x2080u + (irq / 32u) * 4u);
+  *en = *en & ~(1u << (irq % 32u));
+}
+
+u32 plic_claim() noexcept { return *plic_mmio(0x20'1004u); }
+void plic_complete(u32 irq) noexcept { *plic_mmio(0x20'1004u) = irq; }
 // QEMU virt ACLINT timebase = 10 MHz -> 100 ns per tick
 constexpr u64 kNsPerTick = 100ull;
 // sstatus for U-mode: SPP=0 (U-mode), SPIE=1 (bit 5), FS=Dirty (3 << 13), SUM=0, MXR=0
@@ -124,7 +162,8 @@ FaultInfo decode_umode_sync_fault(u64 scause, u64 stval, u64 sepc) noexcept {
 
 using Rv64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxDomains, kMaxThreads, kMaxMemories, kMaxPageChunks, kMaxRegions, kMaxMappings,
-    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends>;
+    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
+    kMaxHwObjects, kMaxWaitSets>;
 
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
@@ -192,6 +231,10 @@ struct Rv64Hw {
   Array<u64*, kMaxDomains> domain_l2{};
   Array<Rv64TrapFrame, kMaxThreads> trap_frames{};
   Array<bool, kMaxThreads> completion_pending{};
+  Array<u16, kMaxHwObjects> line_irq{};
+  Array<u8, kMaxPlicIrqs> irq_to_line{};  // 0 = unrouted, else slot_index + 1
+  u64 ecam_base{0};
+  u8 ecam_max_bus{0};
   u64 next_epoch{0};
   u32 umode_timer_irqs{0};
   u32 idle_timer_irqs{0};
@@ -528,25 +571,59 @@ struct Rv64Hw {
   }
 
   // -------------------------------------------------------------------------
-  // HwDevice: PCI/Port/IRQ/IOMMU stubs (QEMU virt bringup)
+  // HwDevice: K4 PCIe ECAM, PLIC wire IRQ routing, IOMMU stubs
   // -------------------------------------------------------------------------
-  u32 config_read(Rid, u16, AccessWidth) noexcept { return 0u; }
-  void config_write(Rid, u16, AccessWidth, u32) noexcept {}
-  void function_control(Rid, FunctionMode) noexcept {}
+  u32 config_read(Rid rid, u16 offset, AccessWidth width) noexcept {
+    return pci_ecam_read(ecam_base, ecam_max_bus, rid, offset, width);
+  }
+  void config_write(Rid rid, u16 offset, AccessWidth width, u32 val) noexcept {
+    pci_ecam_write(ecam_base, ecam_max_bus, rid, offset, width, val);
+  }
+  void function_control(Rid rid, FunctionMode mode) noexcept {
+    pci_apply_function_control(
+        [this](Rid r, u16 o, AccessWidth w) noexcept { return config_read(r, o, w); },
+        [this](Rid r, u16 o, AccessWidth w, u32 v) noexcept { config_write(r, o, w, v); },
+        rid, mode);
+  }
   u32 port_read(u16, AccessWidth) noexcept { return 0u; }
   void port_write(u16, AccessWidth, u32) noexcept {}
 
   Expected<MsiMessage, ValidationError> msi_route(
       SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
-    return MsiMessage{PhysAddr{0}, 0u};
+    return Unexpected{ValidationError::Unsupported};
   }
   Expected<void, ValidationError> wire_route(
-      SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+      SlotIdx<LineTag> line, u16 wire, TriggerMode, CpuId) noexcept {
+    if (line.index() >= kMaxHwObjects || wire == 0u || wire >= kMaxPlicIrqs) {
+      return Unexpected{ValidationError::InvalidRange};
+    }
+    if (irq_to_line[wire] != 0u) return Unexpected{ValidationError::Conflict};
+    line_irq[line.index()] = wire;
+    irq_to_line[wire] = static_cast<u8>(line.index() + 1u);
+    plic_enable_irq(wire);
     return {};
   }
-  void line_mask(SlotIdx<LineTag>) noexcept {}
-  void line_unmask(SlotIdx<LineTag>) noexcept {}
-  IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
+  void line_mask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_irq[line.index()] > 0u) {
+      plic_disable_irq(line_irq[line.index()]);
+    }
+  }
+  void line_unmask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_irq[line.index()] > 0u) {
+      plic_enable_irq(line_irq[line.index()]);
+    }
+  }
+  IoSyncToken line_unroute(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects) {
+      const u16 irq = line_irq[line.index()];
+      if (irq > 0u && irq < kMaxPlicIrqs) {
+        plic_disable_irq(irq);
+        irq_to_line[irq] = 0u;
+      }
+      line_irq[line.index()] = 0u;
+    }
+    return IoSyncToken{0};
+  }
 
   // No IOMMU driver on QEMU virt bringup yet; do NOT claim DMA confinement!
   IoCaps io_caps() const noexcept { return IoCaps{false, 38u, false}; }
@@ -830,6 +907,7 @@ extern "C" [[noreturn]] void kmain(void) {
   }
   console.console_write("QUARK-RV64 KERNEL W^X PROBE OK\n");
   rv64_timer_disable();
+  plic_init_s_hart0();
   g_hw.asid_mask = static_cast<u16>(rv64_probe_asid_mask());
   print_qbench_banner();
 
@@ -840,10 +918,23 @@ extern "C" [[noreturn]] void kmain(void) {
     const usize words = (sizeof(Rv64ArenaBacking) + 7u) / 8u;
     for (usize i = 0; i < words; ++i) p[i] = 0ull;
   }
+  // K4: Enable QEMU virt PCIe ECAM (0x3000_0000) and assign firmware-less bus-0 MMIO BARs
+  if ((pci_ecam_read(kRv64EcamBase, 255u, Rid{0u}, 0x00u, AccessWidth::B4) & 0xFFFFu) != 0xFFFFu) {
+    g_hw.ecam_base = kRv64EcamBase;
+    g_hw.ecam_max_bus = 255u;
+    (void)pci_assign_bus0_bars(
+        [](Rid r, u16 o, AccessWidth w) noexcept { return g_hw.config_read(r, o, w); },
+        [](Rid r, u16 o, AccessWidth w, u32 v) noexcept { g_hw.config_write(r, o, w, v); },
+        kRv64PciMmioBase, kRv64PciMmioLen);
+  }
 #endif
 
   BootConfig cfg{};
   cfg.user_va_limit = kRv64VaLimit;
+#ifdef QUARK_CAPACITY_M0
+  cfg.pci_mmio0 = PhysRange::create(PhysAddr{kRv64PciMmioBase}, kRv64PciMmioLen);
+  cfg.pci_wire_range = WireRange{1u, 127u};
+#endif
 #ifdef QUARK_INIT_ELF_EMBEDDED
   const Span<const u8> init_elf{quark_init_elf_start,
                                 static_cast<usize>(quark_init_elf_end - quark_init_elf_start)};
@@ -902,17 +993,28 @@ extern "C" [[noreturn]] void kmain(void) {
       }
 
       if (cur_exit.holds<ExitIdle>()) {
-        if (!g_hw.timer_armed) {
-          console.console_write("QUARK-RV64 UMODE FAIL (idle no timer)\n");
-          break;
-        }
-        while ((rv64_sip_read() & (1ull << 5u)) == 0u) {
+        for (;;) {
+          const u64 sip = rv64_sip_read();
+          if ((sip & (1ull << 5u)) != 0u) {
+            rv64_timer_disable();
+            g_hw.timer_armed = false;
+            ++g_hw.idle_timer_irqs;
+            cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+            break;
+          }
+          if ((sip & (1ull << 9u)) != 0u) {
+            const u32 irq = plic_claim();
+            if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
+              const auto lidx = *SlotIdx<LineTag>::from_raw(
+                  static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
+              cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{lidx});
+              plic_complete(irq);
+              break;
+            }
+            if (irq != 0u) plic_complete(irq);
+          }
           rv64_wfi();
         }
-        rv64_timer_disable();
-        g_hw.timer_armed = false;
-        ++g_hw.idle_timer_irqs;
-        cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
         continue;
       }
 
@@ -962,6 +1064,14 @@ extern "C" [[noreturn]] void kmain(void) {
           g_hw.timer_armed = false;
           ++g_hw.umode_timer_irqs;
           cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else if (code == 9u) {  // Supervisor External Interrupt (PLIC)
+          const u32 irq = plic_claim();
+          if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
+            const auto lidx = *SlotIdx<LineTag>::from_raw(
+                static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
+            cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{lidx});
+          }
+          if (irq != 0u) plic_complete(irq);
         } else {
           rv64_s_panic(tr.scause, tf->sepc, tr.stval);
         }

@@ -132,7 +132,7 @@ amd64_init_cpu_tables:
 
     leaq idt64(%rip), %rdi
     leaq isr_stub_table(%rip), %rsi
-    movl $33, %ecx                      // vectors 0..32 (32 = LAPIC timer)
+    movl $64, %ecx                      // vectors 0..63 (32 = LAPIC timer, 33..63 = device IRQs)
 .Linstall_stubs:
     movq (%rsi), %rax
     call .Lset_idt_gate
@@ -345,8 +345,9 @@ amd64_wait_idle_irq:
     sti
     hlt
     cli
-    cmpq $0, 32(%rcx)
-    je   .Lidle_loop
+    movq 32(%rcx), %rax
+    testq %rax, %rax
+    jz   .Lidle_loop
     ret
     .size amd64_wait_idle_irq, . - amd64_wait_idle_irq
 
@@ -566,14 +567,22 @@ isr_common:
     ret
 
 .Lring0_trap:
-    // If vector == 32 (LAPIC timer during ExitIdle sti;hlt), signal flag + EOI & iretq!
+    // Vectors 32..63 (LAPIC timer + IOAPIC/MSI device IRQs during ExitIdle sti;hlt)
     cmpq $32, 0(%rsp)
-    jne  .Lring0_panic
+    jb   .Lring0_panic
+    cmpq $63, 0(%rsp)
+    ja   .Lring0_panic
     pushq %rax
+    pushq %rdx
+    movq 16(%rsp), %rdx                 // waking vector
     leaq cpu_local(%rip), %rax
-    movq $1, 32(%rax)
-    movl $0xFEE000B0, %eax              // LAPIC EOI register
+    movq %rdx, 32(%rax)
+    cmpq $32, %rdx
+    jne  .Lring0_irq_no_eoi
+    movl $0xFEE000B0, %eax              // LAPIC EOI for timer (device IRQs EOI after line_mask)
     movl $0, (%rax)
+.Lring0_irq_no_eoi:
+    popq %rdx
     popq %rax
     addq $16, %rsp                      // drop vec + err
     iretq
@@ -666,6 +675,37 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 ISR_NOERR 32
+ISR_NOERR 33
+ISR_NOERR 34
+ISR_NOERR 35
+ISR_NOERR 36
+ISR_NOERR 37
+ISR_NOERR 38
+ISR_NOERR 39
+ISR_NOERR 40
+ISR_NOERR 41
+ISR_NOERR 42
+ISR_NOERR 43
+ISR_NOERR 44
+ISR_NOERR 45
+ISR_NOERR 46
+ISR_NOERR 47
+ISR_NOERR 48
+ISR_NOERR 49
+ISR_NOERR 50
+ISR_NOERR 51
+ISR_NOERR 52
+ISR_NOERR 53
+ISR_NOERR 54
+ISR_NOERR 55
+ISR_NOERR 56
+ISR_NOERR 57
+ISR_NOERR 58
+ISR_NOERR 59
+ISR_NOERR 60
+ISR_NOERR 61
+ISR_NOERR 62
+ISR_NOERR 63
 
     .section .rodata.isr_table, "a"
     .balign 8
@@ -674,4 +714,7 @@ isr_stub_table:
     .quad isr_8, isr_9, isr_10, isr_11, isr_12, isr_13, isr_14, isr_15
     .quad isr_16, isr_17, isr_18, isr_19, isr_20, isr_21, isr_22, isr_23
     .quad isr_24, isr_25, isr_26, isr_27, isr_28, isr_29, isr_30, isr_31
-    .quad isr_32
+    .quad isr_32, isr_33, isr_34, isr_35, isr_36, isr_37, isr_38, isr_39
+    .quad isr_40, isr_41, isr_42, isr_43, isr_44, isr_45, isr_46, isr_47
+    .quad isr_48, isr_49, isr_50, isr_51, isr_52, isr_53, isr_54, isr_55
+    .quad isr_56, isr_57, isr_58, isr_59, isr_60, isr_61, isr_62, isr_63

@@ -350,11 +350,12 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .owner = root_dom,
       .state = LeaseState::Held,
   };
-  root_lease_rec.mmio_ranges[0] = PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull);
+  root_lease_rec.mmio_ranges[0] =
+      config.pci_mmio0.value_or(*PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull));
   root_lease_rec.rid_range = RidRange{0u, 0xFFFFu};
   root_lease_rec.bus_range = BusRange{0u, 0xFFu};
   root_lease_rec.port_ranges[0] = PortRange{0x0100u, 0x03FFu};
-  root_lease_rec.wire_range = WireRange{0u, 63u};
+  root_lease_rec.wire_range = config.pci_wire_range.value_or(WireRange{0u, 63u});
   root_lease_rec.msi_budget = 32u;
   root_lease_rec.object_quota = 64u;
   root_lease_rec.grantable = LeaseRights::all();

@@ -69,8 +69,12 @@ _start:
     decl %ecx
     jnz  1b
 
-    // Map Local APIC MMIO 2 MiB page at 0xFEE0_0000 (boot_pd_mmio[503]):
+    // Map IOAPIC MMIO 2 MiB page at 0xFEC0_0000 (boot_pd_mmio[502]) and
+    // Local APIC MMIO 2 MiB page at 0xFEE0_0000 (boot_pd_mmio[503]):
     // P|W|PWT|PCD|PS|G (0x19B) + NX (bit 63 = 0x80000000 in upper dword), U=0
+    movl $(boot_pd_mmio + 502 * 8), %edi
+    movl $0xFEC0019B, (%edi)
+    movl $0x80000000, 4(%edi)
     movl $(boot_pd_mmio + 503 * 8), %edi
     movl $0xFEE0019B, (%edi)
     movl $0x80000000, 4(%edi)

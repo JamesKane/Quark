@@ -10,7 +10,7 @@ template <qstd::usize MaxDomains, qstd::usize MaxThreads, qstd::usize MaxMemorie
           qstd::usize MaxPageChunks, qstd::usize MaxRegions, qstd::usize MaxMappings,
           qstd::usize MaxCapChunks, qstd::usize MaxCapDirs, qstd::usize MaxFrames,
           qstd::usize MaxEndpoints = 8, qstd::usize MaxSignals = 8, qstd::usize MaxScheds = 8,
-          qstd::usize MaxSuspends = 8>
+          qstd::usize MaxSuspends = 8, qstd::usize MaxHwObjects = 4, qstd::usize MaxWaitSets = 4>
 struct BareMetalArenaBacking {
   qstd::Array<quark::core::Slot<quark::core::DomainRecord, quark::core::DomainTag>, MaxDomains>
       domains{};
@@ -36,20 +36,28 @@ struct BareMetalArenaBacking {
       endpoints{};
   qstd::Array<quark::core::Slot<quark::core::CallRecord, quark::core::CallTag>, 2 * MaxThreads> calls{};  // one fault-call slot per thread + IPC
   qstd::Array<quark::core::Slot<quark::core::SignalRecord, quark::core::SignalTag>, MaxSignals> signals{};
-  qstd::Array<quark::core::Slot<quark::core::WaitSetRecord, quark::core::WaitSetTag>, 4>
+  qstd::Array<quark::core::Slot<quark::core::WaitSetRecord, quark::core::WaitSetTag>, MaxWaitSets>
       waitsets{};
-  qstd::Array<quark::core::Slot<quark::core::RegRecord, quark::core::RegTag>, 8> regs{};
+  qstd::Array<quark::core::Slot<quark::core::RegRecord, quark::core::RegTag>, MaxWaitSets * 4u>
+      regs{};
   qstd::Array<quark::core::Slot<quark::core::AddrRec, quark::core::AddrRecTag>, 8> addr_recs{};
   qstd::Array<quark::core::Slot<quark::core::SuspendRecord, quark::core::SuspendTag>, MaxSuspends>
       suspends{};
   qstd::Array<quark::core::Slot<quark::core::FaultRecord, quark::core::FaultTag>, MaxThreads> faults{};  // one per thread (preallocated)
-  qstd::Array<quark::core::Slot<quark::core::LeaseRecord, quark::core::LeaseTag>, 4> leases{};
-  qstd::Array<quark::core::Slot<quark::core::WindowRecord, quark::core::WindowTag>, 4> windows{};
-  qstd::Array<quark::core::Slot<quark::core::LineRecord, quark::core::LineTag>, 4> lines{};
-  qstd::Array<quark::core::Slot<quark::core::StreamRecord, quark::core::StreamTag>, 4> streams{};
-  qstd::Array<quark::core::Slot<quark::core::LoanRecord, quark::core::LoanTag>, 4> loans{};
-  qstd::Array<quark::core::Slot<quark::core::TrapRecord, quark::core::TrapTag>, 4> traps{};
-  qstd::Array<quark::core::Slot<quark::core::PartRecord, quark::core::PartTag>, 4> parts{};
+  qstd::Array<quark::core::Slot<quark::core::LeaseRecord, quark::core::LeaseTag>, MaxHwObjects>
+      leases{};
+  qstd::Array<quark::core::Slot<quark::core::WindowRecord, quark::core::WindowTag>, MaxHwObjects>
+      windows{};
+  qstd::Array<quark::core::Slot<quark::core::LineRecord, quark::core::LineTag>, MaxHwObjects>
+      lines{};
+  qstd::Array<quark::core::Slot<quark::core::StreamRecord, quark::core::StreamTag>, MaxHwObjects>
+      streams{};
+  qstd::Array<quark::core::Slot<quark::core::LoanRecord, quark::core::LoanTag>, MaxHwObjects * 2u>
+      loans{};
+  qstd::Array<quark::core::Slot<quark::core::TrapRecord, quark::core::TrapTag>, MaxHwObjects>
+      traps{};
+  qstd::Array<quark::core::Slot<quark::core::PartRecord, quark::core::PartTag>, MaxHwObjects>
+      parts{};
   qstd::Array<quark::core::FrameView, MaxFrames> frames{};
 
   quark::core::KernelArenas init(quark::abi::Granule g = quark::abi::Granule::K4) noexcept {

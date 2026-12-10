@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
+#include "pci_ecam.hpp"
 #include "syscall_abi.hpp"
 
 namespace {
@@ -66,6 +67,8 @@ constexpr usize kMaxEndpoints = 256;
 constexpr usize kMaxSignals = 64;
 constexpr usize kMaxScheds = 64;
 constexpr usize kMaxSuspends = 32;
+constexpr usize kMaxHwObjects = 32;
+constexpr usize kMaxWaitSets = 32;
 constexpr usize kMaxFrames = 16384;   // 64 MiB user physical RAM pool
 constexpr usize kMaxPtPages = 1024;   // 4 MiB EL0 page-table pool
 #else
@@ -82,6 +85,8 @@ constexpr usize kMaxEndpoints = 32;
 constexpr usize kMaxSignals = 32;
 constexpr usize kMaxScheds = 16;
 constexpr usize kMaxSuspends = 8;
+constexpr usize kMaxHwObjects = 4;
+constexpr usize kMaxWaitSets = 4;
 constexpr usize kMaxFrames = 512;
 constexpr usize kMaxPtPages = 160;  // per domain: L1 + L2 + L3s, with room for sparse layouts
 #endif
@@ -183,6 +188,86 @@ void gic_eoi(u32 iar) noexcept {
   }
 }
 
+// K4: QEMU virt GIC SPI + GICv2m MSI + PCIe ECAM constants & helpers.
+constexpr u64 kGicv2mBase = 0x0802'0000ull;       // QEMU virt GICv2m MSI frame (in l1[0])
+constexpr u64 kArm64EcamHighBase = 0x40'1000'0000ull;  // Default QEMU virt high PCIe ECAM (256 MiB)
+constexpr u64 kArm64EcamLowBase = 0x3F00'0000ull;      // Fallback low PCIe ECAM (16 MiB)
+constexpr usize kArm64EcamL1Slot = 256u;               // 0x40'0000'0000..0x40'3FFF'FFFF (1 GiB block)
+constexpr u64 kArm64PciMmioBase = 0x1000'0000ull;
+constexpr u64 kArm64PciMmioSize = 0x2EFF'0000ull;
+
+constinit u64 g_arm64_ecam_base = 0ull;
+constinit u8 g_arm64_ecam_max_bus = 0u;
+
+void gic_spi_enable(u32 intid) noexcept {
+  if (intid < 32u || intid >= 1020u) return;
+  *mmio32(kGicdBase + 0x100u + (intid / 32u) * 4u) = (1u << (intid & 31u));
+}
+
+void gic_spi_disable(u32 intid) noexcept {
+  if (intid < 32u || intid >= 1020u) return;
+  *mmio32(kGicdBase + 0x180u + (intid / 32u) * 4u) = (1u << (intid & 31u));
+}
+
+void gic_spi_clear_pending(u32 intid) noexcept {
+  if (intid < 32u || intid >= 1020u) return;
+  *mmio32(kGicdBase + 0x280u + (intid / 32u) * 4u) = (1u << (intid & 31u));
+}
+
+void gic_spi_configure(u32 intid, TriggerMode trigger) noexcept {
+  if (intid < 32u || intid >= 1020u) return;
+  gic_spi_disable(intid);
+  const u32 word = intid / 32u;
+  const u32 bit = 1u << (intid & 31u);
+  if (g_gic_v3) {
+    *mmio32(kGicdBase + 0x080u + word * 4u) |= bit;   // Group 1 (IRQ on GICv3)
+  } else {
+    *mmio32(kGicdBase + 0x080u + word * 4u) &= ~bit;  // Group 0 (IRQ on QEMU GICv2)
+  }
+  // GICD_ICFGR: 2 bits per IRQ; bit 1 = edge (1) vs level (0)
+  volatile u32* cfg_reg = mmio32(kGicdBase + 0xC00u + (intid / 16u) * 4u);
+  const u32 shift = (intid % 16u) * 2u;
+  u32 cfg = *cfg_reg;
+  if (trigger == TriggerMode::Edge) {
+    cfg |= (2u << shift);
+  } else {
+    cfg &= ~(2u << shift);
+  }
+  *cfg_reg = cfg;
+  *mmio8(kGicdBase + 0x400u + intid) = 0x40u;  // Priority
+  if (g_gic_v3) {
+    *reinterpret_cast<volatile u64*>(kGicdBase + 0x6000u + static_cast<u64>(intid) * 8u) = 0ull;
+  } else {
+    *mmio8(kGicdBase + 0x800u + intid) = 0x01u;  // Route to CPU 0
+  }
+  gic_spi_clear_pending(intid);
+  gic_spi_enable(intid);
+}
+
+void arm64_pci_init() noexcept {
+  // Probe high ECAM (0x40'1000'0000) first; fall back to low ECAM (0x3F00'0000).
+  const u32 hi_id = pci_ecam_read(kArm64EcamHighBase, 255u, Rid{0}, 0x00u, AccessWidth::B4);
+  if ((hi_id & 0xFFFFu) != 0xFFFFu && (hi_id & 0xFFFFu) != 0x0000u) {
+    g_arm64_ecam_base = kArm64EcamHighBase;
+    g_arm64_ecam_max_bus = 255u;
+  } else {
+    const u32 lo_id = pci_ecam_read(kArm64EcamLowBase, 15u, Rid{0}, 0x00u, AccessWidth::B4);
+    if ((lo_id & 0xFFFFu) != 0xFFFFu && (lo_id & 0xFFFFu) != 0x0000u) {
+      g_arm64_ecam_base = kArm64EcamLowBase;
+      g_arm64_ecam_max_bus = 15u;
+    }
+  }
+  if (g_arm64_ecam_base != 0u) {
+    auto rd = [](Rid r, u16 off, AccessWidth w) noexcept {
+      return pci_ecam_read(g_arm64_ecam_base, g_arm64_ecam_max_bus, r, off, w);
+    };
+    auto wr = [](Rid r, u16 off, AccessWidth w, u32 v) noexcept {
+      pci_ecam_write(g_arm64_ecam_base, g_arm64_ecam_max_bus, r, off, w, v);
+    };
+    (void)pci_assign_bus0_bars(rd, wr, kArm64PciMmioBase, kArm64PciMmioSize);
+  }
+}
+
 u64 ns_to_cntvct_ticks(u64 ns) noexcept {
   const u64 freq = arm64_cntfrq();
   if (freq == 0u) return 1u;
@@ -244,7 +329,8 @@ FaultInfo decode_el0_sync_fault(u64 esr, u64 far, u64 pc) noexcept {
 
 using Arm64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxDomains, kMaxThreads, kMaxMemories, kMaxPageChunks, kMaxRegions, kMaxMappings,
-    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends>;
+    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
+    kMaxHwObjects, kMaxWaitSets>;
 
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
@@ -315,11 +401,30 @@ struct Arm64Hw {
   Array<u64*, kMaxDomains> domain_l1{};
   Array<Arm64TrapFrame, kMaxThreads> trap_frames{};
   Array<bool, kMaxThreads> completion_pending{};
+  Array<bool, kMaxHwObjects> line_active{};
+  Array<u32, kMaxHwObjects> line_intid{};
   u64 next_epoch{0};
   u32 el0_timer_irqs{0};
   u32 idle_timer_irqs{0};
+  u32 line_irqs{0};
   u32 mark_mask{0};
   bool timer_armed{false};
+
+  bool has_active_lines() const noexcept {
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i]) return true;
+    }
+    return false;
+  }
+
+  Optional<SlotIdx<LineTag>> find_line_by_intid(u32 intid) const noexcept {
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i] && line_intid[i] == intid) {
+        return SlotIdx<LineTag>::from_raw(static_cast<u32>(i));
+      }
+    }
+    return nullopt;
+  }
 
   static Optional<u64> frame_to_pa(PhysFrame f) noexcept {
     if (f.addr.raw < kPageSize || (f.addr.raw & (kPageSize - 1ull)) != 0u) return nullopt;
@@ -372,7 +477,7 @@ struct Arm64Hw {
     const usize l1_i = static_cast<usize>((va.raw >> 30u) & 0x1FFu);
     const usize l2_i = static_cast<usize>((va.raw >> 21u) & 0x1FFu);
     const usize l3_i = static_cast<usize>((va.raw >> 12u) & 0x1FFu);
-    if (l1_i < 2u) return nullptr;  // Never touch kernel identity map slots 0..1
+    if (l1_i < 2u || l1_i == kArm64EcamL1Slot) return nullptr;  // Never touch kernel slots 0..1 or ECAM
 
     u64* l1 = domain_l1[space.index()];
     if ((l1[l1_i] & kPteValid) == 0u) {
@@ -398,7 +503,7 @@ struct Arm64Hw {
     const usize l1_i = static_cast<usize>((va.raw >> 30u) & 0x1FFu);
     const usize l2_i = static_cast<usize>((va.raw >> 21u) & 0x1FFu);
     const usize l3_i = static_cast<usize>((va.raw >> 12u) & 0x1FFu);
-    if (l1_i < 2u) return nullptr;
+    if (l1_i < 2u || l1_i == kArm64EcamL1Slot) return nullptr;
     const u64* l1 = domain_l1[space.index()];
     if ((l1[l1_i] & kPteValid) == 0u) return nullptr;
     const auto* l2 = reinterpret_cast<const u64*>(l1[l1_i] & kPteAddrMask);
@@ -425,6 +530,7 @@ struct Arm64Hw {
     // Share hardened W^X kernel L1 entries (EL1-only, global, UXN=1, W^X)
     l1[0] = g_kern_l1[0];
     l1[1] = g_kern_l1[1];
+    l1[kArm64EcamL1Slot] = g_kern_l1[kArm64EcamL1Slot];
     domain_l1[space.index()] = l1;
     return {};
   }
@@ -433,6 +539,7 @@ struct Arm64Hw {
     if (space.index() < kMaxDomains && domain_l1[space.index()] != nullptr) {
       u64* l1 = domain_l1[space.index()];
       for (usize i = 2; i < 512; ++i) {
+        if (i == kArm64EcamL1Slot) continue;
         if ((l1[i] & kPteValid) == 0u) continue;
         auto* l2 = reinterpret_cast<u64*>(l1[i] & kPteAddrMask);
         for (usize j = 0; j < 512; ++j) {
@@ -590,23 +697,75 @@ struct Arm64Hw {
   }
 
   // -------------------------------------------------------------------------
-  // HwDevice: Config/ports, lines, IOMMU (stubs for QEMU virt bringup)
+  // HwDevice: PCIe ECAM config/control, GIC SPI & GICv2m MSI routing (K4)
   // -------------------------------------------------------------------------
-  u32 config_read(Rid, u16, AccessWidth) noexcept { return 0xFFFF'FFFFu; }
-  void config_write(Rid, u16, AccessWidth, u32) noexcept {}
-  void function_control(Rid, FunctionMode) noexcept {}
+  u32 config_read(Rid rid, u16 offset, AccessWidth width) noexcept {
+    return pci_ecam_read(g_arm64_ecam_base, g_arm64_ecam_max_bus, rid, offset, width);
+  }
+  void config_write(Rid rid, u16 offset, AccessWidth width, u32 val) noexcept {
+    pci_ecam_write(g_arm64_ecam_base, g_arm64_ecam_max_bus, rid, offset, width, val);
+  }
+  void function_control(Rid rid, FunctionMode mode) noexcept {
+    auto rd = [](Rid r, u16 off, AccessWidth w) noexcept {
+      return pci_ecam_read(g_arm64_ecam_base, g_arm64_ecam_max_bus, r, off, w);
+    };
+    auto wr = [](Rid r, u16 off, AccessWidth w, u32 v) noexcept {
+      pci_ecam_write(g_arm64_ecam_base, g_arm64_ecam_max_bus, r, off, w, v);
+    };
+    pci_apply_function_control(rd, wr, rid, mode);
+  }
   u32 port_read(u16, AccessWidth) noexcept { return 0u; }
   void port_write(u16, AccessWidth, u32) noexcept {}
 
-  Expected<MsiMessage, ValidationError> msi_route(SlotIdx<LineTag>, Rid, u16, CpuId) noexcept {
-    return MsiMessage{PhysAddr{0}, 0};
+  Expected<MsiMessage, ValidationError> msi_route(
+      SlotIdx<LineTag> line, Rid, u16, CpuId) noexcept {
+    if (line.index() >= kMaxHwObjects) return Unexpected{ValidationError::InvalidRange};
+    if (g_gic_v3) return Unexpected{ValidationError::Unsupported};
+    const u32 typer = *mmio32(kGicv2mBase + 0x008u);
+    const u32 base_spi = (typer >> 16u) & 0x3FFu;
+    const u32 num_spis = typer & 0x3FFu;
+    if (base_spi < 32u || num_spis == 0u || line.index() >= num_spis) {
+      return Unexpected{ValidationError::Unsupported};
+    }
+    const u32 spi = base_spi + static_cast<u32>(line.index());
+    line_active[line.index()] = true;
+    line_intid[line.index()] = spi;
+    gic_spi_configure(spi, TriggerMode::Edge);
+    return MsiMessage{PhysAddr{kGicv2mBase + 0x040u}, spi};
   }
-  Expected<void, ValidationError> wire_route(SlotIdx<LineTag>, u16, TriggerMode, CpuId) noexcept {
+
+  Expected<void, ValidationError> wire_route(
+      SlotIdx<LineTag> line, u16 wire, TriggerMode trigger, CpuId) noexcept {
+    if (line.index() >= kMaxHwObjects || wire < 32u || wire >= 1020u) {
+      return Unexpected{ValidationError::InvalidRange};
+    }
+    line_active[line.index()] = true;
+    line_intid[line.index()] = wire;
+    gic_spi_configure(wire, trigger);
     return {};
   }
-  void line_mask(SlotIdx<LineTag>) noexcept {}
-  void line_unmask(SlotIdx<LineTag>) noexcept {}
-  IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
+
+  void line_mask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()]) {
+      gic_spi_disable(line_intid[line.index()]);
+    }
+  }
+
+  void line_unmask(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()]) {
+      gic_spi_enable(line_intid[line.index()]);
+    }
+  }
+
+  IoSyncToken line_unroute(SlotIdx<LineTag> line) noexcept {
+    if (line.index() < kMaxHwObjects && line_active[line.index()]) {
+      gic_spi_disable(line_intid[line.index()]);
+      gic_spi_clear_pending(line_intid[line.index()]);
+      line_active[line.index()] = false;
+      line_intid[line.index()] = 0u;
+    }
+    return IoSyncToken{0};
+  }
 
   IoCaps io_caps() const noexcept { return IoCaps{false, 48, false}; }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
@@ -761,7 +920,15 @@ bool verify_arm64_root_l1() noexcept {
       (ram_desc & Arm64KernelWxTraits::kAddrMask) != reinterpret_cast<u64>(g_kern_l2)) {
     return false;
   }
+  const u64 ecam_desc = g_kern_l1[kArm64EcamL1Slot];
+  if ((ecam_desc & Arm64KernelWxTraits::kTypeMask) != Arm64KernelWxTraits::kTypeBlock ||
+      (ecam_desc & Arm64KernelWxTraits::kPxn) == 0u ||
+      (ecam_desc & Arm64KernelWxTraits::kUxn) == 0u ||
+      (ecam_desc & Arm64KernelWxTraits::kApEl0Bit) != 0u) {
+    return false;
+  }
   for (usize i = 2; i < 512; ++i) {
+    if (i == kArm64EcamL1Slot) continue;
     if (g_kern_l1[i] != 0u) return false;
   }
   return true;
@@ -776,6 +943,8 @@ bool init_and_verify_kernel_wx() noexcept {
   g_kern_l1[1] = (reinterpret_cast<u64>(g_kern_l2) & Arm64KernelWxTraits::kAddrMask) |
                  Arm64KernelWxTraits::kTypeTableOrPage | Arm64KernelWxTraits::kTableUxn |
                  Arm64KernelWxTraits::kTableNoEl0;
+  // 0x40'0000'0000..0x40'3FFF'FFFF: QEMU virt high PCIe ECAM, Device-nGnRnE, PXN|UXN, EL1-only
+  g_kern_l1[kArm64EcamL1Slot] = (0x40'0000'0000ull) | boot_l1_table[0];
 
   // Verify the entire page table BEFORE switching TTBR0_EL1!
   if (!verify_arm64_root_l1() ||
@@ -952,6 +1121,7 @@ extern "C" [[noreturn]] void kmain(void) {
   if (!gic_init()) {
     boot_fail("QUARK-ARM64 GIC INIT FAIL\n", "gic init", 2);
   }
+  arm64_pci_init();
   print_qbench_banner();
 
 #ifdef QUARK_CAPACITY_M0
@@ -977,6 +1147,8 @@ extern "C" [[noreturn]] void kmain(void) {
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB EL0 stack below child stacks
   cfg.board_mmio0 = PhysRange::create(PhysAddr{0x0900'0000ull}, 0x1000ull);  // QEMU virt PL011 UART
+  cfg.pci_mmio0 = PhysRange::create(PhysAddr{kArm64PciMmioBase}, kArm64PciMmioSize);
+  cfg.pci_wire_range = WireRange{32u, 127u};
   if (bootfs_img.size() > 0u) {
     cfg.root_image_va = 0x0001'1000'0000ull;
     cfg.root_image_len = bootfs_img.size();
@@ -1022,7 +1194,7 @@ extern "C" [[noreturn]] void kmain(void) {
         break;
       }
       if (cur_exit.holds<ExitIdle>()) {
-        if (!g_hw.timer_armed) {
+        if (!g_hw.timer_armed && !g_hw.has_active_lines()) {
           boot_fail("QUARK-ARM64 EL0 FAIL (idle no timer)\n", "idle with no timer armed", 1);
         }
         for (;;) {
@@ -1034,11 +1206,17 @@ extern "C" [[noreturn]] void kmain(void) {
             g_hw.timer_armed = false;
             ++g_hw.idle_timer_irqs;
             gic_eoi(iar);
+            cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+            break;
+          }
+          if (auto lidx = g_hw.find_line_by_intid(intid)) {
+            ++g_hw.line_irqs;
+            cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
+            gic_eoi(iar);
             break;
           }
           if (intid < 1020u) gic_eoi(iar);
         }
-        cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
         continue;
       }
 
@@ -1083,6 +1261,10 @@ extern "C" [[noreturn]] void kmain(void) {
           ++g_hw.el0_timer_irqs;
           gic_eoi(iar);
           cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
+        } else if (auto lidx = g_hw.find_line_by_intid(intid)) {
+          ++g_hw.line_irqs;
+          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
+          gic_eoi(iar);
         } else {
           if (intid < 1020u) gic_eoi(iar);
         }

@@ -63,7 +63,7 @@ uint64_t amd64_read_cr0(void);
 uint64_t amd64_read_cr3(void);
 uint64_t amd64_read_efer(void);
 uint64_t amd64_rdtsc(void);
-void amd64_wait_idle_irq(void);
+uint64_t amd64_wait_idle_irq(void);
 void amd64_wx_probe_write(uint64_t addr, WxProbeTrap* state);
 void amd64_wx_probe_read(uint64_t addr, WxProbeTrap* state);
 void amd64_wx_probe_exec(uint64_t addr, WxProbeTrap* state);
