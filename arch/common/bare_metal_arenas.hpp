@@ -9,7 +9,8 @@ namespace quark::arch {
 template <qstd::usize MaxDomains, qstd::usize MaxThreads, qstd::usize MaxMemories,
           qstd::usize MaxPageChunks, qstd::usize MaxRegions, qstd::usize MaxMappings,
           qstd::usize MaxCapChunks, qstd::usize MaxCapDirs, qstd::usize MaxFrames,
-          qstd::usize MaxEndpoints = 8, qstd::usize MaxSignals = 8, qstd::usize MaxScheds = 8>
+          qstd::usize MaxEndpoints = 8, qstd::usize MaxSignals = 8, qstd::usize MaxScheds = 8,
+          qstd::usize MaxSuspends = 8>
 struct BareMetalArenaBacking {
   qstd::Array<quark::core::Slot<quark::core::DomainRecord, quark::core::DomainTag>, MaxDomains>
       domains{};
@@ -39,7 +40,7 @@ struct BareMetalArenaBacking {
       waitsets{};
   qstd::Array<quark::core::Slot<quark::core::RegRecord, quark::core::RegTag>, 8> regs{};
   qstd::Array<quark::core::Slot<quark::core::AddrRec, quark::core::AddrRecTag>, 8> addr_recs{};
-  qstd::Array<quark::core::Slot<quark::core::SuspendRecord, quark::core::SuspendTag>, 8>
+  qstd::Array<quark::core::Slot<quark::core::SuspendRecord, quark::core::SuspendTag>, MaxSuspends>
       suspends{};
   qstd::Array<quark::core::Slot<quark::core::FaultRecord, quark::core::FaultTag>, MaxThreads> faults{};  // one per thread (preallocated)
   qstd::Array<quark::core::Slot<quark::core::LeaseRecord, quark::core::LeaseTag>, 4> leases{};

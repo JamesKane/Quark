@@ -369,6 +369,32 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       root_dom.idx, LeaseCap{*root_lease_res, LeaseRights::all().without(LeaseRight::Manage)});
   if (!lease_hold_h) return qstd::Unexpected{lease_hold_h.error()};
 
+  // 5b. Optional K8 board hardware lease (non-overlapping platform MMIO, e.g. early UART)
+  qstd::Optional<HandleId> board_manage_h{};
+  qstd::Optional<HandleId> board_hold_h{};
+  if (config.board_mmio0) {
+    LeaseRecord board_lease_rec{
+        .parent = qstd::nullopt,
+        .owner = root_dom,
+        .state = LeaseState::Held,
+    };
+    board_lease_rec.mmio_ranges[0] = *config.board_mmio0;
+    board_lease_rec.object_quota = 16u;
+    board_lease_rec.grantable = LeaseRights::all();
+    auto board_lease_res = k.arenas_.leases.alloc(board_lease_rec);
+    if (!board_lease_res) return qstd::Unexpected{SyscallError{board_lease_res.error()}};
+    auto bm = k.cap_insert(
+        root_dom.idx, LeaseCap{*board_lease_res, LeaseRights(LeaseRight::Copy) |
+                                                     LeaseRights(LeaseRight::Manage) |
+                                                     LeaseRights(LeaseRight::Watch)});
+    if (!bm) return qstd::Unexpected{bm.error()};
+    auto bh = k.cap_insert(
+        root_dom.idx, LeaseCap{*board_lease_res, LeaseRights::all().without(LeaseRight::Manage)});
+    if (!bh) return qstd::Unexpected{bh.error()};
+    board_manage_h = *bm;
+    board_hold_h = *bh;
+  }
+
   // 6. Install read-only BootInfo page
   BootInfo info = BootInfo::empty();
   info.granule = static_cast<u32>(granule_bytes(config.granule));
@@ -387,6 +413,14 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       info.pci.mmio_len[i] = r->len();
     }
   }
+  if (config.board_mmio0 && board_manage_h && board_hold_h) {
+    info.board.manage = board_manage_h->raw();
+    info.board.hold = board_hold_h->raw();
+    info.board.mmio_base[0] = config.board_mmio0->base.raw;
+    info.board.mmio_len[0] = config.board_mmio0->len();
+  }
+  info.root_image = config.root_image_va;
+  info.root_image_len = config.root_image_len;
   info.pci_rid_lo = root_lease_rec.rid_range->lo;
   info.pci_rid_hi = root_lease_rec.rid_range->hi;
   info.pci_bus_lo = static_cast<u8>(root_lease_rec.bus_range->lo);

@@ -51,7 +51,24 @@ static_assert(offsetof(WxProbeTrap, err) == 40);
 static_assert(HardeningKnobs::is_hardened(),
               "bench-no-* hardening knobs must stay off in the arm64 image");
 
-// Capacity profile "bench-1" (crossbench arm64 EL0 contract, section 2).
+// Capacity profile: default "bench-1" (crossbench contract) or K1 "m0" (64 MiB RAM, 64 domains).
+#ifdef QUARK_CAPACITY_M0
+constexpr usize kMaxDomains = 64;
+constexpr usize kMaxThreads = 256;
+constexpr usize kMaxMemories = 256;
+constexpr usize kMaxPageChunks = 2048;
+constexpr usize kMaxRegions = 128;
+constexpr usize kMaxMappings = 512;
+constexpr usize kCapSlotsPerDomain = 512;
+constexpr usize kMaxCapChunks = kMaxDomains * (kCapSlotsPerDomain / kCapChunkSlots);
+constexpr usize kMaxCapDirs = kMaxDomains * 3u;
+constexpr usize kMaxEndpoints = 256;
+constexpr usize kMaxSignals = 64;
+constexpr usize kMaxScheds = 64;
+constexpr usize kMaxSuspends = 32;
+constexpr usize kMaxFrames = 16384;   // 64 MiB user physical RAM pool
+constexpr usize kMaxPtPages = 1024;   // 4 MiB EL0 page-table pool
+#else
 constexpr usize kMaxDomains = 16;
 constexpr usize kMaxThreads = 64;
 constexpr usize kMaxMemories = 64;
@@ -64,9 +81,12 @@ constexpr usize kMaxCapDirs = kMaxDomains * 3u;  // radix root + 2 leaves for 17
 constexpr usize kMaxEndpoints = 32;
 constexpr usize kMaxSignals = 32;
 constexpr usize kMaxScheds = 16;
+constexpr usize kMaxSuspends = 8;
 constexpr usize kMaxFrames = 512;
 constexpr usize kMaxPtPages = 160;  // per domain: L1 + L2 + L3s, with room for sparse layouts
+#endif
 constexpr u64 kPageSize = 4096ull;
+constexpr u64 kArm64RamBase = 0x4000'0000ull;
 constexpr u64 kArm64VaLimit = 1ull << 39u;  // Matches TCR_EL1.T0SZ = 25 in boot.S
 // EL0t (0x0) with FIQ masked (bit 6) and IRQ unmasked (bit 7 = 0)
 constexpr u64 kUserSpsrBase = 1ull << 6u;
@@ -222,20 +242,46 @@ FaultInfo decode_el0_sync_fault(u64 esr, u64 far, u64 pc) noexcept {
   }
 }
 
-// Static .bss backing for kernel arenas
-constinit quark::arch::BareMetalArenaBacking<kMaxDomains, kMaxThreads, kMaxMemories,
-                                             kMaxPageChunks, kMaxRegions, kMaxMappings,
-                                             kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints,
-                                             kMaxSignals, kMaxScheds>
-    g_arenas{};
+using Arm64ArenaBacking = quark::arch::BareMetalArenaBacking<
+    kMaxDomains, kMaxThreads, kMaxMemories, kMaxPageChunks, kMaxRegions, kMaxMappings,
+    kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends>;
 
-// Real 4 KiB-aligned physical RAM pool for FrameTable frames, page tables & bootstrap scratch
+#ifdef QUARK_CAPACITY_M0
+// K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
+// fine-grained kernel W^X window (0x4080'0000..0x4800'0000, already mapped by build_kernel_wx_tables).
+constexpr u64 kM0ArenasPa = kArm64RamBase + 0x0080'0000ull;    // 8 MiB arena backing
+constexpr u64 kM0PtPoolPa = kArm64RamBase + 0x0100'0000ull;    // 4 MiB page-table pool
+constexpr u64 kM0PhysPoolPa = kArm64RamBase + 0x0140'0000ull;  // 64 MiB user physical frames
+static_assert(sizeof(Arm64ArenaBacking) <= 0x0080'0000ull, "m0 arenas exceed 8 MiB window");
+static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 MiB window");
+static_assert(kM0PhysPoolPa + kMaxFrames * kPageSize <= kArm64RamBase + kWxDefaultRamBytes,
+              "m0 frame pool exceeds 128 MiB QEMU RAM");
+
+inline Arm64ArenaBacking& arenas_backing() noexcept {
+  return *reinterpret_cast<Arm64ArenaBacking*>(kM0ArenasPa);
+}
+inline u64 phys_pool_base() noexcept { return kM0PhysPoolPa; }
+inline u64 phys_pool_bytes() noexcept { return static_cast<u64>(kMaxFrames) * kPageSize; }
+inline u64* pt_pool_page(usize idx) noexcept {
+  return reinterpret_cast<u64*>(kM0PtPoolPa + static_cast<u64>(idx) * kPageSize);
+}
+inline u64 pt_pool_base() noexcept { return kM0PtPoolPa; }
+#else
+// Static .bss backing for bench-1 kernel arenas, frame pool & page-table pool
+constinit Arm64ArenaBacking g_arenas{};
 alignas(4096) u8 g_phys_pool[kMaxFrames * kPageSize]{};
 alignas(4096) u64 g_pt_pool[kMaxPtPages][512]{};
+
+inline Arm64ArenaBacking& arenas_backing() noexcept { return g_arenas; }
+inline u64 phys_pool_base() noexcept { return reinterpret_cast<u64>(g_phys_pool); }
+inline u64 phys_pool_bytes() noexcept { return sizeof(g_phys_pool); }
+inline u64* pt_pool_page(usize idx) noexcept { return g_pt_pool[idx]; }
+inline u64 pt_pool_base() noexcept { return reinterpret_cast<u64>(g_pt_pool); }
+#endif
+
 alignas(4096) u8 g_boot_scratch_page[kPageSize]{};
 
 // Strict W^X kernel page tables (first 8 MiB at 4 KiB granularity + 2 MiB RW+NX up to 128 MiB)
-constexpr u64 kArm64RamBase = 0x4000'0000ull;
 alignas(4096) u64 g_kern_l1[512]{};
 alignas(4096) u64 g_kern_l2[512]{};
 alignas(4096) u64 g_kern_l3[kWxFine2mCount][512]{};
@@ -278,8 +324,8 @@ struct Arm64Hw {
   static Optional<u64> frame_to_pa(PhysFrame f) noexcept {
     if (f.addr.raw < kPageSize || (f.addr.raw & (kPageSize - 1ull)) != 0u) return nullopt;
     const u64 offset = f.addr.raw - kPageSize;
-    if (offset >= sizeof(g_phys_pool)) return nullopt;
-    return reinterpret_cast<u64>(g_phys_pool) + offset;
+    if (offset >= phys_pool_bytes()) return nullopt;
+    return phys_pool_base() + offset;
   }
 
   static u64 pte_for_normal(u64 pa, PageProt prot) noexcept {
@@ -304,15 +350,16 @@ struct Arm64Hw {
     for (usize i = 0; i < kMaxPtPages; ++i) {
       if (!pt_used[i]) {
         pt_used[i] = true;
-        for (usize j = 0; j < 512; ++j) g_pt_pool[i][j] = 0ull;
-        return g_pt_pool[i];
+        u64* pg = pt_pool_page(i);
+        for (usize j = 0; j < 512; ++j) pg[j] = 0ull;
+        return pg;
       }
     }
     return nullptr;
   }
 
   void free_pt(u64* tbl) noexcept {
-    const u64 base = reinterpret_cast<u64>(g_pt_pool);
+    const u64 base = pt_pool_base();
     const u64 addr = reinterpret_cast<u64>(tbl);
     if (addr < base) return;
     const usize idx = static_cast<usize>((addr - base) / kPageSize);
@@ -834,6 +881,12 @@ bool run_kernel_wx_probes() noexcept {
 extern "C" {
 __attribute__((section(".bss.ro_after_init"))) uint64_t arm64_kernel_ttbr0;
 WxProbeTrap* arm64_wx_probe_ptr = nullptr;
+#ifdef QUARK_INIT_ELF_EMBEDDED
+extern const uint8_t quark_init_elf_start[];
+extern const uint8_t quark_init_elf_end[];
+extern const uint8_t quark_bootfs_start[];
+extern const uint8_t quark_bootfs_end[];
+#endif
 }
 
 extern "C" [[noreturn]] void arm64_el1_panic(uint64_t esr, uint64_t elr, uint64_t far) {
@@ -900,15 +953,45 @@ extern "C" [[noreturn]] void kmain(void) {
   }
   print_qbench_banner();
 
+#ifdef QUARK_CAPACITY_M0
+  // Zero K1 m0 arena backing in RW+NX RAM above 0x4080'0000 before Kernel::boot
+  {
+    auto* p = reinterpret_cast<u64*>(kM0ArenasPa);
+    const usize words = (sizeof(Arm64ArenaBacking) + 7u) / 8u;
+    for (usize i = 0; i < words; ++i) p[i] = 0ull;
+  }
+#endif
+
   BootConfig cfg{};
   cfg.user_va_limit = kArm64VaLimit;
+#ifdef QUARK_INIT_ELF_EMBEDDED
+  const Span<const u8> init_elf{quark_init_elf_start,
+                                static_cast<usize>(quark_init_elf_end - quark_init_elf_start)};
+  const Span<const u8> bootfs_img{quark_bootfs_start,
+                                  static_cast<usize>(quark_bootfs_end - quark_bootfs_start)};
+  auto entry_pc = parse_init_elf64_entry(init_elf, 183u /* EM_AARCH64 */);
+  if (!entry_pc) {
+    boot_fail("QUARK-ARM64 EL0 FAIL (bad init elf)\n", "bad init elf", 1);
+  }
+  cfg.init_pc = *UserPtr::from_raw(*entry_pc);
+  cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB EL0 stack below child stacks
+  cfg.board_mmio0 = PhysRange::create(PhysAddr{0x0900'0000ull}, 0x1000ull);  // QEMU virt PL011 UART
+  if (bootfs_img.size() > 0u) {
+    cfg.root_image_va = 0x0001'1000'0000ull;
+    cfg.root_image_len = bootfs_img.size();
+  }
+#endif
   u8 rc = 1;
-  if (auto booted = Kernel::boot(g_hw, cfg, g_arenas.init()); booted) {
+  if (auto booted = Kernel::boot(g_hw, cfg, arenas_backing().init()); booted) {
     Kernel k = move(booted->kernel);
 
-    if (!map_init_image_tracked(k, g_hw, cfg, booted->handles,
-                                arm64_user_smoke_start, arm64_user_smoke_end) ||
-        !k.check_invariants().has_value()) {
+#ifdef QUARK_INIT_ELF_EMBEDDED
+    const bool mapped_ok = map_init_elf_tracked(k, g_hw, cfg, booted->handles, init_elf, bootfs_img, 16u);
+#else
+    const bool mapped_ok = map_init_image_tracked(k, g_hw, cfg, booted->handles,
+                                                  arm64_user_smoke_start, arm64_user_smoke_end);
+#endif
+    if (!mapped_ok || !k.check_invariants().has_value()) {
       boot_fail("QUARK-ARM64 EL0 FAIL (init map)\n", "init map", 1);
     }
 
@@ -917,8 +1000,8 @@ extern "C" [[noreturn]] void kmain(void) {
     for (;;) {
       if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
         const bool invariants_ok = k.check_invariants().has_value();
-#ifdef QUARK_CUSTOM_USER_BLOB
-        // A crossbench blob: the halt code and invariants are the whole verdict.
+#if defined(QUARK_CUSTOM_USER_BLOB) || defined(QUARK_INIT_ELF_EMBEDDED)
+        // A custom user blob or K8 ELF root task: halt code and invariants are the verdict.
         rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
 #else
         // The built-in smoke program: it must also have hit every mark and both timer paths.

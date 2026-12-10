@@ -1076,6 +1076,11 @@ struct BootConfig {
   /// TimeConstraint admission: summed density (budget / constraint, ppm) of all TimeConstraint
   /// contexts may not exceed this times `cpus` (Swift `tcDensityPpm`).
   u32 tc_density_ppm{700'000};
+  /// Optional K8 board hardware lease MMIO window (e.g. early platform UART at 0x0900'0000).
+  qstd::Optional<PhysRange> board_mmio0{};
+  /// Optional K8 read-only root image (bootfs) VA and byte length published in BootInfo.
+  u64 root_image_va{0};
+  u64 root_image_len{0};
   constexpr bool operator==(const BootConfig&) const noexcept = default;
 };
 
