@@ -78,7 +78,7 @@ constexpr usize kMaxMemories = 24;
 constexpr usize kMaxPageChunks = 24;
 constexpr usize kMaxRegions = 16;
 constexpr usize kMaxMappings = 32;
-constexpr usize kCapSlotsPerDomain = 16 * kCapChunkSlots;
+constexpr usize kCapSlotsPerDomain = 4 * kCapChunkSlots;  // kMaxCapChunks / kMaxDomains
 constexpr usize kMaxCapChunks = 16;
 constexpr usize kMaxCapDirs = kMaxDomains;
 constexpr usize kMaxEndpoints = 8;
@@ -1225,7 +1225,7 @@ extern "C" [[noreturn]] void kmain(void) {
 #endif
 
   BootConfig cfg{};
-  cfg.cap_chunks_per_domain = kMaxCapChunks / kMaxDomains;
+  cfg.cap_chunks_per_domain = kCapSlotsPerDomain / kCapChunkSlots;
   cfg.user_va_limit = kAmd64VaLimit;
 #ifdef QUARK_INIT_ELF_EMBEDDED
   const Span<const u8> init_elf{quark_init_elf_start,

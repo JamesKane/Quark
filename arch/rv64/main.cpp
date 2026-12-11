@@ -72,7 +72,7 @@ constexpr usize kMaxMemories = 24;
 constexpr usize kMaxPageChunks = 24;
 constexpr usize kMaxRegions = 16;
 constexpr usize kMaxMappings = 32;
-constexpr usize kCapSlotsPerDomain = 16 * kCapChunkSlots;
+constexpr usize kCapSlotsPerDomain = 4 * kCapChunkSlots;  // kMaxCapChunks / kMaxDomains
 constexpr usize kMaxCapChunks = 16;
 constexpr usize kMaxCapDirs = kMaxDomains;
 constexpr usize kMaxEndpoints = 8;
@@ -950,7 +950,7 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
 #endif
 
   BootConfig cfg{};
-  cfg.cap_chunks_per_domain = kMaxCapChunks / kMaxDomains;
+  cfg.cap_chunks_per_domain = kCapSlotsPerDomain / kCapChunkSlots;
   cfg.user_va_limit = kRv64VaLimit;
 #ifdef QUARK_CAPACITY_M0
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kRv64PciMmioBase}, kRv64PciMmioLen);
