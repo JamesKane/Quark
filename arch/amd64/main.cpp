@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 #include "arch_hw.h"
+#include "smp.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -320,6 +321,45 @@ alignas(4096) u64 g_kern_pt[kWxFine2mCount][512]{};
 const u64 g_wx_rodata_probe = 0x5155'4152'4B57'5833ull;
 u8 g_wx_data_exec_probe = 0xC3u;  // x86-64 `ret` instruction in .data
 
+constinit quark::arch::SmpState g_smp{};
+constinit u32 g_apic_id[quark::arch::kSmpMaxCpus]{};
+constexpr u32 kIpiVec = 240u;
+constexpr u32 kLapicId = 0x020u;
+constexpr u32 kLapicIcrLo = 0x300u;
+constexpr u32 kLapicIcrHi = 0x310u;
+
+void icr_write(u32 dest_apic_id, u32 low) noexcept {
+  *lapic_reg(kLapicIcrHi) = dest_apic_id << 24u;
+  *lapic_reg(kLapicIcrLo) = low;
+  while ((*lapic_reg(kLapicIcrLo) & (1u << 12u)) != 0u) {  // delivery pending
+  }
+}
+
+u32 this_cpu() noexcept {
+  const u32 id = *lapic_reg(kLapicId) >> 24u;
+  for (u32 c = 0; c < quark::arch::kSmpMaxCpus; ++c) {
+    if (g_apic_id[c] == id) return c;
+  }
+  return 0u;
+}
+
+void send_ipi(u32 cpu) noexcept {
+  __asm__ volatile("mfence" ::: "memory");
+  icr_write(g_apic_id[cpu], (1u << 14u) | kIpiVec);  // fixed, assert
+}
+
+void answer_shootdown() noexcept {
+  g_smp.answer_shootdown(this_cpu(), amd64_flush_tlb);
+}
+
+// Reloading CR3 and `invlpg` reach only this CPU. User translations die with every kernel entry,
+// so this waits for the CPUs in Ring 3 to come out.
+void shootdown_others() noexcept {
+  if (g_smp.online > 1u) g_smp.shootdown(this_cpu(), send_ipi);
+}
+
+void kernel_lock() noexcept { g_smp.lock.lock(answer_shootdown); }
+
 // ---------------------------------------------------------------------------
 // Real x86-64 HwDevice (4-level 4 KiB paging, Ring 3 TrapFrames+FXSAVE, LAPIC)
 // ---------------------------------------------------------------------------
@@ -358,7 +398,8 @@ struct Amd64Hw {
   u32 idle_timer_irqs{0};
   u32 line_irqs{0};
   u32 mark_mask{0};
-  bool timer_armed{false};
+  bool timer_armed[quark::arch::kSmpMaxCpus]{};
+  Array<bool, kMaxThreads> tls_written{};
 
   bool has_active_lines() const noexcept {
     for (usize i = 0; i < kMaxHwObjects; ++i) {
@@ -545,6 +586,7 @@ struct Amd64Hw {
   }
 
   FlushEpoch space_retire(SlotIdx<DomainTag> space) noexcept {
+    shootdown_others();  // a CPU still in this space would walk the tables freed below
     if (space.index() < kMaxDomains && domain_pml4[space.index()] != nullptr) {
       u64* pml4 = domain_pml4[space.index()];
       for (usize i4 = 0; i4 < 256; ++i4) {
@@ -638,6 +680,7 @@ struct Amd64Hw {
 
   FlushEpoch flush(SlotIdx<DomainTag>) noexcept {
     amd64_flush_tlb();
+    shootdown_others();
     return FlushEpoch{++next_epoch};
   }
 
@@ -888,6 +931,7 @@ struct Amd64Hw {
 
   void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr> t1) noexcept {
     if (thr.index() >= kMaxThreads) return;
+    tls_written[thr.index()] = true;  // a running thread's copy must not overwrite these
     if (t0) trap_frames[thr.index()].fs_base = t0->raw();  // tls0 -> FS base
     if (t1) trap_frames[thr.index()].gs_base = t1->raw();  // tls1 -> GS base
   }
@@ -974,10 +1018,11 @@ struct Amd64Hw {
     return Instant{total};
   }
 
-  void set_timer(CpuId, Optional<Instant> deadline) noexcept {
+  // The core arms only the CPU it is entered on, whose LAPIC this is.
+  void set_timer(CpuId cpu, Optional<Instant> deadline) noexcept {
     if (!deadline) {
       lapic_timer_disable();
-      timer_armed = false;
+      timer_armed[cpu.index()] = false;
       return;
     }
     const u64 cur_ns = now().ns;
@@ -997,10 +1042,13 @@ struct Amd64Hw {
     if (ticks > 0xFFFF'FFFFull) ticks = 0xFFFF'FFFFull;
     *lapic_reg(kLapicLvtTimer) = kTimerVec;  // One-shot, vector 32, unmasked
     *lapic_reg(kLapicInitCnt) = static_cast<u32>(ticks);
-    timer_armed = true;
+    timer_armed[cpu.index()] = true;
   }
 
-  void notify(CpuId) noexcept {}
+  void notify(CpuId cpu) noexcept {
+    g_smp.ipi_pending |= 1u << cpu.index();
+    send_ipi(static_cast<u32>(cpu.index()));
+  }
 
   void debug_mark(u64 a, u64 b) noexcept {
     arch_console_write("QMARK ");
@@ -1015,6 +1063,15 @@ struct Amd64Hw {
 static_assert(HwDevice<Amd64Hw>, "Amd64Hw must satisfy quark::core::HwDevice");
 
 constinit Amd64Hw g_hw{};
+
+// K2: a kernel stack with a guard page below it for each secondary CPU.
+constexpr usize kCpuStackBytes = 0x2'0000u;
+struct alignas(4096) CpuStack {
+  u8 guard[4096];
+  u8 stack[kCpuStackBytes];
+};
+constinit CpuStack g_cpu_stacks[quark::arch::kSmpMaxCpus - 1u]{};
+static_assert(2u + 4u * quark::arch::kSmpMaxCpus <= kWxMaxGuardPages + 1u);
 
 KernelWxLayout make_amd64_wx_layout() noexcept {
   KernelWxLayout l{};
@@ -1031,10 +1088,13 @@ KernelWxLayout make_amd64_wx_layout() noexcept {
   l.rw_end = reinterpret_cast<u64>(__rw_end);
   l.guard_pages[0] = 0ull;                                   // NULL guard page
   l.guard_pages[1] = reinterpret_cast<u64>(__stack_guard);   // Kernel stack guard
-  l.guard_pages[2] = reinterpret_cast<u64>(amd64_ist1_guard);
-  l.guard_pages[3] = reinterpret_cast<u64>(amd64_ist2_guard);
-  l.guard_pages[4] = reinterpret_cast<u64>(amd64_ist3_guard);
-  l.guard_page_count = 5;
+  l.guard_page_count = 2;
+  for (usize i = 0; i < 3u * quark::arch::kSmpMaxCpus; ++i) {
+    l.guard_pages[l.guard_page_count++] = reinterpret_cast<u64>(amd64_ist_stacks) + i * 8192u;
+  }
+  for (const CpuStack& c : g_cpu_stacks) {
+    l.guard_pages[l.guard_page_count++] = reinterpret_cast<u64>(c.guard);
+  }
   return l;
 }
 
@@ -1133,7 +1193,7 @@ bool run_kernel_wx_probes() noexcept {
   const u64 guard_addrs[3] = {
       0ull,
       reinterpret_cast<u64>(__stack_guard),
-      reinterpret_cast<u64>(amd64_ist1_guard),
+      reinterpret_cast<u64>(amd64_ist_stacks),
   };
   for (u64 va : guard_addrs) {
     WxProbeTrap st{};
@@ -1149,6 +1209,9 @@ bool run_kernel_wx_probes() noexcept {
 
 extern "C" {
 __attribute__((section(".bss.ro_after_init"))) uint64_t amd64_kernel_cr3;
+uint64_t amd64_ap_sp[quark::arch::kSmpMaxCpus];
+uint64_t amd64_ap_cr4;
+uint32_t amd64_ap_next;
 WxProbeTrap* amd64_wx_probe_ptr = nullptr;
 #ifdef QUARK_INIT_ELF_EMBEDDED
 extern const uint8_t quark_init_elf_start[];
@@ -1199,6 +1262,247 @@ extern "C" [[noreturn]] void amd64_ring0_panic(
   arch_poweroff(2);
 }
 
+namespace {
+
+constinit Kernel* g_kernel = nullptr;
+// What a CPU runs from while in user mode: the thread's own frame may be reused meanwhile.
+alignas(16) constinit Amd64TrapFrame g_cpu_frames[quark::arch::kSmpMaxCpus]{};
+
+// Every CPU's loop. Entered, and re-entering the core, with `g_smp.lock` held.
+[[noreturn]] void amd64_run(Kernel& k, u32 cpu, Exit cur_exit) noexcept {
+  const CpuId me = *CpuId::from_index(static_cast<u16>(cpu));
+  BareMetalConsole console{};
+    for (;;) {
+      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
+        const bool invariants_ok = k.check_invariants().has_value();
+        u8 rc = 1;
+#ifdef QUARK_INIT_ELF_EMBEDDED
+        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
+#else
+        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
+            g_hw.ring3_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
+          console.console_write("QUARK-AMD64 RING3 OK\n");
+          rc = boot_smoke(console);
+        } else {
+          console.console_write("QUARK-AMD64 RING3 FAIL (halt code=");
+          write_hex64(halt->code);
+          console.console_write(")\nQBENCH FAIL smoke verdict\n");
+        }
+#endif
+        console.console_write("QBENCH EXIT ");
+        write_hex16(halt->code);
+        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
+        console.poweroff(rc);  // the lock stays held: the other CPUs print nothing more
+      }
+
+      if (cur_exit.holds<ExitIdle>()) {
+        const u32 bit = 1u << cpu;
+        if (!g_hw.timer_armed[cpu] && !g_hw.has_active_lines()) {
+          g_smp.idle_wait |= bit;
+          if (g_smp.all_asleep_for_good()) {
+            console.console_write("QUARK-AMD64 RING3 FAIL (idle no timer)\n");
+            console.poweroff(1);
+          }
+        }
+        g_smp.lock.unlock();
+        const u64 wake_vec = amd64_wait_idle_irq();  // IF is 0 outside, so no wakeup is lost
+        answer_shootdown();
+        kernel_lock();
+        g_smp.idle_wait &= ~bit;
+        if (wake_vec == kTimerVec) {
+          lapic_timer_disable();
+          g_hw.timer_armed[cpu] = false;
+          ++g_hw.idle_timer_irqs;
+          cur_exit = k.entry(g_hw, me, EntryTimer{});
+        } else if (wake_vec == kIpiVec) {
+          g_smp.ipi_pending &= ~bit;
+          cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(wake_vec))) {
+          ++g_hw.line_irqs;
+          cur_exit = k.entry(g_hw, me, EntryLine{*lidx});
+          lapic_eoi();
+        } else {
+          lapic_eoi();
+        }
+        continue;
+      }
+
+      const auto* run = cur_exit.get_if<ExitRun>();
+      if (run == nullptr) {
+        console.console_write("QUARK-AMD64 RING3 FAIL (exit)\n");
+        console.poweroff(1);
+      }
+
+      const GenId<ThreadTag> tid = run->thread;
+      const SlotIdx<ThreadTag> tidx = tid.idx;
+      const auto* trec = k.arenas().threads.get_idx(tidx);
+      if (trec == nullptr) {
+        console.console_write("QUARK-AMD64 RING3 FAIL (thread)\n");
+        console.poweroff(1);
+      }
+      auto cr3_val = g_hw.cr3_for(trec->domain.idx);
+      if (!cr3_val) {
+        console.console_write("QUARK-AMD64 RING3 FAIL (no cr3)\n");
+        console.poweroff(1);
+      }
+      Amd64TrapFrame& shared = g_hw.trap_frames[tidx.index()];
+      Amd64TrapFrame* tf = &shared;
+
+      if (g_hw.completion_pending[tidx.index()]) {
+        if (auto comp = k.last_completion(tid)) {
+          // Syscall return convention: rax=status, rdi=r0, rsi=r1, rdx=r2
+          tf->rax = static_cast<u64>(comp->status);
+          tf->rdi = comp->r0;
+          tf->rsi = comp->r1;
+          tf->rdx = comp->r2;
+        }
+        g_hw.completion_pending[tidx.index()] = false;
+      }
+
+      // Guard against non-canonical user RIP before iretq (e.g. 2-byte syscall at 2^47 - 2)
+      if (tf->rip >= kAmd64VaLimit) {
+        cur_exit = k.entry(
+            g_hw, me,
+            EntryFault{FaultInfo{FaultClass::MemoryAccess, 4u, tf->rip, tf->rip, 0u}});
+        continue;
+      }
+
+      Amd64TrapFrame& frame = g_cpu_frames[cpu];
+      frame = shared;
+      g_hw.tls_written[tidx.index()] = false;
+      const u64 user_cr3 = *cr3_val;
+      g_smp.lock.unlock();
+
+      Amd64TrapResult tr{};
+      amd64_enter_ring3(&frame, user_cr3, &tr);  // returns on the kernel's CR3
+      answer_shootdown();
+      kernel_lock();
+      if (tr.kind == 2u && tr.vec == kIpiVec) g_smp.ipi_pending &= ~(1u << cpu);
+
+      // A thread destroyed while it ran has no frame to return to; its slot may be another's.
+      const bool alive = k.arenas().threads.get(tid).has_value();
+      if (alive) {
+        if (g_hw.tls_written[tidx.index()]) {
+          frame.fs_base = shared.fs_base;
+          frame.gs_base = shared.gs_base;
+        }
+        shared = frame;
+      }
+      tf = &frame;
+
+      if (tr.kind == 2u) {  // Ring 3 IRQ
+        if (tr.vec == kTimerVec) {
+          lapic_timer_disable();
+          g_hw.timer_armed[cpu] = false;
+          ++g_hw.ring3_timer_irqs;
+          lapic_eoi();
+          cur_exit = k.entry(g_hw, me, EntryTimer{});
+        } else if (tr.vec == kIpiVec) {  // Another CPU: a kick, a shootdown, or both
+          lapic_eoi();
+          cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(tr.vec))) {
+          ++g_hw.line_irqs;
+          cur_exit = k.entry(g_hw, me, EntryLine{*lidx});
+          lapic_eoi();
+        } else {
+          // Stray vector (e.g. an MSI still firing after its line closed): drop it. The spurious
+          // vector 0xFF must not be acknowledged.
+          if (tr.vec != 0xFFu) lapic_eoi();
+        }
+        continue;
+      }
+
+      Entry ev = EntryTimer{};
+      if (tr.kind == 0u) {  // Ring 3 SYSCALL (rax=0x5100_0000|n, rdi/rsi/rdx/r10/r8/r9 = args)
+        const auto sc = quark::arch::decode_tagged_syscall(tf->rax);
+        if (sc.is_syscall) {
+          ev = EntrySyscall{
+              sc.number,
+              {tf->rdi, tf->rsi, tf->rdx, tf->r10, tf->r8, tf->r9},
+          };
+          if (alive) g_hw.completion_pending[tidx.index()] = true;
+        } else {  // Untagged rax -> ForeignTrap (code = rax, pc = the syscall; RIP is past it)
+          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                    tf->rip - quark::arch::kAmd64SyscallBytes, tf->rax}};
+        }
+      } else {  // kind == 1: Ring 3 CPU exception
+        ev = EntryFault{decode_ring3_exception(tr.vec, tr.err, tr.cr2, tf->rip)};
+      }
+      cur_exit = k.entry(g_hw, me, ev);
+    }
+}
+
+void delay_us(u64 us) noexcept {
+  const u64 end = amd64_rdtsc() + (g_hw.tsc_per_ms * us) / 1000u + 1u;
+  while (amd64_rdtsc() < end) {
+    __asm__ volatile("pause");
+  }
+}
+
+// INIT-SIPI-SIPI to every other CPU. They number themselves in the order they arrive.
+void start_secondaries(BareMetalConsole& console) noexcept {
+  constexpr u64 kTrampPa = 0x8000u;  // below 1 MiB; its page number is the SIPI vector
+  constexpr usize kTrampMax = 256u;
+  const usize len = static_cast<usize>(amd64_ap_tramp_end - amd64_ap_tramp);
+  if (len > kTrampMax) console.poweroff(2);
+  for (u32 c = 1; c < quark::arch::kSmpMaxCpus; ++c) {
+    amd64_ap_sp[c] = reinterpret_cast<u64>(g_cpu_stacks[c - 1u].stack) + kCpuStackBytes;
+  }
+  __asm__ volatile("mov %%cr4, %0" : "=r"(amd64_ap_cr4));
+  amd64_ap_next = 1u;
+
+  // Whatever firmware or the loader left at the trampoline's address is put back afterwards.
+  volatile u8* tramp = reinterpret_cast<volatile u8*>(kTrampPa);
+  u8 saved[kTrampMax];
+  for (usize i = 0; i < len; ++i) {
+    saved[i] = tramp[i];
+    tramp[i] = amd64_ap_tramp[i];
+  }
+  constexpr u32 kAllButSelf = 3u << 18u;
+  icr_write(0u, kAllButSelf | (1u << 14u) | (5u << 8u));  // INIT
+  delay_us(10'000u);
+  for (int i = 0; i < 2; ++i) {
+    icr_write(0u, kAllButSelf | (1u << 14u) | (6u << 8u) | static_cast<u32>(kTrampPa >> 12u));
+    delay_us(200u);
+  }
+  delay_us(100'000u);  // how many there are is not known: wait for them to number themselves
+  u32 count = __atomic_exchange_n(&amd64_ap_next, 0x100u, __ATOMIC_SEQ_CST);  // latecomers stop
+  if (count > quark::arch::kSmpMaxCpus) count = quark::arch::kSmpMaxCpus;
+  const u64 deadline = amd64_rdtsc() + g_hw.tsc_per_ms * 1000u;
+  while (__atomic_load_n(&g_smp.checked_in, __ATOMIC_ACQUIRE) < count) {
+    if (amd64_rdtsc() > deadline) {
+      console.console_write("QUARK-AMD64 SMP FAIL (cpu did not start)\nQBENCH FAIL smp\n");
+      console.poweroff(1);
+    }
+  }
+  for (usize i = 0; i < len; ++i) tramp[i] = saved[i];
+  if (count == 1u) return;
+  g_smp.online = count;
+  console.console_write("QUARK-AMD64 SMP CPUS ");
+  write_dec(g_smp.online);
+  console.console_write("\n");
+}
+
+}  // namespace
+
+extern "C" [[noreturn]] void kmain_secondary(u32 cpu) {
+  amd64_switch_kernel_cr3(amd64_kernel_cr3);
+  amd64_init_cpu_tables(cpu);
+  *lapic_reg(kLapicSvr) = 0x1FFu;
+  *lapic_reg(kLapicDivCfg) = 0x03u;
+  lapic_timer_disable();
+  g_apic_id[cpu] = *lapic_reg(kLapicId) >> 24u;
+  __atomic_add_fetch(&g_smp.checked_in, 1u, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&g_smp.ready, __ATOMIC_ACQUIRE) == 0u) {
+    __asm__ volatile("pause");
+  }
+  __atomic_fetch_or(&g_smp.active, 1u << cpu, __ATOMIC_SEQ_CST);
+  kernel_lock();
+  const CpuId me = *CpuId::from_index(static_cast<u16>(cpu));
+  const Exit first = g_kernel->entry(g_hw, me, EntryCrossCpu{});
+  amd64_run(*g_kernel, cpu, first);
+}
+
 extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   BareMetalConsole console{};
   if (const auto* uefi = try_parse_uefi_handoff(boot_arg, 0x0010'0000ull, kWxDefaultRamBytes)) {
@@ -1214,7 +1518,7 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
     write_hex64(boot_arg);
     console.console_write("\n");
   }
-  amd64_init_cpu_tables();
+  amd64_init_cpu_tables(0u);
   if (!init_and_verify_kernel_wx()) {
     console.console_write("QUARK-AMD64 KERNEL W^X FAIL\n");
     console.poweroff(2);
@@ -1229,6 +1533,7 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   g_hw.boot_tsc = cal.boot_tsc;
   g_hw.tsc_per_ms = cal.tsc_per_ms;
   g_hw.lapic_per_ms = cal.lapic_per_ms;
+  g_apic_id[0] = *lapic_reg(kLapicId) >> 24u;
 #ifdef QUARK_CAPACITY_M0
   if (g_hw.vtd.init(vtd::DirectVtdMmio{kAmd64VtdBase},
                     reinterpret_cast<Amd64VtdBacking*>(kM0IommuPa))) {
@@ -1282,7 +1587,9 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
     cfg.root_image_len = bootfs_img.size();
   }
 #endif
-  u8 rc = 1;
+  if (amd64_kernel_cr3 == 0u) console.poweroff(2);
+  start_secondaries(console);
+  cfg.cpus = static_cast<u16>(g_smp.online);
   if (auto booted = Kernel::boot(g_hw, cfg, arenas_backing().init()); booted) {
     Kernel k = move(booted->kernel);
 
@@ -1297,137 +1604,15 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
       console.poweroff(1);
     }
 
-    // Real Ring 3 execution loop with per-thread completion_pending tracking
-    Exit cur_exit = ExitRun{booted->handles.root_thread};
-    for (;;) {
-      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
-        const bool invariants_ok = k.check_invariants().has_value();
-#ifdef QUARK_INIT_ELF_EMBEDDED
-        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
-#else
-        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
-            g_hw.ring3_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
-          console.console_write("QUARK-AMD64 RING3 OK\n");
-          rc = boot_smoke(console);
-        } else {
-          console.console_write("QUARK-AMD64 RING3 FAIL (halt code=");
-          write_hex64(halt->code);
-          console.console_write(")\nQBENCH FAIL smoke verdict\n");
-        }
-#endif
-        console.console_write("QBENCH EXIT ");
-        write_hex16(halt->code);
-        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
-        break;
-      }
-
-      if (cur_exit.holds<ExitIdle>()) {
-        if (!g_hw.timer_armed && !g_hw.has_active_lines()) {
-          console.console_write("QUARK-AMD64 RING3 FAIL (idle no timer)\n");
-          break;
-        }
-        const u64 wake_vec = amd64_wait_idle_irq();
-        if (wake_vec == kTimerVec) {
-          lapic_timer_disable();
-          g_hw.timer_armed = false;
-          ++g_hw.idle_timer_irqs;
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(wake_vec))) {
-          ++g_hw.line_irqs;
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
-          lapic_eoi();
-        } else {
-          lapic_eoi();
-        }
-        continue;
-      }
-
-      const auto* run = cur_exit.get_if<ExitRun>();
-      if (run == nullptr) {
-        console.console_write("QUARK-AMD64 RING3 FAIL (exit)\n");
-        break;
-      }
-
-      const SlotIdx<ThreadTag> tidx = run->thread.idx;
-      const auto* trec = k.arenas().threads.get_idx(tidx);
-      if (trec == nullptr) {
-        console.console_write("QUARK-AMD64 RING3 FAIL (thread)\n");
-        break;
-      }
-      auto cr3_val = g_hw.cr3_for(trec->domain.idx);
-      if (!cr3_val) {
-        console.console_write("QUARK-AMD64 RING3 FAIL (no cr3)\n");
-        break;
-      }
-      Amd64TrapFrame* tf = &g_hw.trap_frames[tidx.index()];
-
-      if (g_hw.completion_pending[tidx.index()]) {
-        if (auto comp = k.last_completion(run->thread)) {
-          // Syscall return convention: rax=status, rdi=r0, rsi=r1, rdx=r2
-          tf->rax = static_cast<u64>(comp->status);
-          tf->rdi = comp->r0;
-          tf->rsi = comp->r1;
-          tf->rdx = comp->r2;
-        }
-        g_hw.completion_pending[tidx.index()] = false;
-      }
-
-      // Guard against non-canonical user RIP before iretq (e.g. 2-byte syscall at 2^47 - 2)
-      if (tf->rip >= kAmd64VaLimit) {
-        cur_exit = k.entry(
-            g_hw, CpuId::boot(),
-            EntryFault{FaultInfo{FaultClass::MemoryAccess, 4u, tf->rip, tf->rip, 0u}});
-        continue;
-      }
-
-      if (amd64_kernel_cr3 == 0u) {
-        console.console_write("QUARK-AMD64 RING3 FAIL (kernel cr3 unset)\n");
-        break;
-      }
-      Amd64TrapResult tr{};
-      amd64_enter_ring3(tf, *cr3_val, &tr);
-
-      if (tr.kind == 2u) {  // Ring 3 IRQ
-        if (tr.vec == kTimerVec) {
-          lapic_timer_disable();
-          g_hw.timer_armed = false;
-          ++g_hw.ring3_timer_irqs;
-          lapic_eoi();
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-        } else if (auto lidx = g_hw.find_line_by_vec(static_cast<u32>(tr.vec))) {
-          ++g_hw.line_irqs;
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
-          lapic_eoi();
-        } else {
-          // Stray vector (e.g. an MSI still firing after its line closed): drop it. The spurious
-          // vector 0xFF must not be acknowledged.
-          if (tr.vec != 0xFFu) lapic_eoi();
-        }
-        continue;
-      }
-
-      Entry ev = EntryTimer{};
-      if (tr.kind == 0u) {  // Ring 3 SYSCALL (rax=0x5100_0000|n, rdi/rsi/rdx/r10/r8/r9 = args)
-        const auto sc = quark::arch::decode_tagged_syscall(tf->rax);
-        if (sc.is_syscall) {
-          ev = EntrySyscall{
-              sc.number,
-              {tf->rdi, tf->rsi, tf->rdx, tf->r10, tf->r8, tf->r9},
-          };
-          g_hw.completion_pending[tidx.index()] = true;
-        } else {  // Untagged rax -> ForeignTrap (code = rax, pc = the syscall; RIP is past it)
-          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
-                                    tf->rip - quark::arch::kAmd64SyscallBytes, tf->rax}};
-        }
-      } else {  // kind == 1: Ring 3 CPU exception
-        ev = EntryFault{decode_ring3_exception(tr.vec, tr.err, tr.cr2, tf->rip)};
-      }
-      cur_exit = k.entry(g_hw, CpuId::boot(), ev);
-    }
+    g_kernel = &k;
+    __atomic_store_n(&g_smp.ready, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_smp.active, 1u, __ATOMIC_SEQ_CST);
+    kernel_lock();
+    amd64_run(k, 0u, ExitRun{booted->handles.root_thread});
   } else {
     console.console_write("QUARK-AMD64 RING3 FAIL (boot)\n");
   }
-  console.poweroff(rc);
+  console.poweroff(1);
   for (;;) {
   }
 }

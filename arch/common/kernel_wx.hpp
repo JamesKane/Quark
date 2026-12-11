@@ -11,7 +11,7 @@ constexpr uint64_t kWxBlockSize = 0x20'0000ull;  // 2 MiB
 constexpr uint64_t kWxDefaultRamBytes = 128ull * 1024ull * 1024ull;  // Matches QEMU -m 128M
 constexpr size_t kWxFine2mCount = 4;  // First 8 MiB at 4 KiB granularity
 constexpr uint64_t kWxFineBytes = static_cast<uint64_t>(kWxFine2mCount) * kWxBlockSize;
-constexpr size_t kWxMaxGuardPages = 8;
+constexpr size_t kWxMaxGuardPages = 40;  // amd64: 3 IST stacks and a kernel stack per CPU
 
 enum class KernelPageKind : uint8_t {
   Unmapped = 0,  // Guard page (NULL page, kernel stack guard, IST stack guards)

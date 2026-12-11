@@ -100,8 +100,6 @@ ASSERT((__ro_after_init_start & 4095) == 0 && (__ro_after_init_end & 4095) == 0 
 ASSERT((__rw_start & 4095) == 0 && (__stack_guard & 4095) == 0 &&
        (__stack_bottom & 4095) == 0 && (__rw_end & 4095) == 0 && __rw_end > __rw_start,
        "amd64 RW/stack bounds must be 4 KiB-aligned and non-empty")
-ASSERT((amd64_ist1_guard & 4095) == 0 && (amd64_ist2_guard & 4095) == 0 &&
-       (amd64_ist3_guard & 4095) == 0,
-       "amd64 IST guard pages must be 4 KiB-aligned")
+ASSERT((amd64_ist_stacks & 4095) == 0, "amd64 IST stacks and guards must be 4 KiB-aligned")
 ASSERT(__rw_end <= 0x00800000,
        "amd64 kernel image exceeds 8 MiB fine-grained W^X window (0x00000000..0x00800000)")

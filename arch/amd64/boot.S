@@ -273,6 +273,7 @@ _start64_common:
 
     .section .rodata.boot_gdt, "a"
     .balign 16
+    .global boot_gdt_table
 boot_gdt_table:
     .quad 0x0000000000000000   // 0x00: null
     .quad 0x00AF9A000000FFFF   // 0x08: kernel CS64

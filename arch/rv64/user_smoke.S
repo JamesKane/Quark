@@ -578,6 +578,7 @@ rv64_user_smoke_start:
     ecall
     bnez a0, .Lfail_step5
 
+    // On several CPUs the child may already have exited, which tears its domain down: Revoked.
     // DomainKill (0x07) child_dom -> exercises space_retire() while S-mode runs on boot_l2_table!
     li   a7, 0x51000007
     mv   a0, s3
@@ -587,7 +588,10 @@ rv64_user_smoke_start:
     li   a4, 0
     li   a5, 0
     ecall
-    bnez a0, .Lfail_step5
+    beqz a0, 9f
+    li   t0, 2
+    bne  a0, t0, .Lfail_step5
+9:
 
     // t0 = TimeNow()
     li   a7, 0x51000038

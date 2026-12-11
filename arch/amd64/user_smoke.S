@@ -581,6 +581,7 @@ amd64_user_smoke_start:
     testq %rax, %rax
     jnz  .Lfail_step5
 
+    // On several CPUs the child may already have exited, which tears its domain down: Revoked.
     // DomainKill (0x07) child_dom -> exercises space_retire() while Ring 0 runs on boot_pml4!
     movl $0x51000007, %eax
     movq 376(%rsp), %rdi
@@ -591,7 +592,10 @@ amd64_user_smoke_start:
     xorl %r9d, %r9d
     syscall
     testq %rax, %rax
-    jnz  .Lfail_step5
+    jz   9f
+    cmpq $2, %rax
+    jne  .Lfail_step5
+9:
 
     // t0 = TimeNow()
     movl $0x51000038, %eax

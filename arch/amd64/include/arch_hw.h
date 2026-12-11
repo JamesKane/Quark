@@ -54,7 +54,7 @@ typedef struct WxProbeTrap {
 void arch_console_write(const char* s);
 [[noreturn]] void arch_poweroff(uint8_t code);
 
-void amd64_init_cpu_tables(void);
+void amd64_init_cpu_tables(uint32_t cpu);
 void amd64_enter_ring3(Amd64TrapFrame* tf, uint64_t cr3_val, Amd64TrapResult* out);
 void amd64_invlpg(uint64_t va);
 void amd64_flush_tlb(void);
@@ -79,9 +79,9 @@ extern uint8_t __ro_after_init_end[];
 extern const uint8_t __rw_start[];
 extern const uint8_t __rw_end[];
 extern const uint8_t __stack_guard[];
-extern const uint8_t amd64_ist1_guard[];
-extern const uint8_t amd64_ist2_guard[];
-extern const uint8_t amd64_ist3_guard[];
+extern const uint8_t amd64_ist_stacks[];  // 8 CPUs x 3 x {guard page, stack page}
+extern const uint8_t amd64_ap_tramp[];
+extern const uint8_t amd64_ap_tramp_end[];
 extern const uint8_t amd64_user_smoke_start[];
 extern const uint8_t amd64_user_smoke_end[];
 extern uint64_t boot_pdpt[512];

@@ -445,6 +445,7 @@ struct Rv64Hw {
   }
 
   FlushEpoch space_retire(SlotIdx<DomainTag> space) noexcept {
+    shootdown_others();  // a hart still in this space would walk the tables freed below
     if (space.index() < kMaxDomains && domain_l2[space.index()] != nullptr) {
       u64* l2 = domain_l2[space.index()];
       for (usize i = 0; i < 256; ++i) {

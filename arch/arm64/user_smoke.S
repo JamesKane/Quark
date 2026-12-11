@@ -590,6 +590,7 @@ arm64_user_smoke_start:
     svc  #0x510
     cbnz x0, .Lfail_step5
 
+    // On several CPUs the child may already have exited, which tears its domain down: Revoked.
     // DomainKill (0x07) child_dom -> exercises space_retire() while EL1 runs on boot_l1_table!
     mov  x16, #0x07
     mov  x0, x22
@@ -599,7 +600,10 @@ arm64_user_smoke_start:
     mov  x4, #0
     mov  x5, #0
     svc  #0x510
-    cbnz x0, .Lfail_step5
+    cbz  x0, 9f
+    cmp  x0, #2
+    b.ne .Lfail_step5
+9:
 
     // -----------------------------------------------------------------------
     // 5. Real Hardware Timer IRQ + ExitIdle WFI via timed IpcRecv
