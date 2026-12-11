@@ -655,6 +655,10 @@ struct Rv64Hw {
 
 #ifdef QUARK_CAPACITY_M0
   IoCaps io_caps() const noexcept { return iommu.io_caps(); }
+  // No platform SMMU is driven here (`io_caps().platform_smmus` is 0).
+  Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag>, u8, u16) noexcept {
+    return Unexpected{ResourceError::ArenaExhausted};
+  }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> dctx, Rid rid) noexcept {
     return iommu.io_bind(dctx, rid);
   }
@@ -676,6 +680,10 @@ struct Rv64Hw {
 #else
   // No IOMMU driver on bench-1 smoke profile; do NOT claim DMA confinement!
   IoCaps io_caps() const noexcept { return IoCaps{false, 38u, false}; }
+  // No platform SMMU is driven here (`io_caps().platform_smmus` is 0).
+  Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag>, u8, u16) noexcept {
+    return Unexpected{ResourceError::ArenaExhausted};
+  }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(
       SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept {

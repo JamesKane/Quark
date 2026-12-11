@@ -251,6 +251,9 @@ struct LeaseSpecWire {
   static constexpr u32 kFlagHasPort0 = 1u << 2;
   static constexpr u32 kFlagHasPort1 = 1u << 3;
   static constexpr u32 kFlagHasWire = 1u << 4;
+  static constexpr u32 kFlagHasSid = 1u << 5;  // C++ extension: `reserved` = sid_lo | sid_hi << 16
+  static constexpr u32 kSmmuShift = 8u;        // with kFlagHasSid: the platform SMMU, from 1
+  static constexpr u32 kSmmuMask = 0xFFu << kSmmuShift;
 
   qstd::Array<u64, 4> mmio_base{};
   qstd::Array<u64, 4> mmio_len{};

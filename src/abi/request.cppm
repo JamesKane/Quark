@@ -92,6 +92,7 @@ using AddrWakeOp = qstd::Variant<AddrWakeOne, AddrWakeAll>;
 struct LeaseQueryLifecycle { constexpr bool operator==(const LeaseQueryLifecycle&) const noexcept = default; };
 struct LeaseQueryMmioRange { u8 index; constexpr bool operator==(const LeaseQueryMmioRange&) const noexcept = default; };
 struct LeaseQueryRidRange { constexpr bool operator==(const LeaseQueryRidRange&) const noexcept = default; };
+struct LeaseQuerySidRange { constexpr bool operator==(const LeaseQuerySidRange&) const noexcept = default; };
 struct LeaseQueryBusRange { constexpr bool operator==(const LeaseQueryBusRange&) const noexcept = default; };
 struct LeaseQueryMsiRemaining { constexpr bool operator==(const LeaseQueryMsiRemaining&) const noexcept = default; };
 struct LeaseQueryHandleCounts { constexpr bool operator==(const LeaseQueryHandleCounts&) const noexcept = default; };
@@ -99,7 +100,8 @@ struct LeaseQueryPortRange { u8 index; constexpr bool operator==(const LeaseQuer
 struct LeaseQueryWireRange { constexpr bool operator==(const LeaseQueryWireRange&) const noexcept = default; };
 using LeaseQuery = qstd::Variant<
     LeaseQueryLifecycle, LeaseQueryMmioRange, LeaseQueryRidRange, LeaseQueryBusRange,
-    LeaseQueryMsiRemaining, LeaseQueryHandleCounts, LeaseQueryPortRange, LeaseQueryWireRange>;
+    LeaseQueryMsiRemaining, LeaseQueryHandleCounts, LeaseQueryPortRange, LeaseQueryWireRange,
+    LeaseQuerySidRange>;
 
 struct StreamQueryFaults { constexpr bool operator==(const StreamQueryFaults&) const noexcept = default; };
 struct StreamQueryLastFaultReason { constexpr bool operator==(const StreamQueryLastFaultReason&) const noexcept = default; };
@@ -110,9 +112,11 @@ struct HwMintWindow { PhysRange range; constexpr bool operator==(const HwMintWin
 struct HwMintMsi { u16 index; constexpr bool operator==(const HwMintMsi&) const noexcept = default; };
 struct HwMintWire { u16 wire; TriggerMode trigger; constexpr bool operator==(const HwMintWire&) const noexcept = default; };
 struct HwMintStream { Rid rid; constexpr bool operator==(const HwMintStream&) const noexcept = default; };
+struct HwMintPlatformStream { u8 smmu; u16 sid; constexpr bool operator==(const HwMintPlatformStream&) const noexcept = default; };
 struct HwMintConfigTrap { constexpr bool operator==(const HwMintConfigTrap&) const noexcept = default; };
 struct HwMintPortTrap { u8 range_index; constexpr bool operator==(const HwMintPortTrap&) const noexcept = default; };
-using HwMint = qstd::Variant<HwMintWindow, HwMintMsi, HwMintWire, HwMintStream, HwMintConfigTrap, HwMintPortTrap>;
+using HwMint = qstd::Variant<HwMintWindow, HwMintMsi, HwMintWire, HwMintStream, HwMintConfigTrap, HwMintPortTrap,
+                            HwMintPlatformStream>;
 
 struct HwOpReleaseQuarantine { constexpr bool operator==(const HwOpReleaseQuarantine&) const noexcept = default; };
 struct HwOpTrapRead { Rid rid; u16 offset; AccessWidth width; constexpr bool operator==(const HwOpTrapRead&) const noexcept = default; };
@@ -961,6 +965,10 @@ constexpr qstd::Expected<Request, SyscallError> decode(
           if (auto r = mbz(a, 2, 3); !r) return fail(r.error());
           query = LeaseQueryWireRange{};
           break;
+        case 8:
+          if (auto r = mbz(a, 2, 3); !r) return fail(r.error());
+          query = LeaseQuerySidRange{};
+          break;
         default:
           return fail(ValidationError::InvalidOpcode);
       }
@@ -1027,6 +1035,13 @@ constexpr qstd::Expected<Request, SyscallError> decode(
           if (auto r = mbz(a, 3, 4); !r) return fail(r.error());
           if (a[2] > 0xFFu) return fail(ValidationError::InvalidRange);
           what = HwMintPortTrap{static_cast<u8>(a[2])};
+          break;
+        }
+        case 6: {
+          auto sid = req_u16(a[2]);
+          if (!sid) return fail(sid.error());
+          if (a[3] == 0u || a[3] >= 0xFFu) return fail(ValidationError::InvalidRange);
+          what = HwMintPlatformStream{static_cast<u8>(a[3]), *sid};
           break;
         }
         default:

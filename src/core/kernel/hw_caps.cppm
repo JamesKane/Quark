@@ -18,6 +18,12 @@ class KernelHwBase : protected KernelIpcBase {
  protected:
   using KernelIpcBase::KernelIpcBase;
 
+  template <HwDevice H>
+  static qstd::Expected<void, ResourceError> bind_stream(
+      H& hw, SlotIdx<DeviceCtxTag> dctx, u8 smmu, Rid rid) noexcept {
+    return smmu == 0u ? hw.io_bind(dctx, rid) : hw.io_bind_platform(dctx, smmu, rid.raw);
+  }
+
   static constexpr bool phys_ranges_overlap(PhysRange a, PhysRange b) noexcept {
     const u64 a_last = a.base.raw + (a.len() - 1u);
     const u64 b_last = b.base.raw + (b.len() - 1u);
@@ -33,6 +39,7 @@ class KernelHwBase : protected KernelIpcBase {
       if (!ok) return false;
     }
     if (c.rid_range && (!p.rid_range || !p.rid_range->contains_range(*c.rid_range))) return false;
+    if (c.sid_range && (!p.sid_range || !p.sid_range->contains_range(*c.sid_range))) return false;
     if (c.bus_range && (!p.bus_range || !p.bus_range->contains_range(*c.bus_range))) return false;
     for (usize i = 0; i < 2; ++i) {
       if (!c.port_ranges[i]) continue;
@@ -57,6 +64,7 @@ class KernelHwBase : protected KernelIpcBase {
         a.rid_range->lo <= b.rid_range->hi && b.rid_range->lo <= a.rid_range->hi) {
       return true;
     }
+    if (a.sid_range && b.sid_range && a.sid_range->overlaps(*b.sid_range)) return true;
     if (a.bus_range && b.bus_range &&
         a.bus_range->lo <= b.bus_range->hi && b.bus_range->lo <= a.bus_range->hi) {
       return true;
@@ -568,7 +576,7 @@ class KernelHwBase : protected KernelIpcBase {
           // A stream already destroyed by its last close (C++ CA6) still holds loans: block it
           // again and wait on a fresh token, so the drain never frees them unconfirmed.
           const bool already_revoked = sr->revoked;
-          hw.function_control(sr->rid, FunctionMode::Decode);
+          if (sr->smmu == 0u) hw.function_control(sr->rid, FunctionMode::Decode);
           const IoSyncToken tok = hw.io_block(sr->device_ctx);
           sr = arenas_.streams.get_idx_mut(*next);
           sr->severing = true;
@@ -906,7 +914,12 @@ class KernelHwBase : protected KernelIpcBase {
                 err(ValidationError::InvalidRange); return;
               }
               const LeaseSpecWire sw = LeaseSpecWire::from_bytes(sbuf);
-              if (sw.reserved != 0u || (sw.flags & ~0x1Fu) != 0u) {
+              // C++ extension: flag 5 says `reserved` holds a stream-ID range (lo, hi << 16) on the
+              // platform SMMU named by flag bits 8..15.
+              const bool has_sid = (sw.flags & LeaseSpecWire::kFlagHasSid) != 0u;
+              const u8 sid_smmu = static_cast<u8>(sw.flags >> LeaseSpecWire::kSmmuShift);
+              const u32 known = 0x1Fu | (has_sid ? LeaseSpecWire::kFlagHasSid | LeaseSpecWire::kSmmuMask : 0u);
+              if ((sw.flags & ~known) != 0u || (has_sid ? sid_smmu == 0u : sw.reserved != 0u)) {
                 err(ValidationError::InvalidFlags); return;
               }
               LeaseRecord child{
@@ -934,6 +947,12 @@ class KernelHwBase : protected KernelIpcBase {
               if ((sw.flags & LeaseSpecWire::kFlagHasRid) != 0u) {
                 if (sw.rid_lo > sw.rid_hi) { err(ValidationError::InvalidRange); return; }
                 child.rid_range = RidRange{sw.rid_lo, sw.rid_hi};
+              }
+              if (has_sid) {
+                const u16 lo = static_cast<u16>(sw.reserved);
+                const u16 hi = static_cast<u16>(sw.reserved >> 16u);
+                if (lo > hi) { err(ValidationError::InvalidRange); return; }
+                child.sid_range = SidRange{sid_smmu, lo, hi};
               }
               if ((sw.flags & LeaseSpecWire::kFlagHasBus) != 0u) {
                 if (sw.bus_lo > sw.bus_hi) { err(ValidationError::InvalidRange); return; }
@@ -1146,6 +1165,10 @@ class KernelHwBase : protected KernelIpcBase {
                         if (!lr.rid_range) { ok(); return; }
                         ok(lr.rid_range->lo, lr.rid_range->hi, 1u);
                       },
+                      [&](const LeaseQuerySidRange&) noexcept {
+                        if (!lr.sid_range) { ok(); return; }
+                        ok(lr.sid_range->lo, lr.sid_range->hi, 1u | (u32{lr.sid_range->smmu} << 8u));
+                      },
                       [&](const LeaseQueryBusRange&) noexcept {
                         if (!lr.bus_range) { ok(); return; }
                         ok(lr.bus_range->lo, lr.bus_range->hi, 1u);
@@ -1303,6 +1326,53 @@ class KernelHwBase : protected KernelIpcBase {
                 err(PolicyError::Denied); return;
               }
               const u64 gran = granule_bytes(config_.granule);
+              // `smmu` 0: `rid` is a PCI requester ID; else a stream ID on that platform SMMU.
+              auto mint_stream = [&](u8 smmu, Rid rid) noexcept {
+                        auto lres = resolve_lease(
+                            dom.idx, r.lease, LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Dma));
+                        if (!lres) { err(lres.error()); return; }
+                        auto l_ptr = arenas_.leases.get(lres->id);
+                        if (!l_ptr) { err(CapError::Revoked); return; }
+                        const LeaseRecord& lr = **l_ptr;
+                        if (lr.state != LeaseState::Held) { err(StateError::LeaseEnding); return; }
+                        const IoCaps caps = hw.io_caps();
+                        if (!caps.confines || (smmu != 0u && (smmu == kAnySmmu || smmu > caps.platform_smmus))) {
+                          err(ValidationError::Unsupported); return;
+                        }
+                        if (smmu == 0u ? !(lr.rid_range && lr.rid_range->contains(rid.raw))
+                                      : !(lr.sid_range && lr.sid_range->covers(smmu, rid.raw))) {
+                          err(ValidationError::InvalidRange); return;
+                        }
+                        if (lr.objects_used >= lr.object_quota) {
+                          err(ResourceError::BudgetExceeded); return;
+                        }
+                        auto sid = arenas_.streams.alloc(StreamRecord{
+                            .lease = lres->id.idx, .owner = dom, .rid = rid, .smmu = smmu,
+                            .device_ctx = *SlotIdx<DeviceCtxTag>::from_raw(0),
+                            .quarantined = false, .fault_count = 0,
+                            .last_fault_reason = 0, .last_fault_iova = 0,
+                            .dma_loans = 0, .handle_refs = 0,
+                        });
+                        if (!sid) { err(sid.error()); return; }
+                        const auto dctx = *SlotIdx<DeviceCtxTag>::from_raw(sid->idx.raw());
+                        if (auto* sr = arenas_.streams.get_idx_mut(sid->idx)) sr->device_ctx = dctx;
+                        // Insert, then bind (Swift): every fallible step precedes the hardware,
+                        // which has no synchronous unbind to undo with.
+                        auto h = cap_insert(dom.idx, StreamCap{*sid, StreamRights::all()});
+                        if (!h) {
+                          arenas_.streams.release(sid->idx);
+                          err(h.error()); return;
+                        }
+                        if (auto b = bind_stream(hw, dctx, smmu, rid); !b) {
+                          (void)cap_take(dom.idx, *h);
+                          arenas_.streams.release(sid->idx);
+                          err(b.error()); return;
+                        }
+                        if (smmu == 0u) hw.function_control(rid, FunctionMode::DecodeAndMaster);  // bus mastering on
+                        if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
+                        ok(h->raw(), caps.iova_bits, gran);
+                      
+              };
               qstd::visit(
                   qstd::Overloaded{
                       [&](const HwMintWindow& w) noexcept {
@@ -1416,48 +1486,8 @@ class KernelHwBase : protected KernelIpcBase {
                         if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
                         ok(h->raw());
                       },
-                      [&](const HwMintStream& s) noexcept {
-                        auto lres = resolve_lease(
-                            dom.idx, r.lease, LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Dma));
-                        if (!lres) { err(lres.error()); return; }
-                        auto l_ptr = arenas_.leases.get(lres->id);
-                        if (!l_ptr) { err(CapError::Revoked); return; }
-                        const LeaseRecord& lr = **l_ptr;
-                        if (lr.state != LeaseState::Held) { err(StateError::LeaseEnding); return; }
-                        const IoCaps caps = hw.io_caps();
-                        if (!caps.confines) { err(ValidationError::Unsupported); return; }
-                        if (!lr.rid_range || !lr.rid_range->contains(s.rid.raw)) {
-                          err(ValidationError::InvalidRange); return;
-                        }
-                        if (lr.objects_used >= lr.object_quota) {
-                          err(ResourceError::BudgetExceeded); return;
-                        }
-                        auto sid = arenas_.streams.alloc(StreamRecord{
-                            .lease = lres->id.idx, .owner = dom, .rid = s.rid,
-                            .device_ctx = *SlotIdx<DeviceCtxTag>::from_raw(0),
-                            .quarantined = false, .fault_count = 0,
-                            .last_fault_reason = 0, .last_fault_iova = 0,
-                            .dma_loans = 0, .handle_refs = 0,
-                        });
-                        if (!sid) { err(sid.error()); return; }
-                        const auto dctx = *SlotIdx<DeviceCtxTag>::from_raw(sid->idx.raw());
-                        if (auto* sr = arenas_.streams.get_idx_mut(sid->idx)) sr->device_ctx = dctx;
-                        // Insert, then bind (Swift): every fallible step precedes the hardware,
-                        // which has no synchronous unbind to undo with.
-                        auto h = cap_insert(dom.idx, StreamCap{*sid, StreamRights::all()});
-                        if (!h) {
-                          arenas_.streams.release(sid->idx);
-                          err(h.error()); return;
-                        }
-                        if (auto b = hw.io_bind(dctx, s.rid); !b) {
-                          (void)cap_take(dom.idx, *h);
-                          arenas_.streams.release(sid->idx);
-                          err(b.error()); return;
-                        }
-                        hw.function_control(s.rid, FunctionMode::DecodeAndMaster);  // bus mastering on
-                        if (auto* lm = arenas_.leases.get_idx_mut(lres->id.idx)) ++lm->objects_used;
-                        ok(h->raw(), caps.iova_bits, gran);
-                      },
+                      [&](const HwMintStream& s) noexcept { mint_stream(0u, s.rid); },
+                      [&](const HwMintPlatformStream& s) noexcept { mint_stream(s.smmu, Rid{s.sid}); },
                       [&](const HwMintConfigTrap&) noexcept {
                         auto lres = resolve_lease(
                             dom.idx, r.lease, LeaseRights(LeaseRight::Hold) | LeaseRights(LeaseRight::Trap));
@@ -1588,7 +1618,7 @@ class KernelHwBase : protected KernelIpcBase {
                         if (unsettled) { err(StateError::Busy); return; }
                         sr = arenas_.streams.get_idx_mut(sres->id.idx);
                         if (sr == nullptr) { err(CapError::Revoked); return; }
-                        if (auto rb = hw.io_bind(sr->device_ctx, sr->rid); !rb) {  // undo any io_block
+                        if (auto rb = bind_stream(hw, sr->device_ctx, sr->smmu, sr->rid); !rb) {  // undo any io_block
                           err(rb.error()); return;
                         }
                         sr->quarantined = false;

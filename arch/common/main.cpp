@@ -70,6 +70,10 @@ struct BareMetalStubHw {
   IoSyncToken line_unroute(SlotIdx<LineTag>) noexcept { return IoSyncToken{0}; }
 
   IoCaps io_caps() const noexcept { return IoCaps{true, 48u, true}; }
+  // No platform SMMU is driven here (`io_caps().platform_smmus` is 0).
+  Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag>, u8, u16) noexcept {
+    return Unexpected{ResourceError::ArenaExhausted};
+  }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(
       SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept { return {}; }

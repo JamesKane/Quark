@@ -316,6 +316,8 @@ class SimHw {
   mutable std::map<u64, u32> token_pending_polls{};
   qstd::Optional<u32> fail_io_map_after{};
   bool io_confines{true};
+  u8 io_platform_smmus{0};
+  std::vector<std::pair<u8, u16>> platform_binds{};  // every io_bind_platform (smmu, sid)
   u64 completed_flush_epoch{0xFFFF'FFFF'FFFF'FFFFull};
   bool fail_flushes{false};               // flush() epochs issued while set report Failed
   std::set<u64> failed_flush_epochs{};
@@ -597,13 +599,18 @@ class SimHw {
   // -------------------------------------------------------------------------
   // HwDevice: IOMMU
   // -------------------------------------------------------------------------
-  IoCaps io_caps() const noexcept { return IoCaps{io_confines, 48u, true}; }
+  IoCaps io_caps() const noexcept { return IoCaps{io_confines, 48u, true, io_platform_smmus}; }
 
   qstd::Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> context, Rid) {
     if (fail_io_bind) return qstd::Unexpected{ResourceError::ArenaExhausted};
     iommu_maps.try_emplace(context.raw());
     iommu_blocked[context.raw()] = false;
     return {};
+  }
+
+  qstd::Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag> context, u8 smmu, u16 sid) {
+    platform_binds.emplace_back(smmu, sid);
+    return io_bind(context, Rid{sid});
   }
 
   qstd::Expected<void, ResourceError> io_map(

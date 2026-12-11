@@ -796,6 +796,10 @@ struct Arm64Hw {
 
 #ifdef QUARK_CAPACITY_M0
   IoCaps io_caps() const noexcept { return smmu.io_caps(); }
+  // No platform SMMU is driven here (`io_caps().platform_smmus` is 0).
+  Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag>, u8, u16) noexcept {
+    return Unexpected{ResourceError::ArenaExhausted};
+  }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> dctx, Rid rid) noexcept {
     return smmu.io_bind(dctx, rid);
   }
@@ -816,6 +820,10 @@ struct Arm64Hw {
   Optional<IoFault> io_next_fault() noexcept { return smmu.io_next_fault(); }
 #else
   IoCaps io_caps() const noexcept { return IoCaps{false, 48, false}; }
+  // No platform SMMU is driven here (`io_caps().platform_smmus` is 0).
+  Expected<void, ResourceError> io_bind_platform(SlotIdx<DeviceCtxTag>, u8, u16) noexcept {
+    return Unexpected{ResourceError::ArenaExhausted};
+  }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(SlotIdx<DeviceCtxTag>, IoPage, PhysFrame, DeviceAccess) noexcept {
     return {};

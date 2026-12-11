@@ -927,6 +927,25 @@ struct WireRange {
 /// MMIO ranges one lease can hold: 4 from `LEASE_MINT`, the rest from `LEASE_ADD_RANGE`.
 inline constexpr usize kLeaseMmioRanges = 8;
 
+/// Platform (non-PCI) SMMU stream IDs, a namespace of their own beside RIDs. SMMUs are numbered
+/// from 1 by the platform; `kAnySmmu` (the boot lease) covers all of them.
+inline constexpr u8 kAnySmmu = 0xFF;
+struct SidRange {
+  u8 smmu{0};
+  u16 lo{0};
+  u16 hi{0};
+  constexpr bool covers(u8 n, u16 sid) const noexcept {
+    return (smmu == kAnySmmu || smmu == n) && sid >= lo && sid <= hi;
+  }
+  constexpr bool contains_range(SidRange o) const noexcept {
+    return (smmu == kAnySmmu || smmu == o.smmu) && o.lo >= lo && o.hi <= hi;
+  }
+  constexpr bool overlaps(SidRange o) const noexcept {
+    return (smmu == kAnySmmu || o.smmu == kAnySmmu || smmu == o.smmu) && lo <= o.hi && o.lo <= hi;
+  }
+  constexpr bool operator==(const SidRange&) const noexcept = default;
+};
+
 struct LeaseRecord {
   qstd::Optional<SlotIdx<LeaseTag>> parent{};
   GenId<DomainTag> owner;
@@ -936,6 +955,7 @@ struct LeaseRecord {
   /// C++ deviation: bit i set means windows on `mmio_ranges[i]` can only be mapped read-only.
   u8 mmio_ro{0};
   qstd::Optional<RidRange> rid_range{};
+  qstd::Optional<SidRange> sid_range{};
   qstd::Optional<BusRange> bus_range{};
   qstd::Array<qstd::Optional<PortRange>, 2> port_ranges{};
   qstd::Optional<WireRange> wire_range{};
@@ -1000,7 +1020,8 @@ struct PendingReleaseSync {
 struct StreamRecord {
   SlotIdx<LeaseTag> lease;
   GenId<DomainTag> owner;
-  Rid rid{0};
+  Rid rid{0};  // the stream ID when `smmu` != 0
+  u8 smmu{0};  // 0 = a PCI requester ID, else the platform SMMU
   SlotIdx<DeviceCtxTag> device_ctx;
   bool quarantined{false};
   bool revoked{false};

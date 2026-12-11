@@ -43,6 +43,7 @@ struct IoCaps {
   bool confines{true};
   u8 iova_bits{48};
   bool translates_interrupts{true};
+  u8 platform_smmus{0};  // SMMUs 1..n take platform stream IDs; none may also serve PCI
   constexpr bool operator==(const IoCaps&) const noexcept = default;
 };
 
@@ -186,6 +187,8 @@ concept HwDevice = requires(H& hw,
   // IOMMU
   { chw.io_caps() } -> qstd::SameAs<IoCaps>;
   { hw.io_bind(dctx, rid) } -> qstd::SameAs<qstd::Expected<void, ResourceError>>;
+  // (context, platform SMMU, stream ID)
+  { hw.io_bind_platform(dctx, u8{1}, u16{0}) } -> qstd::SameAs<qstd::Expected<void, ResourceError>>;
   { hw.io_map(dctx, iova_pg, frame, access) } -> qstd::SameAs<qstd::Expected<void, ResourceError>>;
   { hw.io_unmap(dctx, iova_pg) };
   { hw.io_block(dctx) } -> qstd::SameAs<IoSyncToken>;

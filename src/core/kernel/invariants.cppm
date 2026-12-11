@@ -713,6 +713,9 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           if (lr->rid_range && (!p->rid_range || !p->rid_range->contains_range(*lr->rid_range))) {
             return qstd::Unexpected{InvariantError::LeaseMalformed};
           }
+          if (lr->sid_range && (!p->sid_range || !p->sid_range->contains_range(*lr->sid_range))) {
+            return qstd::Unexpected{InvariantError::LeaseMalformed};
+          }
           if (lr->bus_range && (!p->bus_range || !p->bus_range->contains_range(*lr->bus_range))) {
             return qstd::Unexpected{InvariantError::LeaseMalformed};
           }

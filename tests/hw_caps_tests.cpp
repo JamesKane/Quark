@@ -2056,3 +2056,78 @@ QTEST(an_added_range_inherits_read_only) {
   QREQUIRE(ci->comp.status == Status::Ok);
   QEXPECT((ci->comp.r1 & WindowRights(WindowRight::MapRw).bits) == 0u);
 }
+
+// ---------------------------------------------------------------------------
+// Platform stream IDs: DMA identity for devices that are not on PCI.
+// ---------------------------------------------------------------------------
+QTEST(a_lease_with_stream_ids_mints_platform_streams) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  hw.io_platform_smmus = 2u;
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 root = booted->handles.lease_hold.raw();
+  u64 from = root;
+  auto mint = [&](u32 flags, u32 reserved) {
+    LeaseSpecWire sw{};
+    sw.flags = flags;
+    sw.reserved = reserved;
+    sw.object_quota = 8u;
+    (void)hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes());
+    return invoke_syscall(k, hw, syscall::kLeaseMint, {from, kScratchVa, 0, 0, 0, 0})->comp;
+  };
+  const u32 sid1 = LeaseSpecWire::kFlagHasSid | (1u << LeaseSpecWire::kSmmuShift);
+  const u32 sid2 = LeaseSpecWire::kFlagHasSid | (2u << LeaseSpecWire::kSmmuShift);
+
+  QEXPECT(mint(LeaseSpecWire::kFlagHasSid, 0u).status == Status::Invalid);       // no SMMU named
+  QEXPECT(mint(1u << LeaseSpecWire::kSmmuShift, 0u).status == Status::Invalid);  // SMMU, no flag
+  QEXPECT(mint(sid1, 5u | (4u << 16u)).status == Status::Invalid);               // lo > hi
+  const auto dpu = mint(sid1, 0u | (5u << 16u));
+  QREQUIRE(dpu.status == Status::Ok);
+  QEXPECT(mint(sid1, 5u | (6u << 16u)).status == Status::Conflict);
+  QEXPECT(mint(sid2, 0u | (5u << 16u)).status == Status::Ok);  // another SMMU's IDs
+  QEXPECT(k.check_invariants().has_value());
+
+  auto q = invoke_syscall(k, hw, syscall::kLeaseQuery, {dpu.r0, 8u, 0, 0, 0, 0})->comp;
+  QEXPECT(q.r0 == 0u && q.r1 == 5u && q.r2 == (1u | (1u << 8u)));
+
+  auto hold = grant_full_holder(k, hw, dpu.r0);
+  QREQUIRE(hold.has_value());
+  // A sub-lease takes stream IDs only from within its parent's.
+  from = *hold;
+  QEXPECT(mint(sid1, 0u | (6u << 16u)).status == Status::Invalid);
+  QEXPECT(mint(sid2, 0u | (1u << 16u)).status == Status::Invalid);
+  auto stream = [&](u64 sid, u64 smmu) {
+    return invoke_syscall(k, hw, syscall::kHwMint, {*hold, 6u, sid, smmu, 0, 0})->comp;
+  };
+  QEXPECT(stream(6u, 1u).status == Status::Invalid);  // outside the range
+  QEXPECT(stream(3u, 2u).status == Status::Invalid);  // another SMMU
+  // A stream ID is not a PCI requester ID.
+  QEXPECT(invoke_syscall(k, hw, syscall::kHwMint, {*hold, 3u, 3u, 0, 0, 0})->comp.status == Status::Invalid);
+  const auto functions = hw.function_log.size();
+  const auto s = stream(3u, 1u);
+  QEXPECT(s.status == Status::Ok);
+  QREQUIRE(hw.platform_binds.size() == 1u);
+  QEXPECT(hw.platform_binds[0].first == 1u && hw.platform_binds[0].second == 3u);
+  QEXPECT(k.check_invariants().has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kLeaseEnd, {dpu.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(hw.function_log.size() == functions);  // no PCI function was touched
+  QEXPECT(k.check_invariants().has_value());
+}
+
+QTEST(platform_streams_need_a_platform_smmu) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto c = invoke_syscall(k, hw, syscall::kHwMint,
+                                {booted->handles.lease_hold.raw(), 6u, 3u, 1u, 0, 0})->comp;
+  QEXPECT(c.status == Status::Unsupported);
+  QEXPECT(hw.platform_binds.empty());
+}

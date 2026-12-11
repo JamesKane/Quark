@@ -100,6 +100,7 @@ struct CountingHw {
   QUARK_COUNTED(line_unroute, line_ops)
   QUARK_FORWARD(io_caps)
   QUARK_COUNTED(io_bind, io_bind)
+  QUARK_COUNTED(io_bind_platform, io_bind)
   QUARK_COUNTED(io_map, io_map)
   QUARK_COUNTED(io_unmap, io_unmap)
   QUARK_COUNTED(io_block, io_block)
