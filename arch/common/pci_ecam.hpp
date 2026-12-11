@@ -81,6 +81,74 @@ inline void pci_apply_function_control(ReadFn&& rd, WriteFn&& wr, quark::abi::Ri
   wr(rid, 0x04u, AccessWidth::B2, cmd);
 }
 
+struct PciSpan {
+  qstd::u64 lo{0};
+  qstd::u64 hi{0};  // exclusive; 0 when empty
+};
+
+// The page span of what firmware placed at or above 4 GiB on bus 0: endpoints' 64-bit BARs and
+// bridges' 64-bit prefetchable windows (which cover the buses behind them). Device apertures hold
+// no RAM, so a lease cut to this span exposes none. Other root buses are left out.
+template <typename ReadFn, typename WriteFn>
+inline PciSpan pci_high_mmio_span(ReadFn&& rd, WriteFn&& wr) noexcept {
+  using quark::abi::AccessWidth;
+  using quark::abi::Rid;
+  constexpr qstd::u64 k4G = 0x1'0000'0000ull;
+  PciSpan span{};
+  const auto add = [&span](qstd::u64 lo, qstd::u64 hi) noexcept {  // [lo, hi)
+    if (lo < k4G || hi <= lo || hi > ~qstd::u64{0xFFF}) return;
+    lo &= ~qstd::u64{0xFFF};
+    hi = (hi + 0xFFFull) & ~qstd::u64{0xFFF};
+    if (span.hi == 0u || lo < span.lo) span.lo = lo;
+    if (hi > span.hi) span.hi = hi;
+  };
+  for (qstd::u16 dev = 0u; dev < 32u; ++dev) {
+    for (qstd::u16 fn = 0u; fn < 8u; ++fn) {
+      const Rid rid{static_cast<qstd::u16>((dev << 3u) | fn)};
+      const qstd::u16 vendor = static_cast<qstd::u16>(rd(rid, 0x00u, AccessWidth::B4));
+      if (vendor == 0xFFFFu || vendor == 0x0000u) {
+        if (fn == 0u) break;
+        continue;
+      }
+      const qstd::u8 hdr = static_cast<qstd::u8>(rd(rid, 0x0Eu, AccessWidth::B1));
+      const qstd::u8 layout = static_cast<qstd::u8>(hdr & 0x7Fu);
+      if (layout == 1u) {
+        const qstd::u32 window = rd(rid, 0x24u, AccessWidth::B4);
+        if ((window & 0xFu) == 1u) {  // 64-bit
+          const qstd::u64 lo = (static_cast<qstd::u64>(rd(rid, 0x28u, AccessWidth::B4)) << 32u) |
+                               (static_cast<qstd::u64>(window & 0x0000'FFF0u) << 16u);
+          const qstd::u64 last = (static_cast<qstd::u64>(rd(rid, 0x2Cu, AccessWidth::B4)) << 32u) |
+                                 static_cast<qstd::u64>(window & 0xFFF0'0000u) | 0xF'FFFFull;
+          if (last >= lo) add(lo, last + 1u);
+        }
+      } else if (layout == 0u && static_cast<qstd::u8>(rd(rid, 0x0Bu, AccessWidth::B1)) != 0x06u) {
+        const qstd::u16 cmd = static_cast<qstd::u16>(rd(rid, 0x04u, AccessWidth::B2));
+        for (qstd::u16 bar = 0u; bar < 5u; ++bar) {
+          const qstd::u16 off = static_cast<qstd::u16>(0x10u + bar * 4u);
+          const qstd::u32 lo = rd(rid, off, AccessWidth::B4);
+          if ((lo & 1u) != 0u || ((lo >> 1u) & 3u) != 2u) continue;  // not a 64-bit memory BAR
+          const qstd::u16 off_hi = static_cast<qstd::u16>(off + 4u);
+          const qstd::u32 hi = rd(rid, off_hi, AccessWidth::B4);
+          ++bar;
+          const qstd::u64 base = (static_cast<qstd::u64>(hi) << 32u) | (lo & ~0xFu);
+          if (base < k4G) continue;
+          wr(rid, 0x04u, AccessWidth::B2, static_cast<qstd::u16>(cmd & ~0x07u));  // decode off to size
+          wr(rid, off, AccessWidth::B4, 0xFFFF'FFFFu);
+          wr(rid, off_hi, AccessWidth::B4, 0xFFFF'FFFFu);
+          const qstd::u64 mask = (static_cast<qstd::u64>(rd(rid, off_hi, AccessWidth::B4)) << 32u) |
+                                 (rd(rid, off, AccessWidth::B4) & ~0xFu);
+          wr(rid, off, AccessWidth::B4, lo);
+          wr(rid, off_hi, AccessWidth::B4, hi);
+          wr(rid, 0x04u, AccessWidth::B2, cmd);
+          if (mask != 0u && base <= ~qstd::u64{0} - (~mask + 1u)) add(base, base + (~mask + 1u));
+        }
+      }
+      if (fn == 0u && (hdr & 0x80u) == 0u) break;
+    }
+  }
+  return span;
+}
+
 // Firmware-less boot BAR assignment for PCI bus 0 (QEMU arm64/rv64 virt with -kernel).
 // Assigns naturally-aligned 32-bit/64-bit MMIO BARs inside [mmio_base, mmio_base + mmio_len)
 // while leaving PCI_COMMAND decode disabled until claimed via FunctionMode::Decode.

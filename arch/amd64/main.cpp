@@ -1254,7 +1254,20 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB Ring 3 stack below child stacks
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kAmd64PciMmioBase}, kAmd64PciMmioSize);
-  cfg.pci_mmio1 = PhysRange::create(PhysAddr{0x0000'0001'0000'0000ull}, 0x0000'00FF'0000'0000ull);
+  // Above 4 GiB, lease only what firmware gave PCI: a fixed range there would take in RAM.
+  {
+    auto rd = [](Rid r, u16 off, AccessWidth w) noexcept { return g_hw.config_read(r, off, w); };
+    auto wr = [](Rid r, u16 off, AccessWidth w, u32 v) noexcept { g_hw.config_write(r, off, w, v); };
+    const PciSpan high = pci_high_mmio_span(rd, wr);
+    if (high.hi != 0u) {
+      cfg.pci_mmio1 = PhysRange::create(PhysAddr{high.lo}, high.hi - high.lo);
+      console.console_write("QUARK-AMD64 PCI64 WINDOW ");
+      write_hex64(high.lo);
+      console.console_write("..");
+      write_hex64(high.hi);
+      console.console_write("\n");
+    }
+  }
   cfg.pci_wire_range = WireRange{0u, 23u};
   if (bootfs_img.size() > 0u) {
     cfg.root_image_va = 0x0001'1000'0000ull;

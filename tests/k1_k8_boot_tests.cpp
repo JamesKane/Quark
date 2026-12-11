@@ -185,6 +185,53 @@ void test_uefi_handoff_address_check() {
   CHECK(try_parse_uefi_handoff(pa, pa, pa + sizeof(h) - 1u) == nullptr);
 }
 
+// The above-4 GiB lease is cut to what firmware programmed into BARs and bridge windows, so it
+// holds no RAM.
+void test_pci_high_mmio_span() {
+  struct FakeFn {
+    u32 reg[16]{};
+    u32 mask[16]{};  // writable bits of the BARs, for sizing
+  };
+  FakeFn dev[4]{};
+  u32 present = 0;
+  const auto rd = [&](Rid rid, u16 off, AccessWidth w) noexcept -> u32 {
+    const u32 d = rid.raw >> 3u;
+    if ((rid.raw & 7u) != 0u || d >= present) return 0xFFFF'FFFFu;
+    const u32 v = dev[d].reg[off / 4u] >> ((off & 3u) * 8u);
+    return w == AccessWidth::B1 ? (v & 0xFFu) : w == AccessWidth::B2 ? (v & 0xFFFFu) : v;
+  };
+  const auto wr = [&](Rid rid, u16 off, AccessWidth, u32 v) noexcept {
+    const u32 d = rid.raw >> 3u;
+    const u32 i = off / 4u;
+    if (i >= 4u && i < 10u) dev[d].reg[i] = (v & dev[d].mask[i]) | (dev[d].reg[i] & 0xFu & ~dev[d].mask[i]);
+    else dev[d].reg[i] = v;
+  };
+  const auto endpoint = [&](u32 d, u64 base, u64 size) {
+    dev[d].reg[0] = 0x1234'1AF4u;
+    dev[d].reg[1] = 0x0007u;  // decode and bus master on
+    dev[d].reg[4] = static_cast<u32>(base) | 0x4u;  // 64-bit memory BAR
+    dev[d].reg[5] = static_cast<u32>(base >> 32u);
+    dev[d].mask[4] = static_cast<u32>(~(size - 1u));
+    dev[d].mask[5] = static_cast<u32>(~(size - 1u) >> 32u);
+  };
+
+  CHECK(quark::arch::pci_high_mmio_span(rd, wr).hi == 0u);  // no devices
+  present = 1;
+  endpoint(0, 0xC000'0000ull, 0x4000ull);  // below 4 GiB
+  CHECK(quark::arch::pci_high_mmio_span(rd, wr).hi == 0u);
+  present = 3;
+  endpoint(1, 0x38'0000'4000ull, 0x4000ull);
+  dev[2].reg[0] = 0x000C'1B36u;
+  dev[2].reg[3] = 0x0001'0000u;  // header type 1: bridge
+  dev[2].reg[9] = 0x0011'0001u;  // 64-bit prefetchable window 1 MiB: +0x00_0000 .. +0x1F_FFFF
+  dev[2].reg[10] = 0x38u;
+  dev[2].reg[11] = 0x38u;
+  const auto span = quark::arch::pci_high_mmio_span(rd, wr);
+  CHECK(span.lo == 0x38'0000'0000ull);
+  CHECK(span.hi == 0x38'0020'0000ull);
+  CHECK(dev[1].reg[4] == 0x0000'4004u && dev[1].reg[5] == 0x38u && dev[1].reg[1] == 0x0007u);  // restored
+}
+
 void test_k4_pci_ecam_and_boot_config() {
   // 1. Verify ECAM address math (BDF -> bus<<20 | dev<<15 | fn<<12 | off)
   CHECK(quark::arch::pci_ecam_addr(0x3000'0000ull, Rid{0x0000u}, 0x00u) == 0x3000'0000ull);
@@ -558,6 +605,7 @@ int main() {
   test_k8_board_lease_and_root_image();
   test_k4_pci_ecam_and_boot_config();
   test_uefi_handoff_address_check();
+  test_pci_high_mmio_span();
   test_k4_smmuv3_and_vtd_drivers();
   if (g_failures != 0) {
     std::fprintf(stderr, "k1_k8_boot_tests: %d failure(s)\n", g_failures);
