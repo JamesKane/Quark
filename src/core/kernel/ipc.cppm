@@ -44,6 +44,10 @@ class KernelIpcBase : protected KernelMemBase {
         if (act->arrival < now_) act->arrival = now_;  // Swift: max(arrival, now)
         KernelThreadStore ts{&arenas_};
         rq_sync_k(ts, tid.idx);
+        {
+          const auto waker = trace_started_ != 0 ? current_[stats_cpu_.index()] : qstd::nullopt;
+          trace_emit_thread(trace_event::kSchedWake, tid, tid.object_id(), waker ? waker->object_id() : 0u);
+        }
       }
     }
   }
@@ -318,6 +322,11 @@ class KernelIpcBase : protected KernelMemBase {
       // its slot stays the faulting thread's preallocated fault-call slot (Swift parity).
       arenas_.calls.revoke_handles(call_idx);
     }
+    {
+      const auto* cr = arenas_.calls.get_idx(call_idx);
+      trace_emit_thread(trace_event::kIpcRecv, server_tid, ep_id.object_id(),
+                        cr != nullptr ? cr->caller_thread.object_id() : 0u);
+    }
     return DeliveredCall{*token_h, static_cast<u64>(msg.data_len), static_cast<u64>(msg.cap_count)};
   }
 
@@ -438,6 +447,7 @@ class KernelIpcBase : protected KernelMemBase {
     release_call(rres->id.idx);
     refund_objects(call.caller_domain.idx, 1u);
 
+    trace_emit_current(trace_event::kIpcReply, static_cast<u64>(Status::Ok));
     wake_thread_with_completion(
         call.caller_thread,
         Completion{Status::Ok, static_cast<u64>(msg.data_len), static_cast<u64>(msg.cap_count), 0});
@@ -855,6 +865,7 @@ class KernelIpcBase : protected KernelMemBase {
             refund_objects(cdom, 1u);
           } else if (c->phase == CallPhaseKind::InProgress) {
             c->phase = CallPhaseKind::Abandoned;
+            trace_emit_thread(trace_event::kIpcAbandon, c->caller_thread, c->endpoint.object_id());
             refund_objects(c->caller_domain.idx, 1u);
           }
         }
@@ -1027,6 +1038,7 @@ class KernelIpcBase : protected KernelMemBase {
                   act->exec = ExecBlocked{BlockIpcReply{*call_id}, dl};
                 }
               }
+              trace_emit_thread(trace_event::kIpcCall, tid, eres->id.object_id(), eres->badge.raw, msg.data_len);
               endpoint_enqueue_call(eres->id.idx, call_id->idx);
               current_[cpu.index()].reset();
               try_wake_endpoint_receiver(hw, eres->id);

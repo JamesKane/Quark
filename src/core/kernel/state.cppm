@@ -39,6 +39,7 @@ struct CpuStats {
   u64 idle_ns{0};
   u64 busy_ns{0};
   u64 deadline_misses{0};
+  u64 last_ran{0};  // object id of the thread last given this CPU (SCHED.SWITCH `from`)
 };
 
 // ---------------------------------------------------------------------------
@@ -531,6 +532,50 @@ class KernelStateBase {
         trace_readable_pending_ = static_cast<u8>(trace_readable_pending_ | bit);
       }
     }
+  }
+
+  /// `trace_emit` for an event whose subject is thread `tid` (its domain decides who observes it).
+  void trace_emit_thread(u16 event, GenId<ThreadTag> tid, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0) noexcept {
+    if (trace_started_ == 0) return;
+    qstd::Optional<SlotIdx<DomainTag>> d{};
+    if (const auto* t = arenas_.threads.get_idx(tid.idx)) d = t->domain.idx;
+    trace_emit(event, d, tid.object_id(), a0, a1, a2);
+  }
+
+  /// `trace_emit` for the thread running on the entering CPU (kernel-only when it is idle).
+  void trace_emit_current(u16 event, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0) noexcept {
+    if (trace_started_ == 0) return;
+    if (const auto cur = current_[stats_cpu_.index()]) {
+      trace_emit_thread(event, *cur, a0, a1, a2);
+    } else {
+      trace_emit(event, qstd::nullopt, 0, a0, a1, a2);
+    }
+  }
+
+  /// Moves a lease to `to`, recording LEASE.PHASE (lease, from, to).
+  void lease_set_state(SlotIdx<LeaseTag> idx, LeaseRecord& l, LeaseState to) noexcept {
+    const LeaseState from = l.state;
+    l.state = to;
+    if (trace_started_ == 0 || from == to) return;
+    const auto gid = arenas_.leases.gen_id(idx);
+    trace_emit(trace_event::kLeasePhase, l.owner.idx, gid ? gid->object_id() : 0u,
+               gid ? gid->object_id() : 0u, static_cast<u64>(from), static_cast<u64>(to));
+  }
+
+  /// Allocation-failure counters by KSTATS arena id 0..24 (24 has none), then the frame table (26
+  /// in ALLOC.FAIL; 25 is the trace arena).
+  static constexpr u32 kAllocFailIds = 27;
+  void alloc_fail_counts(qstd::Array<u64, kAllocFailIds>& out) const noexcept {
+    const auto& a = arenas_;
+    out = {a.domains.alloc_failures(), a.threads.alloc_failures(), a.scheds.alloc_failures(),
+           a.memories.alloc_failures(), a.page_chunks.alloc_failures(), a.regions.alloc_failures(),
+           a.mappings.alloc_failures(), a.cap_chunks.alloc_failures(), a.cap_dirs.alloc_failures(),
+           a.endpoints.alloc_failures(), a.calls.alloc_failures(), a.signals.alloc_failures(),
+           a.waitsets.alloc_failures(), a.regs.alloc_failures(), a.addr_recs.alloc_failures(),
+           a.suspends.alloc_failures(), a.faults.alloc_failures(), a.leases.alloc_failures(),
+           a.windows.alloc_failures(), a.lines.alloc_failures(), a.streams.alloc_failures(),
+           a.loans.alloc_failures(), a.traps.alloc_failures(), a.parts.alloc_failures(), 0u,
+           a.traces.alloc_failures(), a.frames.alloc_failures()};
   }
 
   void inc_cap_handle_ref(const Capability& cap) noexcept {
@@ -1026,6 +1071,11 @@ class KernelStateBase {
     act->exec = ExecBlocked{BlockThrottled{node, s->throttled_head}, qstd::nullopt};
     s->throttled_head = tidx;
     if (count && s->replenish) ++s->replenish->throttles;
+    if (count) {
+      if (const auto sid = arenas_.scheds.gen_id(node)) {
+        if (const auto tid = arenas_.threads.gen_id(tidx)) trace_emit_thread(trace_event::kSchedThrottle, *tid, sid->object_id());
+      }
+    }
     KernelThreadStore ts{&arenas_};
     rq_sync_k(ts, tidx);
   }
@@ -1177,6 +1227,10 @@ class KernelStateBase {
         if (waiting && c.used.ns < c.budget.ns) {
           ++c.misses;
           ++cpu_stats_[stats_cpu_.index()].deadline_misses;
+          if (const auto sid = arenas_.scheds.gen_id(sidx)) {
+            trace_emit(trace_event::kSchedDeadlineMiss, qstd::nullopt, sid->object_id(), sid->object_id(),
+                       c.pending_deadline->ns, now_.ns);
+          }
         }
         c.pending_deadline.reset();
       }
@@ -1224,6 +1278,7 @@ class KernelStateBase {
     if (cpu.index() >= config_.cpus || kick_[cpu.index()]) return;
     kick_[cpu.index()] = true;
     ++cpu_stats_[stats_cpu_.index()].ipis_sent;
+    trace_emit(trace_event::kIrqIpi, qstd::nullopt, 0u, cpu.raw);
     hw.notify(cpu);
   }
 
@@ -1592,6 +1647,9 @@ class KernelStateBase {
           ++t2->stats.switches_in;
           t2->stats.last_dispatch_ns = now_.ns;
         }
+        CpuStats& cs = cpu_stats_[cpu.index()];
+        trace_emit_thread(trace_event::kSchedSwitch, *gid, cs.last_ran, gid->object_id(), 0u);
+        cs.last_ran = gid->object_id();
         return ExitRun{*gid};
       }
     }

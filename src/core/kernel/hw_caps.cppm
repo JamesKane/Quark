@@ -177,6 +177,7 @@ class KernelHwBase : protected KernelIpcBase {
     ++failed_loans_;
     arenas_.loans.revoke_handles(lidx);
     if (auto* st = arenas_.streams.named_mut(lr->stream)) {
+      if (!st->quarantined) trace_emit(trace_event::kLeaseQuarantine, qstd::nullopt, lr->stream.object_id(), lr->stream.object_id());
       st->quarantined = true;
       (void)hw.io_block(st->device_ctx);
     }
@@ -403,6 +404,7 @@ class KernelHwBase : protected KernelIpcBase {
     if (!arenas_.streams.names(*sid)) return;
     if (auto* sm = arenas_.streams.get_idx_mut(sidx)) {
       sm->revoked = true;
+      if (!sm->quarantined) trace_emit(trace_event::kLeaseQuarantine, qstd::nullopt, sid->object_id(), sid->object_id());
       sm->quarantined = true;
       sm->pending_release_sync.reset();
     }
@@ -476,10 +478,10 @@ class KernelHwBase : protected KernelIpcBase {
       auto* lm = arenas_.leases.get_idx_mut(cur);
       lm->ack = is_root ? ack : EndAck::Auto;
       if (has_grace && lm->state == LeaseState::Held) {
-        lm->state = LeaseState::Quiescing;
+        lease_set_state(cur, *lm, LeaseState::Quiescing);
         lm->grace_deadline = *grace;
       } else {
-        lm->state = LeaseState::Severing;
+        lease_set_state(cur, *lm, LeaseState::Severing);
         lm->grace_deadline.reset();
         lm->step = SeverStep::RevokeTraps;
         lm->sever_cursor = 0;
@@ -495,6 +497,9 @@ class KernelHwBase : protected KernelIpcBase {
     if (auto* l = arenas_.leases.get_idx_mut(idx)) {
       l->step = SeverStep::HardwareStalled;
       l->stall_at = at;
+      if (at == StallPoint::TlbFlush) {
+        trace_emit(trace_event::kLeaseFlushFailed, l->owner.idx, 0u, arenas_.leases.gen_id(idx) ? arenas_.leases.gen_id(idx)->object_id() : 0u);
+      }
     }
     if (auto lid = arenas_.leases.gen_id(idx)) {
       notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::revoked());
@@ -696,7 +701,7 @@ class KernelHwBase : protected KernelIpcBase {
             }
           }
           l = arenas_.leases.get_idx_mut(idx);
-          l->state = LeaseState::Clear;
+          lease_set_state(idx, *l, LeaseState::Clear);
           const EndAck ack = l->ack;
           if (auto lid = arenas_.leases.gen_id(idx)) {
             notify_source_event(hw, WaitSource{WaitSourceLease{*lid}}, EventBits::lease_clear());
@@ -716,7 +721,7 @@ class KernelHwBase : protected KernelIpcBase {
   void finish_lease_ended(H& hw, SlotIdx<LeaseTag> idx) noexcept {
     auto* l = arenas_.leases.get_idx_mut(idx);
     if (l == nullptr) return;
-    l->state = LeaseState::Ended;
+    lease_set_state(idx, *l, LeaseState::Ended);
     const auto parent = l->parent;
     const u16 msi = l->msi_budget;
     const u32 charge = l->object_quota + 1u;
@@ -828,6 +833,9 @@ class KernelHwBase : protected KernelIpcBase {
     }
     lr->pending = true;
     lr->again = false;
+    if (const auto gid = arenas_.lines.gen_id(lidx)) {
+      trace_emit(trace_event::kIrqLine, qstd::nullopt, gid->object_id(), gid->object_id());
+    }
     if (lr->trigger == TriggerMode::Level && !lr->masked) {
       lr->masked = true;
       hw.line_mask(lidx);
@@ -872,7 +880,7 @@ class KernelHwBase : protected KernelIpcBase {
           *lr->grace_deadline > now_) {
         continue;
       }
-      lr->state = LeaseState::Severing;
+      lease_set_state(lidx, *lr, LeaseState::Severing);
       lr->grace_deadline.reset();
       lr->step = SeverStep::RevokeTraps;
       lr->sever_cursor = 0;
@@ -1081,13 +1089,13 @@ class KernelHwBase : protected KernelIpcBase {
               auto* lm = arenas_.leases.get_idx_mut(lres->id.idx);
               if (lm == nullptr) { err(CapError::Revoked); return; }
               if (lm->state != LeaseState::Minted) { err(StateError::LeaseEnding); return; }
-              lm->state = LeaseState::Held;
+              lease_set_state(lres->id.idx, *lm, LeaseState::Held);
               const LeaseRights granted = LeaseRights(LeaseRight::Copy) | LeaseRights(LeaseRight::Hold) |
                                           LeaseRights(LeaseRight::Watch) |
                                           LeaseRights(static_cast<u16>(lm->grantable.bits & r.mask));
               auto h = cap_insert(dom.idx, LeaseCap{lres->id, granted});
               if (!h) {  // C++ rollback (Swift leaves the lease held)
-                if (auto* l2 = arenas_.leases.get_idx_mut(lres->id.idx)) l2->state = LeaseState::Minted;
+                if (auto* l2 = arenas_.leases.get_idx_mut(lres->id.idx)) lease_set_state(lres->id.idx, *l2, LeaseState::Minted);
                 err(h.error()); return;
               }
               ok(h->raw());
@@ -1116,7 +1124,7 @@ class KernelHwBase : protected KernelIpcBase {
               if (lr == nullptr) { err(CapError::Revoked); return; }
               if (lr->state == LeaseState::Quiescing) {
                 if (!lres->rights.contains(LeaseRight::Hold)) { err(CapError::InsufficientRights); return; }
-                lr->state = LeaseState::Severing;
+                lease_set_state(lres->id.idx, *lr, LeaseState::Severing);
                 lr->grace_deadline.reset();
                 lr->step = SeverStep::RevokeTraps;
                 lr->sever_cursor = 0;

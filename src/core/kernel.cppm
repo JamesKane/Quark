@@ -95,6 +95,8 @@ class Kernel : protected KernelInvariantsBase {
     sweep_draining_frames(hw);
     sweep_draining_loans(hw);
     const auto entry_tid = current_[cpu.index()];
+    qstd::Array<u64, kAllocFailIds> fail_before{};
+    if (trace_started_ != 0) alloc_fail_counts(fail_before);
 
     qstd::visit(
         qstd::Overloaded{
@@ -104,6 +106,7 @@ class Kernel : protected KernelInvariantsBase {
             },
             [&](const EntryTimer&) noexcept {
               ++stats.timer_irqs;
+              trace_emit(trace_event::kIrqTimer, qstd::nullopt, 0u, now_.ns);
               process_expired_deadlines(hw);
               expire_lease_grace_deadlines(hw);
               advance_severing_leases(hw);
@@ -136,6 +139,19 @@ class Kernel : protected KernelInvariantsBase {
     if (unreachable_check_) reap_unreachable_waitables(hw);
     advance_dying_domains(hw);
     tc_sweep();
+    if (trace_started_ != 0) {
+      qstd::Array<u64, kAllocFailIds> fail_after{};
+      alloc_fail_counts(fail_after);
+      for (u32 id = 0; id < kAllocFailIds; ++id) {
+        for (u64 n = fail_before[id]; n < fail_after[id]; ++n) {
+          // The arena id (KSTATS numbering, 26 = the frame table) and the domain it was charged to.
+          const auto cur = current_[cpu.index()] ? current_[cpu.index()] : entry_tid;
+          const auto* ct = cur ? arenas_.threads.get_idx(cur->idx) : nullptr;
+          trace_emit(trace_event::kAllocFail, ct ? qstd::Optional<SlotIdx<DomainTag>>{ct->domain.idx} : qstd::nullopt,
+                     cur ? cur->object_id() : 0u, id, ct ? ct->domain.object_id() : 0u);
+        }
+      }
+    }
     flush_trace_notifications(hw);
     settle_stop(cpu, entry_tid);
     park_unbound(cpu);
@@ -204,7 +220,16 @@ class Kernel : protected KernelInvariantsBase {
       }
     }
 
+    const auto sc_tid = current_[cpu.index()];
+    if (sc_tid) trace_emit_thread(trace_event::kSyscallEnter, *sc_tid, number, args[0], args[1]);
     dispatch_syscall(hw, cpu, number, args);
+    // EXIT is recorded when the call completed in this entry; one that blocked is complete later.
+    if (sc_tid && current_[cpu.index()] == sc_tid) {
+      if (const auto* t = arenas_.threads.get_idx(sc_tid->idx)) {
+        trace_emit_thread(trace_event::kSyscallExit, *sc_tid, number,
+                          static_cast<u64>(t->last_completion.status), t->last_completion.r0);
+      }
+    }
 
     if (caller && bad_handle_seen_) {
       if (auto* d = arenas_.domains.get_idx_mut(*caller)) ++d->stats.bad_handle_events;

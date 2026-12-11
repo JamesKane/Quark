@@ -302,6 +302,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               refund_objects(owner_idx, 1u);
             } else if (c->phase == CallPhaseKind::InProgress) {
               c->phase = CallPhaseKind::Abandoned;
+              trace_emit_thread(trace_event::kIpcAbandon, c->caller_thread, c->endpoint.object_id());
               refund_objects(owner_idx, 1u);
             }
           }
@@ -347,6 +348,9 @@ class KernelLifecycleBase : protected KernelHwBase {
     auto* d_ptr = arenas_.domains.get_idx_mut(dom_idx);
     if (d_ptr == nullptr || d_ptr->phase != DomainPhase::Alive) return;
     d_ptr->phase = DomainPhase::Dying;
+    if (const auto gid = arenas_.domains.gen_id(dom_idx)) {
+      trace_emit(trace_event::kDomainKill, dom_idx, gid->object_id(), gid->object_id(), 0u);
+    }
     d_ptr->teardown = TeardownStep{};
     ++dying_domains_;
     dy_push(dom_idx);
@@ -546,6 +550,9 @@ class KernelLifecycleBase : protected KernelHwBase {
         case TeardownStepKind::Finalize:
           if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
             d->phase = DomainPhase::Dead;
+            if (const u64 oid = arenas_.domains.object_id_any(dom_idx); oid != 0u) {
+              trace_emit(trace_event::kDomainDead, dom_idx, oid, oid, 0u, 0u);
+            }
             d->teardown = step;
             if (dying_domains_ > 0) --dying_domains_;
           }
@@ -663,7 +670,10 @@ class KernelLifecycleBase : protected KernelHwBase {
     qstd::Optional<FaultBinding> binding{};
     if (stage == FaultStage::Thread) {
       if (thr_bind) { chosen = FaultStage::Thread; binding = thr_bind; }
-      else if (dom_bind) { chosen = FaultStage::Domain; binding = dom_bind; }
+      else if (dom_bind) {
+        chosen = FaultStage::Domain; binding = dom_bind;
+        trace_emit_thread(trace_event::kFaultEscalate, tid, 0u, 1u);
+      }
     } else {
       if (dom_bind) { chosen = FaultStage::Domain; binding = dom_bind; }
     }
@@ -674,6 +684,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     }
     if (!arenas_.endpoints.get(binding->endpoint)) {
       if (chosen == FaultStage::Thread) {
+        trace_emit_thread(trace_event::kFaultEscalate, tid, 0u, 1u);
         deliver_fault_stage(hw, tid, info, FaultStage::Domain);
       } else {
         begin_domain_teardown(hw, owner.idx);
@@ -755,10 +766,14 @@ class KernelLifecycleBase : protected KernelHwBase {
 
   template <HwDevice H>
   void handle_thread_fault(H& hw, CpuId cpu, GenId<ThreadTag> tid, FaultInfo info) noexcept {
+    trace_emit_thread(trace_event::kFaultRaise, tid, static_cast<u64>(info.fault_class), info.address, info.pc);
     // A write to a CoW page breaks the share and resumes the thread (Swift).
     if (info.fault_class == FaultClass::MemoryAccess && (info.access & 2u) != 0u) {
       if (const auto* t = arenas_.threads.get_idx(tid.idx); t != nullptr && arenas_.threads.names(tid)) {
-        if (try_handle_cow_write_fault(hw, t->domain.idx, info.address)) return;
+        if (try_handle_cow_write_fault(hw, t->domain.idx, info.address)) {
+          trace_emit_thread(trace_event::kFaultResolve, tid, 3u);  // 3: copy-on-write broken in place
+          return;
+        }
       }
     }
     if (auto* t = arenas_.threads.get_idx(tid.idx)) {
@@ -1240,6 +1255,8 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (auto* pd = arenas_.domains.get_idx_mut(dom.idx)) {
                 ++pd->children;
               }
+              trace_emit(trace_event::kDomainCreate, child_id->idx, child_id->object_id(),
+                         child_id->object_id(), r.frames.raw, obj_charge);
               ok(dom_h->raw(), reg_h->raw(), 0u);
             },
 
@@ -1789,6 +1806,10 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!fres) { err(fres.error()); return; }
               (void)cap_take(dom.idx, r.token);
               ok();
+              trace_emit_thread(trace_event::kFaultResolve, tid,
+                                r.disposition.holds<FaultResume>() ? 0u
+                                : r.disposition.holds<FaultEmulateReturn>() ? 1u
+                                : r.disposition.holds<FaultTryNext>() ? 2u : 4u);
               apply_fault_disposition(hw, fres->id, r.disposition);
             },
 

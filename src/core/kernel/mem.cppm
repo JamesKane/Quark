@@ -115,7 +115,9 @@ class KernelMemBase : protected KernelStateBase {
       const auto* mb = mr->backing.template get_if<MapBackingMemory>();
       if (mb == nullptr || mr->prot != PageProt::ReadWrite) continue;
       const u32 page = mb->page_offset.raw + static_cast<u32>((page_va - mr->va_range.base.raw) / gran);
-      return break_cow_page(hw, mb->memory, page);
+      const bool broke = break_cow_page(hw, mb->memory, page);
+      if (broke) trace_emit_current(trace_event::kMemoryCowBreak, page_va);
+      return broke;
     }
     return false;
   }
@@ -1102,6 +1104,7 @@ class KernelMemBase : protected KernelStateBase {
                     st = mres.error().status();
                   } else {
                     mapped_va = mres->raw;
+                    trace_emit_current(trace_event::kMemoryMap, mapped_va, mi.pages.raw(), static_cast<u64>(mi.prot));
                   }
                 }
                 if (!batch_finish_item(hw, dom.idx, *ptr, st, bc, 0x20, mapped_va, 8)) { set_comp(bc.partial()); return; }
@@ -1131,6 +1134,7 @@ class KernelMemBase : protected KernelStateBase {
                   const auto& ui = item->get<ItemUnmap>();
                   auto ures = sys_region_unmap_one(hw, dom, r.region, ui.va, ui.pages);
                   st = ures ? Status::Ok : ures.error().status();
+                  if (ures) trace_emit_current(trace_event::kMemoryUnmap, ui.va.raw, ui.pages.raw());
                 }
                 if (!batch_finish_item(hw, dom.idx, *ptr, st, bc)) { set_comp(bc.partial()); return; }
               }

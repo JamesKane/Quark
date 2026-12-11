@@ -271,6 +271,20 @@ class Arena {
     return &slots_[i].item.value();
   }
 
+  /// The object id the slot's live object has, also once its handles were revoked (an `unnamed`
+  /// slot: its generation has advanced). 0 when the slot holds nothing or its generation is spent.
+  constexpr qstd::u64 object_id_any(SlotIdx<Tag> idx) const noexcept {
+    const usize i = idx.index();
+    if (i >= slots_.size()) return 0;
+    if (const auto* occ = slots_[i].state.template get_if<SlotOccupied<Tag>>()) {
+      return GenId<Tag>{idx, occ->gen}.object_id();
+    }
+    if (const auto* un = slots_[i].state.template get_if<SlotUnnamed<Tag>>(); un && un->next_gen) {
+      return static_cast<qstd::u64>(idx.raw()) | (static_cast<qstd::u64>(un->next_gen->raw() - 1u) << 32u);
+    }
+    return 0;
+  }
+
   constexpr qstd::Optional<GenId<Tag>> gen_id(SlotIdx<Tag> idx) const noexcept {
     const usize i = idx.index();
     if (i >= slots_.size()) {
