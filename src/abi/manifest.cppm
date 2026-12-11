@@ -8,7 +8,7 @@ export namespace quark::abi {
 
 struct AbiManifest {
   static constexpr qstd::u32 kVersion = 1u;
-  static constexpr const char kSha256[] = "49a6397aa5b4b68aa59135c5f10ab48331ea069f698a5b22d3131544f800d8dc";
+  static constexpr const char kSha256[] = "91ed8ecfb1c50eb823476eb55b77ec8956cbae8f0d6fe5c2d191504f31904fa7";
 };
 
 }  // namespace quark::abi

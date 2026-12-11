@@ -99,6 +99,7 @@ inline constexpr u32 kTrapQuery = 0x3E;
 inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
+inline constexpr u32 kDomainEnum = 0x42;
 inline constexpr u32 kDebugPeek = 0x44;
 inline constexpr u32 kDebugPoke = 0x45;
 inline constexpr u32 kKstats = 0x46;
@@ -136,6 +137,8 @@ inline constexpr usize kKStatFramesSize = 48;
 // Tracing (docs/05 §11): record size and limits. Event numbers are `(class << 8) | n`.
 inline constexpr usize kTraceRecordSize = 48;
 inline constexpr u32 kTraceMaxRead = 64;
+inline constexpr u32 kDomainEnumMaxItems = 64;  // DOMAIN_ENUM: items per call (docs/05 §7.2)
+inline constexpr usize kEnumThreadSize = 32, kEnumCapSize = 24, kEnumMappingSize = 40, kEnumChildSize = 24;
 inline constexpr u32 kDebugPeekMaxLen = 4096;  // DEBUG_PEEK: bytes per call (docs/05 §8)
 inline constexpr u32 kDebugPokeMaxLen = 4096;  // DEBUG_POKE: bytes per call (docs/05 §8)
 inline constexpr u16 kTraceClassMask = 0x03FF;  // ten classes, bits 0..9

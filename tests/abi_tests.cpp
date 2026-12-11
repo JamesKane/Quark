@@ -79,7 +79,7 @@ struct XorShift64 {
 QTEST(abi_manifest_sha256_is_canonical) {
   QEXPECT(AbiManifest::kVersion == 1u);
   QEXPECT(std::strcmp(AbiManifest::kSha256,
-                      "49a6397aa5b4b68aa59135c5f10ab48331ea069f698a5b22d3131544f800d8dc") == 0);
+                      "91ed8ecfb1c50eb823476eb55b77ec8956cbae8f0d6fe5c2d191504f31904fa7") == 0);
 }
 
 QTEST(swift_golden_vectors_match_100_percent) {

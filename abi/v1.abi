@@ -191,6 +191,7 @@ syscall 0x3E TRAP_QUERY
 syscall 0x3F PART_REVOKE
 syscall 0x40 LINE_ACK
 syscall 0x41 LEASE_ADD_RANGE
+syscall 0x42 DOMAIN_ENUM
 syscall 0x44 DEBUG_PEEK
 syscall 0x45 DEBUG_POKE
 syscall 0x46 KSTATS

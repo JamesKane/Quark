@@ -38,7 +38,7 @@ This document specifies the debugging and observability surface of Quark. It app
 
 All additions are **additive to ABI v1**:
 
-1. The new syscall numbers `0x42`–`0x4A` (`0x44` `DEBUG_PEEK`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
+1. The new syscall numbers `0x42`–`0x4A` (`0x42` `DOMAIN_ENUM`, `0x44` `DEBUG_PEEK`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
 2. The new `DomainPolicy.debug` byte occupies offset `0x4`, which was `reserved` and MBZ. `0` decodes to `PolicyRule::Allow`, so existing policy images keep their current meaning.
 3. The new rights bits (`DOMAIN 0x0100`, `THREAD 0x0080`) were outside the previous rights masks (`0x00FF`, `0x007F`), so no existing handle carries them. Handles minted with `DomainRights::all()` or `ThreadRights::all()` gain them automatically once the masks grow. That covers every domain's `SELF` (`lifecycle.cppm:1007`), the parent's handle from `domain_create` (`:1012`) and `thread_create` results (`:1191`).
 4. The `quark_event_record_t.reserved` field at offset `0x4` becomes `detail`. It is zero for every event that existed before.
@@ -275,6 +275,8 @@ Requires `ThreadRight::StateRead`. `a2`–`a5` MBZ.
 An **object id** is the value `CAP_INFO` returns in `r2`: `(gen << 32) | idx`, which is ABA-safe.
 
 ### 7.2 `DOMAIN_ENUM` (`0x42`)
+
+> **Implemented** for all four kinds. Differences: (1) The cursor is the next arena index (the capability slot for `CAPS`), not an ABA-safe value; `0` starts, and a returned `r1` of `0` ends. A call writes at most `buf_items` items and `r1` is the index of the first match that did not fit. (2) `r2` counts every live match in the target, so each call passes over the whole arena (bounded by its fixed capacity). (3) `quark_enum_thread_t.pc` is the entry PC for a thread that has not started and `0` otherwise, because the saved PC lives in the architecture's state image. (4) A destination the caller cannot write fails the call with `INVALID_RANGE`. (5) A `Dying` child is listed with its phase. Tests: `domain_enum_*` in `lifecycle_fault_tests.cpp`.
 
 ```
 DOMAIN_ENUM(dom_h, what, cursor, buf_ptr, buf_items) -> (r0 = items written, r1 = next cursor, r2 = total live)

@@ -2436,6 +2436,158 @@ QTEST(debug_poke_writes_through_the_targets_mappings) {
 }
 
 // ---------------------------------------------------------------------------
+// DOMAIN_ENUM (docs/05 §7.2)
+// ---------------------------------------------------------------------------
+namespace {
+
+struct EnumOut { u64 written; u64 next; u64 total; Status status; };
+
+EnumOut domain_enum(Kernel& k, SimHw& hw, u64 dom_h, u64 what, u64 cursor, u64 buf, u64 items) {
+  auto r = invoke_syscall(k, hw, syscall::kDomainEnum, {dom_h, what, cursor, buf, items, 0});
+  if (!r) return EnumOut{0, 0, 0, Status::Unsupported};
+  return EnumOut{r->comp.r0, r->comp.r1, r->comp.r2, r->comp.status};
+}
+
+}  // namespace
+
+QTEST(domain_enum_lists_threads_caps_mappings_and_children) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 buf = kScratchVa + 0x400u;
+  auto rd = [&](usize off, usize n, Span<u8> out) {
+    QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(buf + off).value(), out).has_value());
+    (void)n;
+  };
+
+  // THREADS: the boot thread, with the words THREAD_INFO reports for it.
+  auto th = domain_enum(k, hw, self, 0u, 0u, buf, 8u);
+  QREQUIRE(th.status == Status::Ok);
+  QEXPECT(th.written == 1u && th.next == 0u && th.total == 1u);
+  Array<u8, 32> ti{};
+  rd(0, 32, Span<u8>(ti));
+  auto own = invoke_syscall(k, hw, syscall::kThreadInfo, {h.init_thread.raw(), 3u, 0, 0, 0, 0});
+  auto st = invoke_syscall(k, hw, syscall::kThreadInfo, {h.init_thread.raw(), 0u, 0, 0, 0, 0});
+  QREQUIRE(own.has_value() && st.has_value());
+  QEXPECT(read_u64_le(Span<u8>(ti), 0x00) == own->comp.r1);
+  QEXPECT(read_u64_le(Span<u8>(ti), 0x08) == st->comp.r0);
+
+  // MAPPINGS: a two-page mapping appears with its backing.
+  const u64 mem = poke_mem(k, hw, 2u);
+  const u64 va = poke_map(k, hw, h, mem, 2u, PageProt::ReadWrite);
+  QREQUIRE(mem != 0u && va != 0u);
+  auto memi = invoke_syscall(k, hw, syscall::kCapInfo, {mem, 0, 0, 0, 0, 0});
+  QREQUIRE(memi.has_value());
+  auto mp = domain_enum(k, hw, self, 2u, 0u, buf, 64u);
+  QREQUIRE(mp.status == Status::Ok && mp.written >= 1u && mp.next == 0u && mp.total == mp.written);
+  bool found = false;
+  for (u64 i = 0; i < mp.written; ++i) {
+    Array<u8, 40> it{};
+    rd(i * 40u, 40, Span<u8>(it));
+    if (read_u64_le(Span<u8>(it), 0x00) != va) continue;
+    found = true;
+    QEXPECT(read_u32_le(Span<u8>(it), 0x08) == 2u);
+    QEXPECT(it[0x0C] == static_cast<u8>(PageProt::ReadWrite) && it[0x0D] == 0u);
+    QEXPECT(read_u64_le(Span<u8>(it), 0x10) == memi->comp.r2);
+  }
+  QEXPECT(found);
+
+  // CAPS: every listed handle is what CAP_INFO says it is.
+  auto cp = domain_enum(k, hw, self, 1u, 0u, buf, 64u);
+  QREQUIRE(cp.status == Status::Ok && cp.written >= 2u && cp.total >= cp.written);
+  bool saw_mem = false;
+  for (u64 i = 0; i < cp.written && i < 20u; ++i) {
+    Array<u8, 24> it{};
+    rd(i * 24u, 24, Span<u8>(it));
+    const u64 handle = read_u64_le(Span<u8>(it), 0x00);
+    auto ci = invoke_syscall(k, hw, syscall::kCapInfo, {handle, 0, 0, 0, 0, 0});
+    QREQUIRE(ci.has_value() && ci->comp.status == Status::Ok);
+    QEXPECT(ci->comp.r0 == read_u16_le(Span<u8>(it), 0x08));
+    QEXPECT((ci->comp.r1 & 0xFFFFu) == read_u16_le(Span<u8>(it), 0x0A));
+    QEXPECT(ci->comp.r2 == read_u64_le(Span<u8>(it), 0x10));
+    if (handle == mem) saw_mem = true;
+  }
+  QEXPECT(saw_mem);
+
+  // CHILDREN: three children, listed two at a time. A child that denies debugging has its
+  // counts zeroed.
+  Array<u64, 3> kids{};
+  for (usize i = 0; i < 3; ++i) {
+    DomainPolicyWire pol{};
+    if (i == 2) pol.debug = static_cast<u8>(PolicyRule::Deny);
+    QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+    auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+    QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+    kids[i] = dc->comp.r0;
+  }
+  auto c1 = domain_enum(k, hw, self, 3u, 0u, buf, 2u);
+  QREQUIRE(c1.status == Status::Ok);
+  QEXPECT(c1.written == 2u && c1.next != 0u && c1.total == 3u);
+  auto c2 = domain_enum(k, hw, self, 3u, c1.next, buf + 0x100u, 2u);
+  QREQUIRE(c2.status == Status::Ok);
+  QEXPECT(c2.written == 1u && c2.next == 0u && c2.total == 3u);
+  Array<u64, 3> ids{};
+  Array<u8, 24> it{};
+  rd(0, 24, Span<u8>(it));       ids[0] = read_u64_le(Span<u8>(it), 0x00);
+  rd(24, 24, Span<u8>(it));      ids[1] = read_u64_le(Span<u8>(it), 0x00);
+  rd(0x100, 24, Span<u8>(it));   ids[2] = read_u64_le(Span<u8>(it), 0x00);
+  QEXPECT(it[0x09] == static_cast<u8>(PolicyRule::Deny));
+  QEXPECT(read_u32_le(Span<u8>(it), 0x0C) == 0u && read_u32_le(Span<u8>(it), 0x10) == 0u);
+  for (u64 kid : kids) {
+    auto ci = invoke_syscall(k, hw, syscall::kCapInfo, {kid, 0, 0, 0, 0, 0});
+    QREQUIRE(ci.has_value());
+    QEXPECT(ci->comp.r2 == ids[0] || ci->comp.r2 == ids[1] || ci->comp.r2 == ids[2]);
+  }
+
+  // A child enumerates its own (empty) children, and the call changed nothing.
+  auto none = domain_enum(k, hw, kids[0], 3u, 0u, buf, 4u);
+  QEXPECT(none.status == Status::Ok && none.written == 0u && none.next == 0u && none.total == 0u);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(domain_enum_refusals_and_decoder_limits) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 buf = kScratchVa + 0x400u;
+
+  const u16 no_debug = static_cast<u16>(DomainRights::all().bits & ~DomainRights(DomainRight::Debug).bits);
+  auto weak = dup_attenuated(k, hw, root_dom, self, no_debug);
+  QREQUIRE(weak.has_value());
+  QEXPECT(domain_enum(k, hw, *weak, 0u, 0u, buf, 4u).status == Status::NoRights);
+
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  QEXPECT(domain_enum(k, hw, dc->comp.r0, 0u, 0u, buf, 4u).status == Status::PolicyDenied);
+
+  QEXPECT(domain_enum(k, hw, self, 4u, 0u, buf, 4u).status != Status::Ok);        // unknown kind
+  QEXPECT(domain_enum(k, hw, self, 0u, 0u, buf, 0u).status != Status::Ok);        // no items
+  QEXPECT(domain_enum(k, hw, self, 0u, 0u, buf, 65u).status != Status::Ok);       // too many
+  QEXPECT(domain_enum(k, hw, self, 0u, 0u, buf + 4u, 4u).status != Status::Ok);   // not 8-aligned
+  QEXPECT(domain_enum(k, hw, self, 0u, 0u, 0u, 4u).status != Status::Ok);         // null buffer
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainEnum, {self, 0u, 0u, buf, 4u, 1u})->comp.status != Status::Ok);
+  // A buffer the caller cannot write fails the call.
+  QEXPECT(domain_enum(k, hw, self, 0u, 0u, 0x10u, 4u).status != Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
 // DEBUG_PEEK (docs/05 §8.1)
 // ---------------------------------------------------------------------------
 QTEST(debug_peek_reads_through_the_targets_mappings) {

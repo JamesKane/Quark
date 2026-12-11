@@ -19,6 +19,172 @@ class KernelLifecycleBase : protected KernelHwBase {
  protected:
   using KernelHwBase::KernelHwBase;
 
+  struct PackedThreadState { u64 state{0}; u64 block{0}; u64 cpu{~u64{0}}; };
+
+  /// `THREAD_INFO(STATE)` words for a live thread record (docs/05 §7.1), also used by `DOMAIN_ENUM`.
+  PackedThreadState pack_thread_state(const ThreadRecord& tr) const noexcept {
+    const auto* act = tr.lifecycle.get_if<ThreadActive>();
+    u64 life = 0, exec = 0, stop = 0, tokens = 0, block = 0;
+    u64 cpu = ~u64{0};
+    if (act != nullptr) {
+      life = 1;
+      if (const auto* rn = act->exec.get_if<ExecRunning>()) {
+        exec = 1; cpu = rn->cpu.index();
+      } else if (const auto* bl = act->exec.get_if<ExecBlocked>()) {
+        exec = 2;
+        // 1 IpcReply, 2 IpcReceive, 3 WaitSet, 4 AddrWait, 5 Stopped; this implementation adds
+        // 6 Throttled and 7 Suspending. Bits 63:8 are the slot index of the call, endpoint,
+        // wait set or address record.
+        u64 code = 0, index = 0;
+        if (const auto* b_reply = bl->reason.get_if<BlockIpcReply>()) { code = 1; index = b_reply->call.idx.raw(); }
+        else if (const auto* b_recv = bl->reason.get_if<BlockIpcReceive>()) { code = 2; index = b_recv->endpoint.idx.raw(); }
+        else if (const auto* b_ws = bl->reason.get_if<BlockWaitSet>()) { code = 3; index = b_ws->waitset.idx.raw(); }
+        else if (const auto* b_addr = bl->reason.get_if<BlockAddrWait>()) { code = 4; index = b_addr->rec.raw(); }
+        else if (bl->reason.holds<BlockStopped>()) code = 5;
+        else if (const auto* b_thr = bl->reason.get_if<BlockThrottled>()) { code = 6; index = b_thr->charged.raw(); }
+        else if (const auto* b_susp = bl->reason.get_if<BlockSuspending>()) { code = 7; index = b_susp->target.idx.raw(); }
+        block = code | (index << 8u);
+      } else if (act->exec.holds<ExecInFault>()) {
+        exec = 3;
+      }
+      if (act->stop.holds<StopStopping>()) stop = 1;
+      else if (act->stop.holds<StopStopped>()) stop = 2;
+      tokens = stop_count(act->stop);
+    } else if (tr.lifecycle.holds<ThreadDying>()) {
+      life = 2;
+    }
+    return PackedThreadState{life | (exec << 8u) | (stop << 16u) | (tokens << 24u), block, cpu};
+  }
+
+  struct EnumResult { u64 written{0}; u64 next{0}; u64 total{0}; };
+
+  /// DOMAIN_ENUM (docs/05 §7.2). Needs `DomainRight::Debug` on the handle and `policy.debug ==
+  /// Allow` on the target. The cursor is the arena index (or capability slot) to resume at, `0`
+  /// both starts and, as the returned `next`, ends an enumeration. The pass over the arena is
+  /// bounded by its fixed capacity; `total` counts every live match.
+  template <HwDevice H>
+  qstd::Expected<EnumResult, SyscallError> sys_domain_enum(H& hw, GenId<DomainTag> dom, const req::DomainEnum& r) noexcept {
+    auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+    if (!dres) return qstd::Unexpected{dres.error()};
+    const auto* target = arenas_.domains.get_idx(dres->id.idx);
+    if (target == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    if (target->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+    const SlotIdx<DomainTag> space = dres->id.idx;
+    const u64 gran = granule_bytes(config_.granule);
+
+    usize item_size = 0;
+    usize limit = 0;  // one past the last index to visit
+    switch (r.what) {
+      case EnumWhat::Threads: item_size = kEnumThreadSize; limit = arenas_.threads.high_water(); break;
+      case EnumWhat::Caps: item_size = kEnumCapSize; limit = static_cast<usize>(target->cap_table.chunks) * kCapChunkSlots; break;
+      case EnumWhat::Mappings: item_size = kEnumMappingSize; limit = arenas_.mappings.high_water(); break;
+      case EnumWhat::Children: item_size = kEnumChildSize; limit = arenas_.domains.high_water(); break;
+    }
+
+    // Fills `item` for index `i` and returns whether it belongs to the enumeration.
+    auto fill = [&](usize i, qstd::Span<u8> item) noexcept -> bool {
+      for (auto& b : item) b = 0u;
+      const auto idx32 = static_cast<u32>(i);
+      switch (r.what) {
+        case EnumWhat::Threads: {
+          auto tidx = SlotIdx<ThreadTag>::from_raw(idx32);
+          const auto* t = tidx ? arenas_.threads.get_idx(*tidx) : nullptr;
+          if (t == nullptr || t->domain.idx != space) return false;
+          auto gid = arenas_.threads.gen_id(*tidx);
+          if (!gid) return false;
+          const auto ps = pack_thread_state(*t);
+          write_u64_le(item, 0x00, gid->object_id());
+          write_u64_le(item, 0x08, ps.state);
+          write_u64_le(item, 0x10, t->stats.run_ns);
+          // The saved PC lives in the hardware state image, which is architecture-specific; only a
+          // thread that has not started yet has a PC the kernel itself holds.
+          if (const auto* c = t->lifecycle.get_if<ThreadCreated>()) write_u64_le(item, 0x18, c->entry_pc.raw());
+          return true;
+        }
+        case EnumWhat::Caps: {
+          auto loc = cap_slot_loc(target->cap_table, arenas_.cap_dirs, idx32);
+          if (!loc) return false;
+          const auto* ch = arenas_.cap_chunks.get_idx(loc->chunk);
+          if (ch == nullptr) return false;
+          const auto& slot = ch->slots[loc->offset];
+          const Capability* cap = nullptr;
+          u32 flags = 0;
+          u64 handle = 0;
+          if (const auto* lv = slot.get_if<CapSlotLive>()) {
+            cap = &lv->cap; handle = HandleId{idx32, lv->gen.raw_value}.raw();
+          } else if (const auto* rs = slot.get_if<CapSlotReserved>()) {
+            cap = &rs->cap; flags = 1u; handle = HandleId{idx32, rs->gen.raw_value}.raw();
+          } else {
+            return false;
+          }
+          write_u64_le(item, 0x00, handle);
+          write_u16_le(item, 0x08, static_cast<u16>(cap_kind(*cap)));
+          write_u16_le(item, 0x0A, cap_rights_bits(*cap));
+          write_u32_le(item, 0x0C, flags);
+          write_u64_le(item, 0x10, cap_object_id(*cap));
+          return true;
+        }
+        case EnumWhat::Mappings: {
+          auto midx = SlotIdx<MapRecTag>::from_raw(idx32);
+          const auto* m = midx ? arenas_.mappings.get_idx(*midx) : nullptr;
+          if (m == nullptr) return false;
+          const auto* reg = arenas_.regions.get_idx(m->region);
+          if (reg == nullptr || reg->owner.idx != space) return false;
+          write_u64_le(item, 0x00, m->va_range.base.raw);
+          write_u32_le(item, 0x08, static_cast<u32>(m->va_range.len() / gran));
+          item[0x0C] = static_cast<u8>(m->prot);
+          write_u16_le(item, 0x0E, m->debug_patched ? 1u : 0u);
+          if (const auto* mb = m->backing.get_if<MapBackingMemory>()) {
+            item[0x0D] = 0u;
+            if (auto g = arenas_.memories.gen_id(mb->memory)) write_u64_le(item, 0x10, g->object_id());
+            write_u64_le(item, 0x18, mb->page_offset.raw);
+          } else if (const auto* mw = m->backing.get_if<MapBackingWindow>()) {
+            item[0x0D] = 1u;
+            if (auto g = arenas_.windows.gen_id(mw->window)) write_u64_le(item, 0x10, g->object_id());
+            write_u64_le(item, 0x18, mw->byte_offset / gran);
+          }
+          if (auto g = arenas_.regions.gen_id(m->region)) write_u64_le(item, 0x20, g->object_id());
+          return true;
+        }
+        case EnumWhat::Children: {
+          auto didx = SlotIdx<DomainTag>::from_raw(idx32);
+          const auto* c = didx ? arenas_.domains.get_idx(*didx) : nullptr;
+          if (c == nullptr || !c->parent || *c->parent != space) return false;
+          auto gid = arenas_.domains.gen_id(*didx);
+          if (!gid) return false;
+          write_u64_le(item, 0x00, gid->object_id());
+          item[0x08] = static_cast<u8>(c->phase);
+          item[0x09] = static_cast<u8>(c->policy.debug);
+          if (c->policy.debug == PolicyRule::Allow) {  // otherwise the counts stay zero
+            write_u32_le(item, 0x0C, c->phase == DomainPhase::Alive ? c->live_threads : 0u);
+            write_u32_le(item, 0x10, c->budget.frames.used().raw);
+            write_u32_le(item, 0x14, c->budget.objects.used().raw);
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+
+    EnumResult out{};
+    qstd::Array<u8, kEnumMappingSize> item{};
+    for (usize i = 0; i < limit; ++i) {
+      if (!fill(i, qstd::Span<u8>(item.data(), item_size))) continue;
+      ++out.total;
+      if (i < r.cursor) continue;
+      if (out.written == r.items) {
+        if (out.next == 0) out.next = i;  // the first match that did not fit
+        continue;
+      }
+      auto dp = UserPtr::from_raw(r.buf.raw() + out.written * item_size);
+      if (!dp || !hw.write_user(dom.idx, *dp, qstd::Span<const u8>(item.data(), item_size))) {
+        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      }
+      ++out.written;
+    }
+    return out;
+  }
+
   /// Withdraws a thread's kernel-fault call if it is still queued on an endpoint (Swift
   /// `ThreadOps.swift:452-459`): a live (named) fault call in phase Queued is linked there.
   void withdraw_queued_fault_call(const ThreadRecord& t) noexcept {
@@ -1982,6 +2148,13 @@ class KernelLifecycleBase : protected KernelHwBase {
               ok(copied, dropped, t->next_seq);
             },
 
+            // DOMAIN_ENUM (docs/05 §7.2): list a domain's threads, capabilities, mappings or children.
+            [&](const req::DomainEnum& r) noexcept {
+              auto res = sys_domain_enum(hw, dom, r);
+              if (!res) { err(res.error()); return; }
+              ok(res->written, res->next, res->total);
+            },
+
             // THREAD_INFO (docs/05 §7.1): read-only queries on one thread. `Exit` needs the death
             // records of §12, which do not exist yet, so it is UNSUPPORTED.
             [&](const req::ThreadInfo& r) noexcept {
@@ -2004,36 +2177,8 @@ class KernelLifecycleBase : protected KernelHwBase {
               const auto* act = t->lifecycle.get_if<ThreadActive>();
               switch (r.query) {
                 case ThreadQuery::State: {
-                  u64 life = 0, exec = 0, stop = 0, tokens = 0, block = 0;
-                  u64 cpu = ~u64{0};
-                  if (act != nullptr) {
-                    life = 1;
-                    if (const auto* rn = act->exec.get_if<ExecRunning>()) {
-                      exec = 1; cpu = rn->cpu.index();
-                    } else if (const auto* bl = act->exec.get_if<ExecBlocked>()) {
-                      exec = 2;
-                      // 1 IpcReply, 2 IpcReceive, 3 WaitSet, 4 AddrWait, 5 Stopped; this
-                      // implementation adds 6 Throttled and 7 Suspending. Bits 63:8 are the
-                      // slot index of the call, endpoint, wait set or address record.
-                      u64 code = 0, index = 0;
-                      if (const auto* b_reply = bl->reason.get_if<BlockIpcReply>()) { code = 1; index = b_reply->call.idx.raw(); }
-                      else if (const auto* b_recv = bl->reason.get_if<BlockIpcReceive>()) { code = 2; index = b_recv->endpoint.idx.raw(); }
-                      else if (const auto* b_ws = bl->reason.get_if<BlockWaitSet>()) { code = 3; index = b_ws->waitset.idx.raw(); }
-                      else if (const auto* b_addr = bl->reason.get_if<BlockAddrWait>()) { code = 4; index = b_addr->rec.raw(); }
-                      else if (bl->reason.holds<BlockStopped>()) code = 5;
-                      else if (const auto* b_thr = bl->reason.get_if<BlockThrottled>()) { code = 6; index = b_thr->charged.raw(); }
-                      else if (const auto* b_susp = bl->reason.get_if<BlockSuspending>()) { code = 7; index = b_susp->target.idx.raw(); }
-                      block = code | (index << 8u);
-                    } else if (act->exec.holds<ExecInFault>()) {
-                      exec = 3;
-                    }
-                    if (act->stop.holds<StopStopping>()) stop = 1;
-                    else if (act->stop.holds<StopStopped>()) stop = 2;
-                    tokens = stop_count(act->stop);
-                  } else if (t->lifecycle.holds<ThreadDying>()) {
-                    life = 2;
-                  }
-                  ok(life | (exec << 8u) | (stop << 16u) | (tokens << 24u), block, cpu);
+                  const auto ps = pack_thread_state(*t);
+                  ok(ps.state, ps.block, ps.cpu);
                   break;
                 }
                 case ThreadQuery::Times:

@@ -60,6 +60,8 @@ enum class SchedQuery : u8 { Time = 0, Class = 1, Feedback = 2 };
 /// `KSTATS` statistic sets (docs/05 §9).
 enum class KStatSet : u8 { Arena = 0, Frames = 1, Cpu = 2, Domain = 3 };
 /// `THREAD_INFO` queries (docs/05 §7.1).
+/// `DOMAIN_ENUM` item kinds (docs/05 §7.2).
+enum class EnumWhat : u8 { Threads = 0, Caps = 1, Mappings = 2, Children = 3 };
 enum class ThreadQuery : u8 { State = 0, Times = 1, Sched = 2, Owner = 3, Exit = 4 };
 /// `TRACE_OPEN` scope, `TRACE_CTL` operation (docs/05 §11.2).
 enum class TraceScope : u8 { Subtree = 0, Global = 1 };
@@ -285,6 +287,7 @@ struct TraceOpen { HandleId dom; TraceScope scope; u16 mask; constexpr bool oper
 struct TraceCtl { HandleId trace; TraceOp op; u64 arg; constexpr bool operator==(const TraceCtl&) const noexcept = default; };
 struct TraceRead { HandleId trace; UserPtr buf; u32 max; constexpr bool operator==(const TraceRead&) const noexcept = default; };
 struct ThreadInfo { HandleId thread; ThreadQuery query; constexpr bool operator==(const ThreadInfo&) const noexcept = default; };
+struct DomainEnum { HandleId dom; EnumWhat what; u64 cursor; UserPtr buf; u32 items; constexpr bool operator==(const DomainEnum&) const noexcept = default; };
 struct DebugPeek { HandleId dom; UserPtr va; UserPtr dst; u32 len; constexpr bool operator==(const DebugPeek&) const noexcept = default; };
 struct DebugPoke { HandleId dom; UserPtr va; UserPtr src; u32 len; constexpr bool operator==(const DebugPoke&) const noexcept = default; };
 struct KStats { HandleId dom; KStatSet set; u32 index; qstd::Optional<UserPtr> buf; u32 len; constexpr bool operator==(const KStats&) const noexcept = default; };
@@ -306,7 +309,7 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DebugPeek, req::DebugPoke,
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DomainEnum, req::DebugPeek, req::DebugPoke,
     req::TraceOpen, req::TraceCtl, req::TraceRead>;
 
 namespace detail {
@@ -1236,6 +1239,26 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       auto t = req_handle(a[0]);
       if (!t) return fail(t.error());
       return Request{req::ThreadInfo{*t, q}};
+    }
+    case syscall::kDomainEnum: {
+      if (auto r = mbz(a, 5); !r) return fail(r.error());
+      EnumWhat what{};
+      switch (a[1]) {
+        case 0: what = EnumWhat::Threads; break;
+        case 1: what = EnumWhat::Caps; break;
+        case 2: what = EnumWhat::Mappings; break;
+        case 3: what = EnumWhat::Children; break;
+        default: return fail(ValidationError::InvalidOpcode);
+      }
+      auto dom = req_handle(a[0]);
+      if (!dom) return fail(dom.error());
+      auto buf = req_ptr(a[3]);
+      if (!buf) return fail(buf.error());
+      if ((buf->raw() & 7u) != 0) return fail(ValidationError::UnalignedAddress);
+      auto items = req_u32(a[4]);
+      if (!items) return fail(items.error());
+      if (*items == 0 || *items > kDomainEnumMaxItems) return fail(ValidationError::InvalidRange);
+      return Request{req::DomainEnum{*dom, what, a[2], *buf, *items}};
     }
     case syscall::kDebugPeek: {
       if (auto r = mbz(a, 4); !r) return fail(r.error());
