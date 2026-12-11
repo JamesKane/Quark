@@ -14,6 +14,7 @@ import quark.core;
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
 #include "riscv_iommu.hpp"
+#include "smp.hpp"
 #include "syscall_abi.hpp"
 #include "rv64_state_check.hpp"
 
@@ -234,6 +235,34 @@ alignas(4096) u64 g_kern_l0[kWxFine2mCount][512]{};
 const u64 g_wx_rodata_probe = 0x5155'4152'4B57'5832ull;
 u32 g_wx_data_exec_probe = 0x0000'8067u;  // RV64 `jalr x0, ra, 0` (`ret`) in .data
 
+constinit quark::arch::SmpState g_smp{};
+
+u32 this_cpu() noexcept {
+  u64 id = 0;
+  __asm__ volatile("mv %0, tp" : "=r"(id));
+  return static_cast<u32>(id);
+}
+
+// QEMU virt CLINT msip, in the kernel's MMIO mapping. Hart n's M-mode turns it into SSIP.
+void send_ipi(u32 hart) noexcept {
+  __asm__ volatile("fence iorw, iorw" ::: "memory");
+  *reinterpret_cast<volatile u32*>(0x0200'0000ull + 4ull * hart) = 1u;
+}
+
+void answer_shootdown() noexcept {
+  g_smp.answer_shootdown(this_cpu(), [] {
+    rv64_sfence_all();
+    rv64_fence_i();
+  });
+}
+
+// `sfence.vma` and `fence.i` reach only this hart.
+void shootdown_others() noexcept { g_smp.shootdown(this_cpu(), send_ipi); }
+
+void clear_ssip() noexcept { __asm__ volatile("csrci sip, 2" ::: "memory"); }
+
+void kernel_lock() noexcept { g_smp.lock.lock(answer_shootdown); }
+
 // ---------------------------------------------------------------------------
 // Real RISC-V 64 HwDevice (Sv39 3-level 4 KiB MMU, U-mode TrapFrames+FP, Sstc)
 // ---------------------------------------------------------------------------
@@ -268,7 +297,8 @@ struct Rv64Hw {
   u32 idle_timer_irqs{0};
   u32 mark_mask{0};
   u16 asid_mask{0};
-  bool timer_armed{false};
+  bool timer_armed[quark::arch::kSmpMaxCpus]{};
+  Array<bool, kMaxThreads> tls_written{};
 
   bool has_per_domain_asids() const noexcept { return asid_mask >= kMaxDomains; }
   u64 asid_for(SlotIdx<DomainTag> space) const noexcept {
@@ -435,6 +465,7 @@ struct Rv64Hw {
     } else {
       rv64_sfence_all();
     }
+    shootdown_others();
     return FlushEpoch{++next_epoch};
   }
 
@@ -450,6 +481,7 @@ struct Rv64Hw {
     } else {
       rv64_sfence_vaddr_asid(va.raw, asid_for(space));
     }
+    shootdown_others();  // another hart may cache the invalid entry
   }
 
   Expected<void, ResourceError> map(
@@ -528,6 +560,7 @@ struct Rv64Hw {
     } else {
       rv64_sfence_all();
     }
+    shootdown_others();
     return FlushEpoch{++next_epoch};
   }
 
@@ -552,7 +585,10 @@ struct Rv64Hw {
     for (usize i = 0; i < kPageSize; ++i) d[i] = s[i];
   }
 
-  void sync_instructions(PhysFrame) noexcept { rv64_fence_i(); }
+  void sync_instructions(PhysFrame) noexcept {
+    rv64_fence_i();
+    shootdown_others();
+  }
 
   Expected<void, UserFault> read_user(
       SlotIdx<DomainTag> space, UserPtr src, Span<u8> dst) const noexcept {
@@ -712,6 +748,7 @@ struct Rv64Hw {
 
   void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr>) noexcept {
     if (thr.index() >= kMaxThreads) return;
+    tls_written[thr.index()] = true;  // a running thread's copy must not overwrite this
     if (t0) trap_frames[thr.index()].x[4] = t0->raw();  // tp
   }
 
@@ -785,17 +822,18 @@ struct Rv64Hw {
   // -------------------------------------------------------------------------
   Instant now() const noexcept { return Instant{mtime_ticks_to_ns(rv64_rdtime())}; }
 
-  void set_timer(CpuId, Optional<Instant> deadline) noexcept {
+  // The core arms only the CPU it is entered on, whose `stimecmp` this is.
+  void set_timer(CpuId cpu, Optional<Instant> deadline) noexcept {
     if (!deadline) {
       rv64_timer_disable();
-      timer_armed = false;
+      timer_armed[cpu.index()] = false;
       return;
     }
     rv64_timer_set(ns_to_mtime_ticks(deadline->ns));
-    timer_armed = true;
+    timer_armed[cpu.index()] = true;
   }
 
-  void notify(CpuId) noexcept {}
+  void notify(CpuId cpu) noexcept { send_ipi(static_cast<u32>(cpu.index())); }
 
   void debug_mark(u64 a, u64 b) noexcept {
     arch_console_write("QMARK ");
@@ -810,6 +848,15 @@ struct Rv64Hw {
 static_assert(HwDevice<Rv64Hw>, "Rv64Hw must satisfy quark::core::HwDevice");
 
 constinit Rv64Hw g_hw{};
+
+// K2: a kernel stack with a guard page below it for each secondary hart.
+constexpr usize kCpuStackBytes = 0x2'0000u;
+struct alignas(4096) CpuStack {
+  u8 guard[4096];
+  u8 stack[kCpuStackBytes];
+};
+constinit CpuStack g_cpu_stacks[quark::arch::kSmpMaxCpus - 1u]{};
+static_assert(quark::arch::kSmpMaxCpus <= kWxMaxGuardPages);
 
 KernelWxLayout make_rv64_wx_layout() noexcept {
   KernelWxLayout l{};
@@ -826,6 +873,9 @@ KernelWxLayout make_rv64_wx_layout() noexcept {
   l.rw_end = reinterpret_cast<u64>(__rw_end);
   l.guard_pages[0] = reinterpret_cast<u64>(__stack_guard);
   l.guard_page_count = 1;
+  for (const CpuStack& c : g_cpu_stacks) {
+    l.guard_pages[l.guard_page_count++] = reinterpret_cast<u64>(c.guard);
+  }
   return l;
 }
 
@@ -911,6 +961,9 @@ bool run_kernel_wx_probes() noexcept {
 }  // namespace
 
 extern "C" {
+uint64_t rv64_secondary_sp[quark::arch::kSmpMaxCpus];
+extern uint8_t rv64_hart_present[];
+extern uint32_t rv64_hart_release;
 __attribute__((section(".bss.ro_after_init"))) uint64_t rv64_kernel_satp;
 WxProbeTrap* rv64_wx_probe_ptr = nullptr;
 #ifdef QUARK_INIT_ELF_EMBEDDED
@@ -955,6 +1008,225 @@ extern "C" [[noreturn]] void rv64_s_panic(uint64_t scause, uint64_t sepc, uint64
   write_hex64(stval);
   arch_console_write("\nQBENCH FAIL s-mode exception\n");
   arch_poweroff(2);
+}
+
+namespace {
+
+constinit Kernel* g_kernel = nullptr;
+// What a hart runs from while in user mode: the thread's own frame may be reused meanwhile.
+alignas(16) constinit Rv64TrapFrame g_cpu_frames[quark::arch::kSmpMaxCpus]{};
+
+// Every hart's loop. Entered, and re-entering the core, with `g_smp.lock` held.
+[[noreturn]] void rv64_run(Kernel& k, u32 hart, Exit cur_exit) noexcept {
+  const CpuId me = *CpuId::from_index(static_cast<u16>(hart));
+  BareMetalConsole console{};
+    for (;;) {
+      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
+        const bool invariants_ok = k.check_invariants().has_value();
+        u8 rc = 1;
+#ifdef QUARK_INIT_ELF_EMBEDDED
+        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
+#else
+        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
+            g_hw.umode_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
+          console.console_write("QUARK-RV64 UMODE OK\n");
+          rc = boot_smoke(console);
+        } else {
+          console.console_write("QUARK-RV64 UMODE FAIL (halt code=");
+          write_hex64(halt->code);
+          console.console_write(")\nQBENCH FAIL smoke verdict\n");
+        }
+#endif
+        console.console_write("QBENCH EXIT ");
+        write_hex16(halt->code);
+        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
+        console.poweroff(rc);  // the lock stays held: the other harts print nothing more
+      }
+
+      if (cur_exit.holds<ExitIdle>()) {
+        for (;;) {
+          g_smp.lock.unlock();
+          u64 sip = rv64_sip_read();
+          while ((sip & ((1ull << 1u) | (1ull << 5u) | (1ull << 9u))) == 0u) {
+            rv64_wfi();
+            sip = rv64_sip_read();
+          }
+          if ((sip & (1ull << 1u)) != 0u) clear_ssip();
+          answer_shootdown();
+          kernel_lock();
+          if ((sip & (1ull << 5u)) != 0u) {
+            rv64_timer_disable();
+            g_hw.timer_armed[hart] = false;
+            ++g_hw.idle_timer_irqs;
+            cur_exit = k.entry(g_hw, me, EntryTimer{});
+            break;
+          }
+          if ((sip & (1ull << 1u)) != 0u) {
+            cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+            break;
+          }
+          if ((sip & (1ull << 9u)) != 0u) {
+            const u32 irq = plic_claim();
+            if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
+              const auto lidx = *SlotIdx<LineTag>::from_raw(
+                  static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
+              cur_exit = k.entry(g_hw, me, EntryLine{lidx});
+              plic_complete(irq);
+              break;
+            }
+            if (irq != 0u) plic_complete(irq);
+          }
+        }
+        continue;
+      }
+
+      const auto* run = cur_exit.get_if<ExitRun>();
+      if (run == nullptr) {
+        console.console_write("QUARK-RV64 UMODE FAIL (exit)\n");
+        console.poweroff(1);
+      }
+
+      const GenId<ThreadTag> tid = run->thread;
+      const SlotIdx<ThreadTag> tidx = tid.idx;
+      const auto* trec = k.arenas().threads.get_idx(tidx);
+      if (trec == nullptr) {
+        console.console_write("QUARK-RV64 UMODE FAIL (thread)\n");
+        console.poweroff(1);
+      }
+      auto satp_val = g_hw.satp_for(trec->domain.idx);
+      if (!satp_val) {
+        console.console_write("QUARK-RV64 UMODE FAIL (no satp)\n");
+        console.poweroff(1);
+      }
+      if (!g_hw.has_per_domain_asids()) {
+        rv64_sfence_all();
+      }
+      Rv64TrapFrame& shared = g_hw.trap_frames[tidx.index()];
+
+      if (g_hw.completion_pending[tidx.index()]) {
+        if (auto comp = k.last_completion(tid)) {
+          shared.x[10] = static_cast<u64>(comp->status);  // a0
+          shared.x[11] = comp->r0;                        // a1
+          shared.x[12] = comp->r1;                        // a2
+          shared.x[13] = comp->r2;                        // a3
+        }
+        g_hw.completion_pending[tidx.index()] = false;
+      }
+
+      if (rv64_kernel_satp == 0u) {
+        console.console_write("QUARK-RV64 UMODE FAIL (kernel satp unset)\n");
+        console.poweroff(1);
+      }
+      Rv64TrapFrame& frame = g_cpu_frames[hart];
+      frame = shared;
+      g_hw.tls_written[tidx.index()] = false;
+      g_smp.lock.unlock();
+
+      Rv64TrapResult tr{};
+      rv64_enter_umode(&frame, *satp_val, &tr);  // returns on the kernel's satp
+      const bool is_ipi = tr.scause == ((1ull << 63u) | 1u);
+      if (is_ipi) clear_ssip();
+      answer_shootdown();
+      kernel_lock();
+
+      // A thread destroyed while it ran has no frame to return to; its slot may be another's.
+      const bool alive = k.arenas().threads.get(tid).has_value();
+      Rv64TrapFrame* const tf = &frame;
+      if (alive && tr.scause == 8u) frame.sepc += quark::arch::kRv64EcallBytes;
+      if (alive) {
+        Rv64TrapFrame& dst = g_hw.trap_frames[tidx.index()];
+        if (g_hw.tls_written[tidx.index()]) frame.x[4] = dst.x[4];
+        dst = frame;
+      }
+
+      if ((tr.scause >> 63u) != 0u) {  // Interrupt from U-mode
+        const u64 code = tr.scause & ~(1ull << 63u);
+        if (code == 5u) {  // Supervisor Timer Interrupt (Sstc)
+          rv64_timer_disable();
+          g_hw.timer_armed[hart] = false;
+          ++g_hw.umode_timer_irqs;
+          cur_exit = k.entry(g_hw, me, EntryTimer{});
+        } else if (code == 1u) {  // Another hart: a kick, a shootdown, or both
+          cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+        } else if (code == 9u) {  // Supervisor External Interrupt (PLIC)
+          const u32 irq = plic_claim();
+          if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
+            const auto lidx = *SlotIdx<LineTag>::from_raw(
+                static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
+            cur_exit = k.entry(g_hw, me, EntryLine{lidx});
+          }
+          if (irq != 0u) plic_complete(irq);
+        } else {
+          rv64_s_panic(tr.scause, tf->sepc, tr.stval);
+        }
+        continue;
+      }
+
+      Entry ev = EntryTimer{};
+      if (tr.scause == 8u) {  // ecall from U-mode
+        if (!alive) tf->sepc += quark::arch::kRv64EcallBytes;
+        const auto sc = quark::arch::decode_tagged_syscall(tf->x[17]);
+        if (sc.is_syscall) {  // a7 = 0x5100_0000 | n
+          ev = EntrySyscall{
+              sc.number,
+              {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
+          };
+          if (alive) g_hw.completion_pending[tidx.index()] = true;
+        } else {  // Untagged a7 -> ForeignTrap (code = a7, pc = the ecall; resume after it)
+          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                    tf->sepc - quark::arch::kRv64EcallBytes, tf->x[17]}};
+        }
+      } else {
+        ev = EntryFault{decode_umode_sync_fault(tr.scause, tr.stval, tf->sepc)};
+      }
+      cur_exit = k.entry(g_hw, me, ev);
+    }
+}
+
+// Releases the harts that reported in, one at a time. QEMU virt numbers them from 0.
+void start_secondaries(BareMetalConsole& console) noexcept {
+  __asm__ volatile("csrsi sie, 2");  // SSIE
+  // Every hart left reset together, so this wait is only for stragglers.
+  const u64 settle = rv64_rdtime() + 100'000u;  // 10 ms at 10 MHz
+  while (rv64_rdtime() < settle) {
+  }
+  u32 present = 1u;
+  while (present < quark::arch::kSmpMaxCpus &&
+         __atomic_load_n(&rv64_hart_present[present], __ATOMIC_ACQUIRE) != 0u) {
+    rv64_secondary_sp[present] = reinterpret_cast<u64>(g_cpu_stacks[present - 1u].stack) + kCpuStackBytes;
+    ++present;
+  }
+  if (present == 1u) return;
+  __atomic_store_n(&rv64_hart_release, 1u, __ATOMIC_RELEASE);
+  for (u32 h = 1; h < present; ++h) send_ipi(h);
+  const u64 deadline = rv64_rdtime() + 10'000'000u;  // 1 s
+  while (__atomic_load_n(&g_smp.checked_in, __ATOMIC_ACQUIRE) < present) {
+    if (rv64_rdtime() > deadline) {
+      console.console_write("QUARK-RV64 SMP FAIL (hart did not start)\nQBENCH FAIL smp\n");
+      console.poweroff(1);
+    }
+  }
+  g_smp.online = present;
+  console.console_write("QUARK-RV64 SMP CPUS ");
+  write_dec(g_smp.online);
+  console.console_write("\n");
+}
+
+}  // namespace
+
+extern "C" [[noreturn]] void kmain_secondary(u64 hart) {
+  rv64_switch_kernel_satp(rv64_kernel_satp);
+  rv64_install_vectors();
+  rv64_timer_disable();
+  __asm__ volatile("csrsi sie, 2");  // SSIE
+  __atomic_add_fetch(&g_smp.checked_in, 1u, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&g_smp.ready, __ATOMIC_ACQUIRE) == 0u) {
+  }
+  __atomic_fetch_or(&g_smp.active, 1u << hart, __ATOMIC_SEQ_CST);
+  kernel_lock();
+  const CpuId me = *CpuId::from_index(static_cast<u16>(hart));
+  const Exit first = g_kernel->entry(g_hw, me, EntryCrossCpu{});
+  rv64_run(*g_kernel, static_cast<u32>(hart), first);
 }
 
 extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
@@ -1050,7 +1322,8 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
     cfg.root_image_len = bootfs_img.size();
   }
 #endif
-  u8 rc = 1;
+  start_secondaries(console);
+  cfg.cpus = static_cast<u16>(g_smp.online);
   if (auto booted = Kernel::boot(g_hw, cfg, arenas_backing().init()); booted) {
     Kernel k = move(booted->kernel);
 
@@ -1065,139 +1338,15 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
       console.poweroff(1);
     }
 
-    // Real U-mode execution loop with per-thread completion_pending tracking
-    Exit cur_exit = ExitRun{booted->handles.root_thread};
-    for (;;) {
-      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
-        const bool invariants_ok = k.check_invariants().has_value();
-#ifdef QUARK_INIT_ELF_EMBEDDED
-        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
-#else
-        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
-            g_hw.umode_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
-          console.console_write("QUARK-RV64 UMODE OK\n");
-          rc = boot_smoke(console);
-        } else {
-          console.console_write("QUARK-RV64 UMODE FAIL (halt code=");
-          write_hex64(halt->code);
-          console.console_write(")\nQBENCH FAIL smoke verdict\n");
-        }
-#endif
-        console.console_write("QBENCH EXIT ");
-        write_hex16(halt->code);
-        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
-        break;
-      }
-
-      if (cur_exit.holds<ExitIdle>()) {
-        for (;;) {
-          const u64 sip = rv64_sip_read();
-          if ((sip & (1ull << 5u)) != 0u) {
-            rv64_timer_disable();
-            g_hw.timer_armed = false;
-            ++g_hw.idle_timer_irqs;
-            cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-            break;
-          }
-          if ((sip & (1ull << 9u)) != 0u) {
-            const u32 irq = plic_claim();
-            if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
-              const auto lidx = *SlotIdx<LineTag>::from_raw(
-                  static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
-              cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{lidx});
-              plic_complete(irq);
-              break;
-            }
-            if (irq != 0u) plic_complete(irq);
-          }
-          rv64_wfi();
-        }
-        continue;
-      }
-
-      const auto* run = cur_exit.get_if<ExitRun>();
-      if (run == nullptr) {
-        console.console_write("QUARK-RV64 UMODE FAIL (exit)\n");
-        break;
-      }
-
-      const SlotIdx<ThreadTag> tidx = run->thread.idx;
-      const auto* trec = k.arenas().threads.get_idx(tidx);
-      if (trec == nullptr) {
-        console.console_write("QUARK-RV64 UMODE FAIL (thread)\n");
-        break;
-      }
-      auto satp_val = g_hw.satp_for(trec->domain.idx);
-      if (!satp_val) {
-        console.console_write("QUARK-RV64 UMODE FAIL (no satp)\n");
-        break;
-      }
-      if (!g_hw.has_per_domain_asids()) {
-        rv64_sfence_all();
-      }
-      Rv64TrapFrame* tf = &g_hw.trap_frames[tidx.index()];
-
-      if (g_hw.completion_pending[tidx.index()]) {
-        if (auto comp = k.last_completion(run->thread)) {
-          tf->x[10] = static_cast<u64>(comp->status);  // a0
-          tf->x[11] = comp->r0;                        // a1
-          tf->x[12] = comp->r1;                        // a2
-          tf->x[13] = comp->r2;                        // a3
-        }
-        g_hw.completion_pending[tidx.index()] = false;
-      }
-
-      if (rv64_kernel_satp == 0u) {
-        console.console_write("QUARK-RV64 UMODE FAIL (kernel satp unset)\n");
-        break;
-      }
-      Rv64TrapResult tr{};
-      rv64_enter_umode(tf, *satp_val, &tr);
-
-      if ((tr.scause >> 63u) != 0u) {  // Interrupt from U-mode
-        const u64 code = tr.scause & ~(1ull << 63u);
-        if (code == 5u) {  // Supervisor Timer Interrupt (Sstc)
-          rv64_timer_disable();
-          g_hw.timer_armed = false;
-          ++g_hw.umode_timer_irqs;
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-        } else if (code == 9u) {  // Supervisor External Interrupt (PLIC)
-          const u32 irq = plic_claim();
-          if (irq > 0u && irq < kMaxPlicIrqs && g_hw.irq_to_line[irq] != 0u) {
-            const auto lidx = *SlotIdx<LineTag>::from_raw(
-                static_cast<u32>(g_hw.irq_to_line[irq] - 1u));
-            cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{lidx});
-          }
-          if (irq != 0u) plic_complete(irq);
-        } else {
-          rv64_s_panic(tr.scause, tf->sepc, tr.stval);
-        }
-        continue;
-      }
-
-      Entry ev = EntryTimer{};
-      if (tr.scause == 8u) {  // ecall from U-mode
-        tf->sepc += quark::arch::kRv64EcallBytes;
-        const auto sc = quark::arch::decode_tagged_syscall(tf->x[17]);
-        if (sc.is_syscall) {  // a7 = 0x5100_0000 | n
-          ev = EntrySyscall{
-              sc.number,
-              {tf->x[10], tf->x[11], tf->x[12], tf->x[13], tf->x[14], tf->x[15]},  // a0..a5
-          };
-          g_hw.completion_pending[tidx.index()] = true;
-        } else {  // Untagged a7 -> ForeignTrap (code = a7, pc = the ecall; resume after it)
-          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
-                                    tf->sepc - quark::arch::kRv64EcallBytes, tf->x[17]}};
-        }
-      } else {
-        ev = EntryFault{decode_umode_sync_fault(tr.scause, tr.stval, tf->sepc)};
-      }
-      cur_exit = k.entry(g_hw, CpuId::boot(), ev);
-    }
+    g_kernel = &k;
+    __atomic_store_n(&g_smp.ready, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&g_smp.active, 1u, __ATOMIC_SEQ_CST);
+    kernel_lock();
+    rv64_run(k, 0u, ExitRun{booted->handles.root_thread});
   } else {
     console.console_write("QUARK-RV64 UMODE FAIL (boot)\n");
   }
-  console.poweroff(rc);
+  console.poweroff(1);
   for (;;) {
   }
 }

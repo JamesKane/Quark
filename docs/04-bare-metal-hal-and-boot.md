@@ -76,6 +76,7 @@ Each arch also sets `BootConfig.user_va_limit` to its hardware limit: `1 << 39` 
 
 ### RISC-V 64 (`arch/rv64/`)
 - **Target:** `riscv64-unknown-none-elf` (`-march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany`). QEMU `-machine virt -cpu rv64,sstc=on -m 128M -bios none`. Linked at `0x80000000`, with a 512 KiB stack above a 4 KiB guard page.
+- **SMP (K2):** harts 1..7 report themselves from the park loop and are released with an IPI; QEMU virt boots with no SBI, so there is no HSM. IPIs are CLINT software interrupts that a small M-mode handler turns into `SSIP`. `tp` holds the hart ID. The lock, trap-frame copy and guard-paged stacks are as on arm64. `sfence.vma` and `fence.i` are local, so every flush, map and `sync_instructions` interrupts the other harts and waits for each to flush; one spinning on the lock answers from the spin.
 - **Boot (`boot.S`, M-mode → S-mode):** The only M-mode code is a short boot shim that does not stay resident:
   - configures `PMP` entry 0 (TOR, RWX over all physical memory) so S/U-mode access is governed by Sv39;
   - delegates synchronous exceptions and supervisor interrupts to S-mode;
