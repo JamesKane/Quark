@@ -1081,8 +1081,9 @@ struct BootConfig {
   /// Capability-table chunks (16 slots each) one domain may hold, so it cannot drain the shared
   /// pool. The default imposes no limit, as in Swift; the bare-metal kernels set one (deviation).
   u16 cap_chunks_per_domain{0xFFFFu};
-  /// Optional K4 root PCI MMIO0 window & wire IRQ range overrides (defaults preserve Swift tests).
+  /// Optional K4 root PCI MMIO0/MMIO1 windows & wire IRQ range overrides (defaults preserve Swift tests).
   qstd::Optional<PhysRange> pci_mmio0{};
+  qstd::Optional<PhysRange> pci_mmio1{};
   qstd::Optional<WireRange> pci_wire_range{};
   /// Optional K8 board hardware lease MMIO windows (e.g. early UART in mmio0, read-only FDT in mmio1).
   qstd::Optional<PhysRange> board_mmio0{};

@@ -14,6 +14,7 @@ import quark.core;
 #include "pci_ecam.hpp"
 #include "vtd.hpp"
 #include "syscall_abi.hpp"
+#include "uefi_handoff.hpp"
 
 namespace {
 
@@ -1190,8 +1191,17 @@ extern "C" [[noreturn]] void amd64_ring0_panic(
   arch_poweroff(2);
 }
 
-extern "C" [[noreturn]] void kmain(void) {
+extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
   BareMetalConsole console{};
+  if (const auto* uefi = try_parse_uefi_handoff(boot_arg, 0x0010'0000ull, kWxDefaultRamBytes)) {
+    console.console_write("QUARK-AMD64 UEFI HANDOFF OK acpi=");
+    write_hex64(uefi->acpi_rsdp_pa);
+    console.console_write(" fb=");
+    write_hex64(uefi->fb_pa);
+    console.console_write(" mmap=");
+    write_dec(uefi->mmap_entries);
+    console.console_write("\n");
+  }
   amd64_init_cpu_tables();
   if (!init_and_verify_kernel_wx()) {
     console.console_write("QUARK-AMD64 KERNEL W^X FAIL\n");
@@ -1240,6 +1250,7 @@ extern "C" [[noreturn]] void kmain(void) {
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB Ring 3 stack below child stacks
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kAmd64PciMmioBase}, kAmd64PciMmioSize);
+  cfg.pci_mmio1 = PhysRange::create(PhysAddr{0x0000'0001'0000'0000ull}, 0x0000'00FF'0000'0000ull);
   cfg.pci_wire_range = WireRange{0u, 23u};
   if (bootfs_img.size() > 0u) {
     cfg.root_image_va = 0x0001'1000'0000ull;

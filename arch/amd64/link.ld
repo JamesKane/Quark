@@ -7,6 +7,10 @@ SECTIONS {
         KEEP(*(.note.Xen))
     }
 
+    .note.QuarkUefi : {
+        KEEP(*(.note.QuarkUefi))
+    }
+
     .text : ALIGN(4096) {
         __text_start = .;
         KEEP(*(.text.boot))
