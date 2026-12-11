@@ -80,6 +80,7 @@ struct CountingHw {
   QUARK_FORWARD(flush_status)
   QUARK_COUNTED(zero, zero)
   QUARK_COUNTED(copy, copy)
+  QUARK_COUNTED(write_frame, copy)  // a frame write is counted with the copy that fills the frame
   QUARK_COUNTED(sync_instructions, sync_instructions)
   QUARK_COUNTED(read_user, read_user)
   template <typename... A>

@@ -1194,6 +1194,110 @@ class KernelMemBase : protected KernelStateBase {
     return qstd::nullopt;
   }
 
+  /// The private text patch of DEBUG_POKE (docs/05 §8.2): `bytes` go into a frame that only this
+  /// one page of the target's address space maps, so the executable mapping is never writable and
+  /// no other mapper of the original `Memory` sees the change. The first patch of a page builds a
+  /// single-page `ReadExec` `Memory` owned by the target, splits the mapping around the page and
+  /// points the page at the new `Memory`; later patches write the same frame.
+  template <HwDevice H>
+  qstd::Expected<void, SyscallError> debug_patch_text(
+      H& hw, SlotIdx<DomainTag> space, SlotIdx<MapRecTag> midx, u64 va, qstd::Span<const u8> bytes) noexcept {
+    const u64 gran = granule_bytes(config_.granule);
+    const u64 page_va = va & ~(gran - 1u);
+    const usize off = static_cast<usize>(va - page_va);
+    const MappingRecord m0 = *arenas_.mappings.get_idx(midx);
+    const auto* mb0 = m0.backing.template get_if<MapBackingMemory>();
+    if (mb0 == nullptr) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+
+    if (m0.debug_patched) {
+      auto pf = mem_get_frame(mb0->memory, mb0->page_offset.raw);
+      if (!pf) return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+      hw.write_frame(arenas_.frames.phys_of(*pf), off, bytes);
+      hw.sync_instructions(arenas_.frames.phys_of(*pf));
+      return {};
+    }
+
+    const u32 old_page = mb0->page_offset.raw + static_cast<u32>((page_va - m0.va_range.base.raw) / gran);
+    auto old_frame = mem_get_frame(mb0->memory, old_page);
+    if (!old_frame) return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+    const auto* old_mem = arenas_.memories.get_idx(mb0->memory);
+    if (old_mem == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const CoherenceClass coh = old_mem->coherence;
+    const u32 splits = (m0.va_range.base.raw < page_va ? 1u : 0u) + (m0.va_range.end().raw > page_va + gran ? 1u : 0u);
+
+    // Everything the patch needs is checked or charged before anything changes, so a refusal
+    // leaves no trace: one frame, the Memory object, and an object for each split.
+    sweep_draining_frames(hw);
+    if (arenas_.frames.free_count() < 1u ||
+        arenas_.memories.capacity() - arenas_.memories.live_count() < 1u ||
+        arenas_.page_chunks.capacity() - arenas_.page_chunks.live_count() < 1u ||
+        arenas_.mappings.capacity() - arenas_.mappings.live_count() < splits) {
+      return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+    }
+    if (auto f = charge_frames(space, 1u); !f) return qstd::Unexpected{f.error()};
+    if (auto c = charge_objects(space, 1u + splits); !c) {
+      refund_frames(space, 1u);
+      return qstd::Unexpected{c.error()};
+    }
+
+    // The new Memory: one private frame holding the original page with the patch applied. The
+    // frame is not mapped anywhere yet, so the kernel writes it directly.
+    auto chunk = arenas_.page_chunks.alloc(PageChunkRecord{});
+    auto frame = arenas_.frames.alloc();
+    auto gid = arenas_.domains.gen_id(space);
+    if (!chunk || !frame || !gid) {
+      if (chunk) arenas_.page_chunks.release(chunk->idx);
+      if (frame) arenas_.frames.dec_sharer(*frame);
+      refund_frames(space, 1u);
+      refund_objects(space, 1u + splits);
+      return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+    }
+    const PhysFrame new_phys = arenas_.frames.phys_of(*frame);
+    hw.copy(arenas_.frames.phys_of(*old_frame), new_phys);
+    hw.write_frame(new_phys, off, bytes);
+    hw.sync_instructions(new_phys);
+    auto mem = arenas_.memories.alloc(MemoryRecord{
+        .owner = space,
+        .page_count = NonZeroU32::const_unchecked(1u),
+        .max_prot = PageProt::ReadExec,
+        .coherence = coh,
+        .pages_head = chunk->idx,
+        .handle_refs = 0,
+        .map_refs = 0,
+        .dma_loans = 0,
+    });
+    if (!mem) {
+      arenas_.page_chunks.release(chunk->idx);
+      arenas_.frames.dec_sharer(*frame);
+      refund_frames(space, 1u);
+      refund_objects(space, 1u + splits);
+      return qstd::Unexpected{SyscallError{mem.error()}};
+    }
+    if (auto* c = arenas_.page_chunks.get_idx_mut(chunk->idx)) c->entries[0] = PageEntry{*frame, false};
+    link_owned(arenas_.memories, &OwnedHeads::memories, space, mem->idx);
+
+    // Cut the page out of its mapping, then retarget that single-page mapping in place.
+    KernelRangeStore rstore{&arenas_, config_.granule};
+    if (m0.va_range.end().raw > page_va + gran) (void)split_mapping(rstore, midx, Va{page_va + gran});
+    if (m0.va_range.base.raw < page_va) (void)split_mapping(rstore, midx, Va{page_va});
+    auto one = mapping_at(space, page_va);
+    auto* mm = one ? arenas_.mappings.get_idx_mut(*one) : nullptr;
+    if (mm == nullptr || mm->va_range.len() != gran) return qstd::Unexpected{SyscallError{StateError::Busy}};
+    hw.unmap(space, Va{page_va});
+    const FlushEpoch ep = flush_counted(hw, space);
+    note_frame_flush(hw, *old_frame, ep);
+    arenas_.frames.dec_map_ref(*old_frame, flush_done_fn(hw));
+    const SlotIdx<MemoryTag> old_mem_idx = mb0->memory;
+    if (auto* om = arenas_.memories.get_idx_mut(old_mem_idx); om && om->map_refs > 0) --om->map_refs;
+    mm->backing = MapBackingMemory{mem->idx, MemPage{0u}};
+    mm->debug_patched = true;
+    if (auto* nm = arenas_.memories.get_idx_mut(mem->idx)) nm->map_refs = 1;
+    (void)hw.map(space, Va{page_va}, new_phys, PageProt::ReadExec, coh);
+    (void)arenas_.frames.inc_map_ref(*frame);
+    release_memory_if_unreferenced(hw, old_mem_idx);
+    return {};
+  }
+
   /// DEBUG_POKE. Needs `DomainRight::Debug` on the handle and `policy.debug == Allow` on the target.
   /// Pages are written one at a time through the target's mappings; the first page decides the
   /// status, and a later page that cannot be written ends the call with the bytes done so far.
@@ -1227,8 +1331,26 @@ class KernelMemBase : protected KernelStateBase {
       if (mr == nullptr || !mr->backing.template holds<MapBackingMemory>()) {
         return stop(SyscallError{PolicyError::Denied});  // a device window: writes can have side effects
       }
+      if (mr->prot == PageProt::ReadExec) {
+        // Executable text is patched privately: a short poke inside one page, never mixed into a
+        // larger write (§8.2).
+        if (!first || len > 16u || want != len) return stop(SyscallError{ValidationError::InvalidRange});
+        const auto* caller = arenas_.domains.get_idx(dom.idx);
+        if (caller == nullptr || policy_denies(dom.idx, caller->policy.exec_mint, 0u)) {
+          return stop(SyscallError{PolicyError::Denied});
+        }
+        auto sp = UserPtr::from_raw(r.src.raw());
+        if (!sp || !hw.read_user(dom.idx, *sp, qstd::Span<u8>(buf.data(), static_cast<usize>(len)))) {
+          return stop(SyscallError{ValidationError::OutOfRange});
+        }
+        if (auto pr = debug_patch_text(hw, space, *midx, va, qstd::Span<const u8>(buf.data(), static_cast<usize>(len))); !pr) {
+          return stop(pr.error());
+        }
+        done = len;
+        break;
+      }
       if (mr->prot != PageProt::ReadWrite) {
-        return stop(SyscallError{PolicyError::Denied});  // ReadExec arrives with the private text patch
+        return stop(SyscallError{PolicyError::Denied});
       }
       // A page still shared copy-on-write is made private first: the write must not reach clones.
       (void)try_handle_cow_write_fault(hw, space, page_va);

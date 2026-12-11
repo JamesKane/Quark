@@ -926,6 +926,7 @@ struct MappingRecord {
   MappingBacking backing;
   PageProt prot{PageProt::None};
   ProtSet max_ceiling{ProtSet::empty()};
+  bool debug_patched{false};  // a single page privately patched by DEBUG_POKE (docs/05 §8.2)
   constexpr bool operator==(const MappingRecord&) const noexcept = default;
 };
 
@@ -1232,6 +1233,7 @@ enum class InvariantError : u8 {
   TraceObserversMismatch = 29,
   TraceMalformed = 30,
   DeathMismatch = 31,
+  PatchMalformed = 32,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -1267,6 +1269,7 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::TraceObserversMismatch: return "TraceObserversMismatch";
     case InvariantError::TraceMalformed: return "TraceMalformed";
     case InvariantError::DeathMismatch: return "DeathMismatch";
+    case InvariantError::PatchMalformed: return "PatchMalformed";
   }
   return "Unknown";
 }

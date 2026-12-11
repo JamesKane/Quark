@@ -2508,6 +2508,130 @@ QTEST(debug_poke_does_not_write_through_to_a_cow_clone) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+QTEST(debug_poke_patches_text_privately) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+
+  // A two-page text image: write code into a RW object, then mint a ReadExec copy of it.
+  const u64 rw = poke_mem(k, hw, 2u);
+  const u64 rw_va = poke_map(k, hw, h, rw, 2u, PageProt::ReadWrite);
+  QREQUIRE(rw != 0u && rw_va != 0u);
+  Array<u8, 16> code{};
+  for (usize i = 0; i < code.size(); ++i) code[i] = static_cast<u8>(0x10u + i);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(rw_va + 4096u).value(), code).has_value());
+  auto rx = invoke_syscall(k, hw, syscall::kMemCloneCow, {rw, static_cast<u64>(PageProt::ReadExec), 0u, 0, 0, 0});
+  QREQUIRE(rx.has_value() && rx->comp.status == Status::Ok);
+  const u64 text = poke_map(k, hw, h, rx->comp.r0, 2u, PageProt::ReadExec);
+  const u64 other = poke_map(k, hw, h, rx->comp.r0, 2u, PageProt::ReadExec);  // another mapper
+  QREQUIRE(text != 0u && other != 0u);
+
+  const auto& ar = k.arenas();
+  const usize maps0 = ar.mappings.live_count(), mems0 = ar.memories.live_count();
+  const usize frames0 = ar.frames.free_count();
+  const u64 sync0 = hw.sync_icache_count;
+  const u64 src_va = kScratchVa + 0x100u;
+  const Array<u8, 4> patch{0xCC, 0xCC, 0xCC, 0xCC};
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(src_va).value(), patch).has_value());
+
+  auto r = invoke_syscall(k, hw, syscall::kDebugPoke, {self, text + 4096u + 4u, src_va, 4u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 4u);
+  // One new Memory and frame, and the mapping was cut at the page (one extra record).
+  QEXPECT(ar.memories.live_count() == mems0 + 1u);
+  QEXPECT(ar.mappings.live_count() == maps0 + 1u);
+  QEXPECT(ar.frames.free_count() == frames0 - 1u);
+  QEXPECT(hw.sync_icache_count > sync0);
+
+  Array<u8, 16> seen{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(text + 4096u).value(), seen).has_value());
+  Array<u8, 16> want = code;
+  for (usize i = 4; i < 8; ++i) want[i] = 0xCC;
+  QEXPECT(seen == want);
+  // The other mapper of the original Memory, and the page before, are untouched.
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(other + 4096u).value(), seen).has_value());
+  QEXPECT(seen == code);
+
+  // A second poke into the same page reuses the private frame.
+  const u64 sync1 = hw.sync_icache_count;
+  auto again = invoke_syscall(k, hw, syscall::kDebugPoke, {self, text + 4096u + 8u, src_va, 4u, 0, 0});
+  QREQUIRE(again.has_value());
+  QEXPECT(again->comp.status == Status::Ok && again->comp.r0 == 4u);
+  QEXPECT(ar.memories.live_count() == mems0 + 1u && ar.mappings.live_count() == maps0 + 1u);
+  QEXPECT(ar.frames.free_count() == frames0 - 1u);
+  QEXPECT(hw.sync_icache_count > sync1);
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(text + 4096u).value(), seen).has_value());
+  for (usize i = 4; i < 12; ++i) want[i] = 0xCC;
+  QEXPECT(seen == want);
+
+  // Limits: at most 16 bytes, inside one page; the executable page is never part of a bigger write.
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, text + 4096u, src_va, 17u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, text + 4096u - 2u, src_va, 4u, 0, 0})->comp.status != Status::Ok);
+
+  // Unmapping the patched page gives the frame and the Memory back.
+  Array<u8, RangeItem::kSize> ui{};
+  write_u64_le(Span<u8>(ui), 0x08, text + 4096u);
+  write_u32_le(Span<u8>(ui), 0x10, 1u);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), ui).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kRegionUnmap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  for (int i = 0; i < 4; ++i) (void)invoke_syscall(k, hw, syscall::kTimeNow);
+  QEXPECT(ar.memories.live_count() == mems0);
+  QEXPECT(ar.frames.free_count() == frames0);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // The invariant rejects a "patched" mapping that is not one page backed by its own frame.
+  auto& mut = const_cast<KernelArenas&>(k.arenas());
+  bool flagged = false;
+  for (usize i = 0; i < mut.mappings.high_water() && !flagged; ++i) {
+    if (auto* mp = mut.mappings.get_idx_mut(*SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i)))) {
+      if (mp->va_range.len() > 4096u) { mp->debug_patched = true; flagged = true; }
+    }
+  }
+  QREQUIRE(flagged);
+  auto bad = k.check_invariants();
+  QEXPECT(!bad.has_value() && bad.error() == InvariantError::PatchMalformed);
+}
+
+QTEST(debug_poke_on_text_needs_the_callers_exec_mint) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 rw = poke_mem(k, hw, 1u);
+  QREQUIRE(rw != 0u);
+  auto rx = invoke_syscall(k, hw, syscall::kMemCloneCow, {rw, static_cast<u64>(PageProt::ReadExec), 0u, 0, 0, 0});
+  QREQUIRE(rx.has_value() && rx->comp.status == Status::Ok);
+  const u64 text = poke_map(k, hw, h, rx->comp.r0, 1u, PageProt::ReadExec);
+  QREQUIRE(text != 0u);
+  const u64 src_va = kScratchVa + 0x100u;
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(src_va).value(), Array<u8, 4>{1, 2, 3, 4}).has_value());
+
+  // A debugger that may not mint executable memory may not patch it either.
+  DomainPolicyWire pol{};
+  pol.exec_mint = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {self, kScratchVa, 0, 0, 0, 0})->comp.status == Status::Ok);
+  const usize mems = k.arenas().memories.live_count();
+  auto r = invoke_syscall(k, hw, syscall::kDebugPoke, {self, text, src_va, 4u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::PolicyDenied);
+  QEXPECT(k.arenas().memories.live_count() == mems);  // refused before anything was built
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST(kstats_cpu_set_counts_entries_by_kind) {
   HostKernelBacking backing{};
   SimHw hw(Granule::K4);

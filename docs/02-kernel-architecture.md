@@ -155,7 +155,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 ## 7. Continuous Invariant Verification (`Kernel::check_invariants()`)
 
-`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (31 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
+`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (32 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
 - Run-queue and per-CPU running-state consistency, suspend-token counts, and that no `Stopped` thread is running (`RunQueueMalformed`, `CpuStateMismatch`, `StopCountMismatch`, `StoppedThreadRunning`)
 - Strict `W^X` across all mappings and memories (`WxViolation`)
 - Frame table structure, memory map counts, and DMA loan/pin counts (`FrameTableMalformed`, `MemoryMapRefsMismatch`, `DmaLoanMismatch`, `FrameLoanMismatch`)
@@ -168,6 +168,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - Scheduling: a ready thread queued at its effective priority (`SchedulingInversion`); a `Stopping` thread running on a kicked CPU (`StoppingWithoutKick`); no CPU that needs an entry left unkicked (`CpuNotKicked`, or `SchedulingInversion` when it is running something)
 - A blocked thread's reason names a live call it made (not abandoned), endpoint, wait set or address record (`DanglingBlockReason`)
 - No arena holds a record above its high-water mark (`LiveAboveHighWater`)
+- Privately patched pages: a `debug_patched` mapping is one page backed by a single-page `ReadExec` `Memory` with an exclusive frame (`PatchMalformed`)
 - Death records: a domain has a death cause exactly when it is no longer `Alive` (`DeathMismatch`)
 - Trace sessions: ring bounds and watermark, the started and global bitmaps, a session's handle count, and each domain's `trace_observers` equal to the set of live `SUBTREE` sessions whose scope contains it (`TraceMalformed`, `TraceObserversMismatch`, `HandleRefsMismatch`)
 

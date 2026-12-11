@@ -580,6 +580,14 @@ struct Rv64Hw {
     }
   }
 
+  void write_frame(PhysFrame f, usize off, Span<const u8> bytes) noexcept {
+    auto pa = frame_to_pa(f);
+    if (!pa || off >= kPageSize) return;
+    auto* p = reinterpret_cast<u8*>(*pa) + off;
+    const usize n = bytes.size() < kPageSize - off ? bytes.size() : kPageSize - off;
+    for (usize i = 0; i < n; ++i) p[i] = bytes[i];
+  }
+
   void copy(PhysFrame src, PhysFrame dst) noexcept {
     auto spa = frame_to_pa(src);
     auto dpa = frame_to_pa(dst);

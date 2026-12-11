@@ -740,6 +740,23 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
       }
     }
+    // A privately patched page (docs/05 §8.2) is one page backed by a single-page ReadExec Memory
+    // whose frame only that mapping uses.
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      const auto* mp = arenas_.mappings.get_idx(*SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i)));
+      if (mp == nullptr || !mp->debug_patched) continue;
+      const auto* pb = mp->backing.template get_if<MapBackingMemory>();
+      const auto* pm = pb == nullptr ? nullptr : arenas_.memories.get_idx(pb->memory);
+      bool good = pm != nullptr && mp->va_range.len() == granule_bytes(config_.granule) &&
+                  pm->page_count.raw() == 1u && pm->max_prot == PageProt::ReadExec && pb->page_offset.raw == 0u;
+      if (good) {
+        const auto pf = mem_get_frame(pb->memory, 0u);
+        const auto view = pf ? arenas_.frames.get(*pf) : qstd::nullopt;
+        const auto* fa = view ? view->template get_if<FrameAllocated>() : nullptr;
+        good = fa != nullptr && fa->sharers == 1u;
+      }
+      if (!good) return qstd::Unexpected{InvariantError::PatchMalformed};
+    }
     // Verify LeaseRecord tree, range containment & handle counts. The owner may be gone: a
     // domain is reaped without waiting for the leases it minted (Swift).
     for (usize i = 0; i < arenas_.leases.high_water(); ++i) {

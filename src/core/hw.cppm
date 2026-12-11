@@ -135,6 +135,7 @@ concept HwDevice = requires(H& hw,
                             qstd::Span<const u8> ro_bytes,
                             Rid rid,
                             u16 off16,
+                            qstd::usize usize_v,
                             AccessWidth width,
                             u32 val32,
                             FunctionMode fmode,
@@ -166,6 +167,7 @@ concept HwDevice = requires(H& hw,
   // Memory contents
   { hw.zero(frame) };
   { hw.copy(frame, frame) };
+  { hw.write_frame(frame, usize_v, ro_bytes) };  // kernel write into a frame no user mapping reaches
   { hw.sync_instructions(frame) };
   { hw.read_user(space, uptr_va, mut_bytes) } -> qstd::SameAs<qstd::Expected<void, UserFault>>;
   { hw.write_user(space, uptr_va, ro_bytes) } -> qstd::SameAs<qstd::Expected<void, UserFault>>;
