@@ -38,7 +38,7 @@ This document specifies the debugging and observability surface of Quark. It app
 
 All additions are **additive to ABI v1**:
 
-1. The new syscall numbers `0x42`–`0x4A` (`0x42` `DOMAIN_ENUM`, `0x44` `DEBUG_PEEK`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
+1. The new syscall numbers `0x42`–`0x4A` (`0x42` `DOMAIN_ENUM`, `0x43` `DEBUG_ATTACH`, `0x44` `DEBUG_PEEK`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
 2. The new `DomainPolicy.debug` byte occupies offset `0x4`, which was `reserved` and MBZ. `0` decodes to `PolicyRule::Allow`, so existing policy images keep their current meaning.
 3. The new rights bits (`DOMAIN 0x0100`, `THREAD 0x0080`) were outside the previous rights masks (`0x00FF`, `0x007F`), so no existing handle carries them. Handles minted with `DomainRights::all()` or `ThreadRights::all()` gain them automatically once the masks grow. That covers every domain's `SELF` (`lifecycle.cppm:1007`), the parent's handle from `domain_create` (`:1012`) and `thread_create` results (`:1191`).
 4. The `quark_event_record_t.reserved` field at offset `0x4` becomes `detail`. It is zero for every event that existed before.
@@ -340,6 +340,8 @@ The cursor is an opaque, ABA-safe value encoding an arena index. Concurrent muta
 Enumeration **never reveals capabilities to the caller**. It reports handle values and object ids only. Children whose `policy.debug != Allow` are listed with every field after `policy_debug` zeroed.
 
 ### 7.3 `DEBUG_ATTACH` (`0x43`)
+
+> **Implemented** for `THREAD` and `DOMAIN`. Differences: (1) `ThreadRight::Debug` (`0x0080`) now exists, so `ThreadRights::all()` is `0x00FF` and `THREAD_CREATE` and the boot thread handle carry it. (2) The object must belong to the target or its subtree (`OUT_OF_RANGE` otherwise), and a thread's owner or a child domain whose own `policy.debug` is `Deny` returns `POLICY_DENIED`, since a descendant can be stricter than its parent. A `DOMAIN` object must be a strict descendant: the target's own handle is not minted again. (3) The `DOMAIN` rights are `rights_mask` cut to the rights of the handle the caller used. (4) A stale or unknown `object_id` is `REVOKED`; `rights_mask` above `0xFFFF` is `INVALID_FLAGS`. (5) The handle is **not** charged to the object quota, as with `CAP_COPY` (a charge could not be refunded when the handle is closed); it is bounded by the capability-table chunk limit. (6) The thread capabilities delivered with a `FaultToken` do not carry `Debug` yet. Tests: `debug_attach_*` in `lifecycle_fault_tests.cpp`.
 
 ```
 DEBUG_ATTACH(dom_h, kind, object_id, rights_mask) -> (r0 = new handle)

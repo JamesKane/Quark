@@ -100,6 +100,7 @@ inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
 inline constexpr u32 kDomainEnum = 0x42;
+inline constexpr u32 kDebugAttach = 0x43;
 inline constexpr u32 kDebugPeek = 0x44;
 inline constexpr u32 kDebugPoke = 0x45;
 inline constexpr u32 kKstats = 0x46;

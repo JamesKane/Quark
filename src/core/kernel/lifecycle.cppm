@@ -56,6 +56,57 @@ class KernelLifecycleBase : protected KernelHwBase {
     return PackedThreadState{life | (exec << 8u) | (stop << 16u) | (tokens << 24u), block, cpu};
   }
 
+  /// DEBUG_ATTACH (docs/05 §7.3): mints a handle for a thread or child domain of the target into
+  /// the caller's directory. The rights are the mask cut to the kind's debugging ceiling.
+  template <HwDevice H>
+  qstd::Expected<u64, SyscallError> sys_debug_attach(H&, GenId<DomainTag> dom, const req::DebugAttach& r) noexcept {
+    auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+    if (!dres) return qstd::Unexpected{dres.error()};
+    const auto* target = arenas_.domains.get_idx(dres->id.idx);
+    if (target == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    if (target->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+    const SlotIdx<DomainTag> space = dres->id.idx;
+    if (r.kind != static_cast<u64>(Kind::Thread) && r.kind != static_cast<u64>(Kind::Domain)) {
+      return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    }
+    // The object id names a slot and a generation; a stale or unknown one is REVOKED.
+    auto slot = qstd::Optional<u32>{static_cast<u32>(r.object_id & 0xFFFF'FFFFu)};
+    auto gen = NonZeroU32::from_raw(static_cast<u32>(r.object_id >> 32u));
+    if (!gen) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+
+    if (r.kind == static_cast<u64>(Kind::Thread)) {
+      auto tidx = SlotIdx<ThreadTag>::from_raw(*slot);
+      if (!tidx) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+      const GenId<ThreadTag> tid{*tidx, Gen<ThreadTag>{*gen}};
+      auto t = arenas_.threads.get(tid);
+      if (!t) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+      const SlotIdx<DomainTag> owner = (*t)->domain.idx;
+      if (!domain_in_subtree(owner, space)) return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+      const auto* od = arenas_.domains.get_idx(owner);
+      if (od == nullptr || od->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+      constexpr u16 kCeiling = static_cast<u16>(ThreadRight::Suspend) | static_cast<u16>(ThreadRight::StateRead) |
+                               static_cast<u16>(ThreadRight::StateWrite) | static_cast<u16>(ThreadRight::FaultBind) |
+                               static_cast<u16>(ThreadRight::Debug);
+      auto h = cap_insert(dom.idx, ThreadCap{tid, ThreadRights(static_cast<u16>(r.rights & kCeiling))});
+      if (!h) return qstd::Unexpected{h.error()};
+      return h->raw();
+    }
+    auto didx = SlotIdx<DomainTag>::from_raw(*slot);
+    if (!didx) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    const GenId<DomainTag> did{*didx, Gen<DomainTag>{*gen}};
+    if (!arenas_.domains.get(did)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    // A strict descendant: the target's own handle is already in the caller's hands.
+    if (did.idx == space || !domain_in_subtree(did.idx, space)) {
+      return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+    }
+    const auto* cd = arenas_.domains.get_idx(did.idx);
+    if (cd == nullptr || cd->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+    // Never more than the handle the caller used to get here, so Kill needs Kill.
+    auto h = cap_insert(dom.idx, DomainCap{did, DomainRights(static_cast<u16>(r.rights & dres->rights.bits))});
+    if (!h) return qstd::Unexpected{h.error()};
+    return h->raw();
+  }
+
   struct EnumResult { u64 written{0}; u64 next{0}; u64 total{0}; };
 
   /// DOMAIN_ENUM (docs/05 §7.2). Needs `DomainRight::Debug` on the handle and `policy.debug ==
@@ -2153,6 +2204,13 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto res = sys_domain_enum(hw, dom, r);
               if (!res) { err(res.error()); return; }
               ok(res->written, res->next, res->total);
+            },
+
+            // DEBUG_ATTACH (docs/05 §7.3).
+            [&](const req::DebugAttach& r) noexcept {
+              auto res = sys_debug_attach(hw, dom, r);
+              if (!res) { err(res.error()); return; }
+              ok(*res);
             },
 
             // THREAD_INFO (docs/05 §7.1): read-only queries on one thread. `Exit` needs the death

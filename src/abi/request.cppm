@@ -288,6 +288,7 @@ struct TraceCtl { HandleId trace; TraceOp op; u64 arg; constexpr bool operator==
 struct TraceRead { HandleId trace; UserPtr buf; u32 max; constexpr bool operator==(const TraceRead&) const noexcept = default; };
 struct ThreadInfo { HandleId thread; ThreadQuery query; constexpr bool operator==(const ThreadInfo&) const noexcept = default; };
 struct DomainEnum { HandleId dom; EnumWhat what; u64 cursor; UserPtr buf; u32 items; constexpr bool operator==(const DomainEnum&) const noexcept = default; };
+struct DebugAttach { HandleId dom; u64 kind; u64 object_id; u16 rights; constexpr bool operator==(const DebugAttach&) const noexcept = default; };
 struct DebugPeek { HandleId dom; UserPtr va; UserPtr dst; u32 len; constexpr bool operator==(const DebugPeek&) const noexcept = default; };
 struct DebugPoke { HandleId dom; UserPtr va; UserPtr src; u32 len; constexpr bool operator==(const DebugPoke&) const noexcept = default; };
 struct KStats { HandleId dom; KStatSet set; u32 index; qstd::Optional<UserPtr> buf; u32 len; constexpr bool operator==(const KStats&) const noexcept = default; };
@@ -309,7 +310,7 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DomainEnum, req::DebugPeek, req::DebugPoke,
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DomainEnum, req::DebugAttach, req::DebugPeek, req::DebugPoke,
     req::TraceOpen, req::TraceCtl, req::TraceRead>;
 
 namespace detail {
@@ -1259,6 +1260,13 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       if (!items) return fail(items.error());
       if (*items == 0 || *items > kDomainEnumMaxItems) return fail(ValidationError::InvalidRange);
       return Request{req::DomainEnum{*dom, what, a[2], *buf, *items}};
+    }
+    case syscall::kDebugAttach: {
+      if (auto r = mbz(a, 4); !r) return fail(r.error());
+      auto dom = req_handle(a[0]);
+      if (!dom) return fail(dom.error());
+      if (a[3] > 0xFFFFu) return fail(ValidationError::InvalidFlags);
+      return Request{req::DebugAttach{*dom, a[1], a[2], static_cast<u16>(a[3])}};
     }
     case syscall::kDebugPeek: {
       if (auto r = mbz(a, 4); !r) return fail(r.error());

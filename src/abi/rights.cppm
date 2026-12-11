@@ -91,8 +91,9 @@ enum class ThreadRight : u16 {
   StateWrite = 1u << 4,
   SchedBind = 1u << 5,
   FaultBind = 1u << 6,
+  Debug = 1u << 7,
 };
-using ThreadRights = RightsSet<ThreadRight, 0x007F>;
+using ThreadRights = RightsSet<ThreadRight, 0x00FF>;
 
 enum class SchedRight : u16 {
   Copy = 1u << 0,

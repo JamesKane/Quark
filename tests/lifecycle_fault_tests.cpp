@@ -2588,6 +2588,119 @@ QTEST(domain_enum_refusals_and_decoder_limits) {
 }
 
 // ---------------------------------------------------------------------------
+// DEBUG_ATTACH (docs/05 §7.3)
+// ---------------------------------------------------------------------------
+namespace {
+
+struct AttachOut { u64 handle; Status status; };
+
+AttachOut debug_attach(Kernel& k, SimHw& hw, u64 dom_h, u64 kind, u64 object_id, u64 mask) {
+  auto r = invoke_syscall(k, hw, syscall::kDebugAttach, {dom_h, kind, object_id, mask, 0, 0});
+  if (!r) return AttachOut{0, Status::Unsupported};
+  return AttachOut{r->comp.r0, r->comp.status};
+}
+
+u64 object_id_of(Kernel& k, SimHw& hw, u64 handle) {
+  auto r = invoke_syscall(k, hw, syscall::kCapInfo, {handle, 0, 0, 0, 0, 0});
+  return (r && r->comp.status == Status::Ok) ? r->comp.r2 : 0u;
+}
+
+}  // namespace
+
+QTEST(debug_attach_mints_thread_and_domain_handles_within_the_ceiling) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+
+  DomainPolicyWire pol{};
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child = dc->comp.r0;
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {child, pc, sp, 0u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  const u64 thread_oid = object_id_of(k, hw, ct->comp.r0);
+  QREQUIRE(thread_oid != 0u);
+
+  // Thread: the mask cut to Suspend | StateRead | StateWrite | FaultBind | Debug.
+  constexpr u64 kThreadCeiling = 0x04u | 0x08u | 0x10u | 0x40u | 0x80u;
+  auto all = debug_attach(k, hw, child, 1u, thread_oid, 0xFFFFu);
+  QREQUIRE(all.status == Status::Ok);
+  auto info = invoke_syscall(k, hw, syscall::kCapInfo, {all.handle, 0, 0, 0, 0, 0});
+  QREQUIRE(info.has_value());
+  QEXPECT(info->comp.r0 == 1u && (info->comp.r1 & 0xFFFFu) == kThreadCeiling && info->comp.r2 == thread_oid);
+  auto some = debug_attach(k, hw, child, 1u, thread_oid, 0x08u);
+  QREQUIRE(some.status == Status::Ok);
+  QEXPECT((invoke_syscall(k, hw, syscall::kCapInfo, {some.handle, 0, 0, 0, 0, 0})->comp.r1 & 0xFFFFu) == 0x08u);
+  // The new handle works: StateRead is enough for THREAD_INFO.
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInfo, {some.handle, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+
+  // Domain: bounded by the handle used. A handle without Kill cannot hand Kill on.
+  const u64 child_oid = object_id_of(k, hw, child);
+  auto dom_all = debug_attach(k, hw, self, 0u, child_oid, 0xFFFFu);
+  QREQUIRE(dom_all.status == Status::Ok);
+  QEXPECT((invoke_syscall(k, hw, syscall::kCapInfo, {dom_all.handle, 0, 0, 0, 0, 0})->comp.r1 & 0xFFFFu) ==
+          DomainRights::all().bits);
+  const u16 no_kill = static_cast<u16>(DomainRights::all().bits & ~DomainRights(DomainRight::Kill).bits);
+  auto weak_self = dup_attenuated(k, hw, root_dom, self, no_kill);
+  QREQUIRE(weak_self.has_value());
+  auto dom_weak = debug_attach(k, hw, *weak_self, 0u, child_oid, 0xFFFFu);
+  QREQUIRE(dom_weak.status == Status::Ok);
+  QEXPECT((invoke_syscall(k, hw, syscall::kCapInfo, {dom_weak.handle, 0, 0, 0, 0, 0})->comp.r1 & 0xFFFFu) == no_kill);
+  QREQUIRE(k.check_invariants().has_value());
+
+  // Refusals.
+  QEXPECT(debug_attach(k, hw, child, 1u, thread_oid ^ (1ull << 32), 0xFFFFu).status == Status::Revoked);   // stale generation
+  QEXPECT(debug_attach(k, hw, child, 1u, thread_oid | (0x7FFFull), 0xFFFFu).status != Status::Ok);          // no such slot
+  QEXPECT(debug_attach(k, hw, child, 2u, thread_oid, 0xFFFFu).status == Status::KindMismatch);              // other kinds
+  QEXPECT(debug_attach(k, hw, self, 0u, object_id_of(k, hw, self), 0xFFFFu).status != Status::Ok);          // not a child
+  // The boot thread is not in the child's subtree.
+  QEXPECT(debug_attach(k, hw, child, 1u, object_id_of(k, hw, h.init_thread.raw()), 0xFFFFu).status != Status::Ok);
+  const u16 no_debug = static_cast<u16>(DomainRights::all().bits & ~DomainRights(DomainRight::Debug).bits);
+  auto weak = dup_attenuated(k, hw, root_dom, self, no_debug);
+  QREQUIRE(weak.has_value());
+  QEXPECT(debug_attach(k, hw, *weak, 1u, object_id_of(k, hw, h.init_thread.raw()), 0xFFFFu).status == Status::NoRights);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugAttach, {child, 1u, thread_oid, 0x1'0000u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugAttach, {child, 1u, thread_oid, 0x08u, 1u, 0})->comp.status != Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(debug_attach_respects_the_debug_policy) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child = dc->comp.r0;
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {child, pc, sp, 0u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  // The target denies debugging, so neither its thread nor the domain itself can be attached.
+  QEXPECT(debug_attach(k, hw, child, 1u, object_id_of(k, hw, ct->comp.r0), 0xFFFFu).status == Status::PolicyDenied);
+  QEXPECT(debug_attach(k, hw, HandleId::self_handle().raw(), 0u, object_id_of(k, hw, child), 0xFFFFu).status ==
+          Status::PolicyDenied);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+// ---------------------------------------------------------------------------
 // DEBUG_PEEK (docs/05 §8.1)
 // ---------------------------------------------------------------------------
 QTEST(debug_peek_reads_through_the_targets_mappings) {
