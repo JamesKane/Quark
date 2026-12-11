@@ -743,9 +743,12 @@ QTEST(rights_matrix) {
   QREQUIRE(rc_bad.has_value());
   QEXPECT(rc_bad->comp.status == Status::NoRights);
 
-  // 5) RegionCreate with ProtSet::read() ceiling derives MapRo only (no MapRw, no MapRx)
-  auto reg_sub_only = dup_attenuated(k, hw, root_dom, h.root_region.raw(),
-                                     static_cast<u16>(RegionRight::Subregion));
+  // 5) RegionCreate with ProtSet::read() ceiling derives MapRo only (no MapRw, no MapRx),
+  // even from a parent holding every map right
+  auto reg_sub_only = dup_attenuated(
+      k, hw, root_dom, h.root_region.raw(),
+      (RegionRights(RegionRight::Subregion) | RegionRights(RegionRight::MapRo) |
+       RegionRights(RegionRight::MapRw) | RegionRights(RegionRight::MapRx)).bits);
   QREQUIRE(reg_sub_only.has_value());
   auto rc_ro = invoke_syscall(
       k, hw, syscall::kRegionCreate,

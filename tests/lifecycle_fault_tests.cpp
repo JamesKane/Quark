@@ -1917,4 +1917,41 @@ QTEST(waitset_wait_keeps_events_it_could_not_write) {
   QEXPECT(read_u64_le(Span<u8>(rec), 0x10) == 1u);
 }
 
+// A child region handle never grants a map right its parent handle lacks.
+QTEST(subregion_handle_cannot_exceed_its_parents_map_rights) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u16 map_bits = (RegionRights(RegionRight::MapRo) | RegionRights(RegionRight::MapRw) |
+                        RegionRights(RegionRight::MapRx)).bits;
+
+  auto narrow = dup_attenuated(k, hw, root_dom, booted->handles.root_region.raw(),
+                               (RegionRights(RegionRight::Subregion) | RegionRights(RegionRight::MapRo)).bits);
+  QREQUIRE(narrow.has_value());
+  auto sub = invoke_syscall(k, hw, syscall::kRegionCreate, {*narrow, ~u64{0}, 4u, 0x7u, 0, 0});
+  QREQUIRE(sub.has_value() && sub->comp.status == Status::Ok);
+  auto info = invoke_syscall(k, hw, syscall::kCapInfo, {sub->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(info.has_value() && info->comp.status == Status::Ok);
+  const u16 got = static_cast<u16>(info->comp.r1 & 0xFFFFu);
+  QEXPECT((got & map_bits) == RegionRights(RegionRight::MapRo).bits);
+  QEXPECT((got & RegionRights(RegionRight::Copy).bits) == 0u);
+  // The creator can still destroy what it made.
+  QEXPECT((got & RegionRights(RegionRight::Destroy).bits) != 0u);
+
+  // Subregion alone passes on no map or copy right at all.
+  auto bare = dup_attenuated(k, hw, root_dom, booted->handles.root_region.raw(),
+                             RegionRights(RegionRight::Subregion).bits);
+  QREQUIRE(bare.has_value());
+  auto none = invoke_syscall(k, hw, syscall::kRegionCreate, {*bare, ~u64{0}, 4u, 0x7u, 0, 0});
+  QREQUIRE(none.has_value() && none->comp.status == Status::Ok);
+  auto ni = invoke_syscall(k, hw, syscall::kCapInfo, {none->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(ni.has_value() && ni->comp.status == Status::Ok);
+  QEXPECT((static_cast<u16>(ni->comp.r1) & (map_bits | RegionRights(RegionRight::Copy).bits)) == 0u);
+}
+
 QTEST_MAIN("lifecycle_fault")

@@ -1051,7 +1051,12 @@ class KernelMemBase : protected KernelStateBase {
               });
               if (!rid) { refund_objects(pcopy.owner.idx, 1u); err(rid.error()); return; }
               range_insert_entry(rstore, rres->id.idx, RangeEntryRegion{rid->idx});
-              auto h = cap_insert(dom.idx, RegionCap{*rid, region_rights_for(r.ceiling)});
+              // C++ deviation: map and copy rights come from the parent handle too, not from the
+              // requested ceiling alone. Destroy stays: the boot root handle lacks it.
+              const RegionRights inherited = RegionRights(RegionRight::Copy) | RegionRights(RegionRight::MapRo) |
+                                             RegionRights(RegionRight::MapRw) | RegionRights(RegionRight::MapRx);
+              const RegionRights child_rights = region_rights_for(r.ceiling).without(inherited.without(rres->rights));
+              auto h = cap_insert(dom.idx, RegionCap{*rid, child_rights});
               if (!h) {
                 range_remove_entry(rstore, rres->id.idx, RangeEntryRegion{rid->idx});
                 arenas_.regions.release(rid->idx);
