@@ -933,7 +933,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (auto* ch = arenas_.cap_chunks.get_idx_mut(loc->chunk)) {
                 if (auto* lv = ch->slots[loc->offset].get_if<CapSlotLive>()) {
                   // Dropping `Hold` or `Manage` from a lease handle removes it from that count (Swift
-                  // `dropLeaseRights`); the lease's phase reaction is part of the lease lifecycle.
+                  // `dropLeaseRights`), then the lease reacts as it does to a close.
                   if (const auto* oc = cap->get_if<LeaseCap>()) {
                     const auto* nc = att->get_if<LeaseCap>();
                     auto* l = arenas_.leases.named_mut(oc->id);
@@ -950,6 +950,12 @@ class KernelLifecycleBase : protected KernelHwBase {
                   }
                   lv->cap = *att;
                   ok();
+                  // Last: this can sever the lease and rewrite the arenas.
+                  if (const auto* oc = cap->get_if<LeaseCap>()) {
+                    if (const auto* nc = att->get_if<LeaseCap>()) {
+                      on_lease_handle_closed(hw, oc->id, oc->rights.without(nc->rights));
+                    }
+                  }
                   return;
                 }
               }

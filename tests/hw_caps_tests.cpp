@@ -1828,3 +1828,31 @@ QTEST(read_only_board_window_cannot_be_mapped_writable) {
   QEXPECT(!map_window(*hold, PageProt::ReadWrite));
   QEXPECT(map_window(*hold, PageProt::ReadOnly));
 }
+
+// Attenuating Hold off the last holder handle ends the lease, as closing it would (Swift).
+QTEST(attenuating_the_last_hold_right_ends_the_lease) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto before = invoke_syscall(k, hw, syscall::kLeaseQuery, {lm->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(before.has_value() && before->comp.r0 == 2u);  // Held
+
+  const u16 mask = LeaseRights::all().without(LeaseRight::Manage).without(LeaseRight::Hold).bits;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapAttenuate, {*hold, mask, 0, 0, 0, 0})->comp.status == Status::Ok);
+  auto after = invoke_syscall(k, hw, syscall::kLeaseQuery, {lm->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(after.has_value());
+  QEXPECT(after->comp.status != Status::Ok || after->comp.r0 != 2u);
+  QEXPECT(k.check_invariants().has_value());
+}

@@ -46,7 +46,7 @@ Swift refs are `../quark/Sources/QuarkCore/Kernel/<file>:<line>`.
 | BA5 | Batch | A failed item gets only its 4-byte status written; the output field is written on success only (`Kernel.swift:792-835`) | S | done |
 | BA6 | Batch | One `hw.flush` per `REGION_UNMAP`/`PROTECT` batch, not per item (`Kernel.swift:845`) | S | deviation (kept) |
 | CA1 | Caps | `CAP_ATTENUATE` bad mask → `INVALID` (`CapOps.swift:580`) | S | done |
-| CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights (`CapOps.swift:515-520`, `dropLeaseRights`) | M | done: holder and manager counts (`swift_parity::lease_handle_counts_track_manager_handles`). Swift runs no phase reaction on attenuation (only a close does), and neither does C++ |
+| CA2 | Caps | `CAP_ATTENUATE` on a lease drops holder/manager counts for removed rights (`CapOps.swift:515-520`, `dropLeaseRights`) | M | done: holder and manager counts (`swift_parity::lease_handle_counts_track_manager_handles`). Both then run the lease's phase reaction, as for a close (`CapOps.swift:650`); `hw_caps::attenuating_the_last_hold_right_ends_the_lease` |
 | CA3 | Caps | `CAP_COPY`: non-copyable → `NOT_TRANSFERABLE`, bad mask → `INVALID` (`CapOps.swift:604-605`) | S | done |
 | CA4 | Caps | `CAP_INFO` r1 = `rights \| badge<<32` (`CapOps.swift:627`) | S | done |
 | CA5 | Caps | `CAP_DESTROY` on a region takes the handle first, then destroys (`CapOps.swift:548-551`) | S | done |
