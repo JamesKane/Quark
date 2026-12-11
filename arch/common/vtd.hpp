@@ -73,6 +73,7 @@ struct alignas(4096) VtdBacking {
   u64* ctx_root[MaxCtx]{};
   bool ctx_bound[MaxCtx]{};
   u16 ctx_rid[MaxCtx]{};
+  u16 rid_owner[256]{};  // context index + 1 that last bound this RID; 0 = none
 };
 
 struct DirectVtdMmio {
@@ -163,6 +164,17 @@ class VtdDriver {
     if (ci >= MaxCtx || rid.bus() != 0u) {
       return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
     }
+    // A reused context slot gives up its previous RID, so that device's faults are not charged here.
+    if (backing_->ctx_bound[ci] && backing_->ctx_rid[ci] != rid.raw &&
+        backing_->rid_owner[backing_->ctx_rid[ci] & 0xFFu] == ci + 1u) {
+      backing_->rid_owner[backing_->ctx_rid[ci] & 0xFFu] = 0u;
+    }
+
+    // One live context per RID: a second bind would silently replace the first's translation.
+    const u16 owner = backing_->rid_owner[rid.raw & 0xFFu];
+    if (owner != 0u && owner != ci + 1u && (backing_->bus0_ctx[rid.raw & 0xFFu].lo & 1ull) != 0u) {
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     if (backing_->ctx_root[ci] == nullptr) {
       u64* root = alloc_pt();
       if (root == nullptr) return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
@@ -175,6 +187,7 @@ class VtdDriver {
         encode_context_entry(reinterpret_cast<u64>(backing_->ctx_root[ci]), did, four_level_);
     backing_->ctx_bound[ci] = true;
     backing_->ctx_rid[ci] = rid.raw;
+    backing_->rid_owner[rid.raw & 0xFFu] = static_cast<u16>(ci + 1u);
     mmio_.barrier();
 
     if (!invalidate_context_global() || !invalidate_iotlb_domain(did)) {
@@ -192,6 +205,9 @@ class VtdDriver {
     if (!active_ || backing_ == nullptr) {
       return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
     }
+    if (iova_pg.raw >= page_limit()) {  // checked before the shift can wrap
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     const u64 iova = iova_pg.raw << 12u;
     u64* pte = walk_or_create_pt(dctx.index(), iova, true);
     if (pte == nullptr || (*pte & (kSlptRead | kSlptWrite)) != 0u) {
@@ -204,7 +220,7 @@ class VtdDriver {
 
   void io_unmap(quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx,
                 quark::abi::IoPage iova_pg) noexcept {
-    if (!active_ || backing_ == nullptr) return;
+    if (!active_ || backing_ == nullptr || iova_pg.raw >= page_limit()) return;
     const u64 iova = iova_pg.raw << 12u;
     if (u64* pte = walk_or_create_pt(dctx.index(), iova, false)) {
       *pte = 0ull;
@@ -226,8 +242,10 @@ class VtdDriver {
     bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx && backing_->ctx_bound[dctx.index()]) {
       const usize devfn = static_cast<usize>(backing_->ctx_rid[dctx.index()] & 0xFFu);
-      backing_->bus0_ctx[devfn] = ContextEntry{};  // P = 0 -> block all DMA
-      mmio_.barrier();
+      if (backing_->rid_owner[devfn] == dctx.index() + 1u) {  // not rebound since
+        backing_->bus0_ctx[devfn] = ContextEntry{};  // P = 0 -> block all DMA
+        mmio_.barrier();
+      }
       ok = invalidate_context_global();
       ok = invalidate_iotlb_domain(static_cast<u16>(dctx.index() + 1u)) && ok;
     }
@@ -255,15 +273,10 @@ class VtdDriver {
       const bool is_read = (hi & (1ull << 62u)) != 0u;
       const u64 iova = lo & kSlptAddrMask;
 
-      usize ctx_i = 0u;
-      for (usize c = 0u; c < MaxCtx; ++c) {
-        if (backing_->ctx_bound[c] && backing_->ctx_rid[c] == sid) {
-          ctx_i = c;
-          break;
-        }
-      }
+      const u16 owner = (sid < 256u) ? backing_->rid_owner[sid] : u16{0};
+      if (owner == 0u) continue;  // no context owns this RID: drop the record
       return quark::core::IoFault{
-          *quark::abi::SlotIdx<quark::abi::DeviceCtxTag>::from_raw(static_cast<u32>(ctx_i)),
+          *quark::abi::SlotIdx<quark::abi::DeviceCtxTag>::from_raw(owner - 1u),
           quark::abi::Iova{iova},
           is_read ? quark::abi::Direction::Read : quark::abi::Direction::Write,
           reason,
@@ -294,6 +307,8 @@ class VtdDriver {
   }
 
  private:
+  u64 page_limit() const noexcept { return 1ull << (four_level_ ? 36u : 27u); }
+
   bool issue_gcmd_wait(u32 cmd_bit, u32 sts_bit) noexcept {
     const u32 cur = mmio_.read32(kRegGsts) & kGstsOneShotMask;
     mmio_.write32(kRegGcmd, cur | cmd_bit);

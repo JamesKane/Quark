@@ -218,6 +218,14 @@ void test_k4_pci_ecam_and_boot_config() {
   devs[1].bar_mask[5] = 0xFFFF'FFFFu;
   put32(devs[1].cfg, 0x20u, 0xCu);
 
+  // 00:02.0: a 4 GiB 64-bit BAR that cannot fit the window and must be left as found
+  devs[2].present = true;
+  put16(devs[2].cfg, 0x00u, 0x1AF4u);
+  devs[2].bar_flags[0] = 0x4u;
+  devs[2].bar_mask[1] = 0xFFFF'FFFFu;
+  put32(devs[2].cfg, 0x10u, 0x4u);
+  put32(devs[2].cfg, 0x14u, 0x1234u);
+
   auto rd = [&](Rid rid, u16 off, AccessWidth w) noexcept -> u32 {
     const u16 dev = static_cast<u16>((rid.raw >> 3u) & 0x1Fu);
     const u16 fn = static_cast<u16>(rid.raw & 7u);
@@ -253,7 +261,8 @@ void test_k4_pci_ecam_and_boot_config() {
   };
 
   const u32 found = quark::arch::pci_assign_bus0_bars(rd, wr, 0x4000'0000ull, 0x4000'0000ull);
-  CHECK(found == 2u);
+  CHECK(found == 3u);
+  CHECK(get32(devs[2].cfg, 0x10u) == 0x4u && get32(devs[2].cfg, 0x14u) == 0x1234u);
   // BAR0 assigned at 0x4000'0000 (4 KiB), BAR4 naturally aligned to 16 KiB at 0x4000'4000
   CHECK((get32(devs[1].cfg, 0x10u) & ~0xFu) == 0x4000'0000u);
   CHECK((get32(devs[1].cfg, 0x20u) & ~0xFu) == 0x4000'4000u);
@@ -311,6 +320,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
     u64 strtab_base{0};
     u32 cmds_executed{0};
     const bool* stuck{nullptr};  // CMDQ stops consuming
+    const u32* events{nullptr};  // EVENTQ producer index
     u32* published{nullptr};     // last CMDQ_PROD the driver wrote
 
     u32 read32(u32 off) const noexcept {
@@ -320,7 +330,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
         case quark::arch::smmuv3::kRegCr0Ack: return cr0;
         case quark::arch::smmuv3::kRegIrqCtrlAck: return irq_ctrl;
         case quark::arch::smmuv3::kRegCmdqCons: return cmdq_cons;
-        case quark::arch::smmuv3::kRegEventqProd: return eventq_prod;
+        case quark::arch::smmuv3::kRegEventqProd: return events ? *events : eventq_prod;
         default: return 0u;
       }
     }
@@ -351,6 +361,8 @@ void test_k4_smmuv3_and_vtd_drivers() {
   MockSmmuMmio smmu_mmio{};
   smmu_mmio.stuck = &smmu_stuck;
   smmu_mmio.published = &smmu_prod;
+  u32 smmu_events = 0u;
+  smmu_mmio.events = &smmu_events;
   quark::arch::smmuv3::SmmuV3Driver<8u, 32u, MockSmmuMmio> smmu{};
   CHECK(smmu.init(smmu_mmio, smmu_backing));
   CHECK(smmu.active());
@@ -363,8 +375,41 @@ void test_k4_smmuv3_and_vtd_drivers() {
   const u64 pte = smmu.debug_read_pte(0u, 0x0010'0000ull);
   CHECK((pte & quark::arch::smmuv3::kPteAddrMask) == 0x4200'0000ull);
   CHECK((pte & quark::arch::smmuv3::kPteApRw) != 0u);
+  const IoPage wraps{(1ull << 52u) + 0x100u};  // shifts to the same IOVA as page 0x100
+  CHECK(!smmu.io_map(dctx0, wraps, 0x4200'0000ull, DeviceAccess::ReadWrite).has_value());
+  smmu.io_unmap(dctx0, wraps);
+  CHECK(smmu.debug_read_pte(0u, 0x0010'0000ull) == pte);
   smmu.io_unmap(dctx0, IoPage{0x100u});
   CHECK(smmu.debug_read_pte(0u, 0x0010'0000ull) == 0ull);
+
+  // RID 0x10 moves to context 1; an event from an unbound RID is dropped, not charged to anyone.
+  const auto dctx1 = *SlotIdx<DeviceCtxTag>::from_raw(1u);
+  CHECK(!smmu.io_bind(dctx1, Rid{0x10u}).has_value());  // context 0 is still live
+  (void)smmu.io_block(dctx0);
+  CHECK(smmu.io_bind(dctx1, Rid{0x10u}).has_value());
+  const u64 ste1 = smmu_backing->strtab[0x10u].dw[0];
+  (void)smmu.io_block(dctx0);  // a stale block must not cut off the new owner
+  CHECK((ste1 & 1ull) != 0u && smmu_backing->strtab[0x10u].dw[0] == ste1);
+  smmu_backing->eventq[0] = {{0x10ull | (0x77ull << 32u), 0ull, 0x1000ull, 0ull}};
+  smmu_backing->eventq[1] = {{0x10ull | (0x10ull << 32u), 1ull << 35u, 0x2000ull, 0ull}};
+  smmu_backing->eventq[2] = {{0x10ull | (0x10ull << 32u), 1ull << 3u, 0x3000ull, 0ull}};
+  smmu_events = 3u;
+  const auto f1 = smmu.io_next_fault();
+  CHECK(f1 && f1->context.index() == 1u && f1->iova.raw == 0x2000ull &&
+        f1->direction == Direction::Read);
+  const auto f2 = smmu.io_next_fault();
+  CHECK(f2 && f2->iova.raw == 0x3000ull && f2->direction == Direction::Write);
+  CHECK(!smmu.io_next_fault());
+  (void)smmu.io_block(dctx1);
+  CHECK(smmu.io_bind(dctx0, Rid{0x10u}).has_value());
+  // Context 0 moves to another RID: events from the old one no longer belong to it.
+  (void)smmu.io_block(dctx0);
+  CHECK(smmu.io_bind(dctx0, Rid{0x20u}).has_value());
+  smmu_backing->eventq[3] = {{0x10ull | (0x10ull << 32u), 0ull, 0x4000ull, 0ull}};
+  smmu_events = 4u;
+  CHECK(!smmu.io_next_fault());
+  (void)smmu.io_block(dctx0);
+  CHECK(smmu.io_bind(dctx0, Rid{0x10u}).has_value());
   CHECK(smmu.sync_status(IoSyncToken{0}) == SyncStatus::Done);  // line_unroute token
   CHECK(smmu.sync_status(smmu.io_invalidate(dctx0)) == SyncStatus::Done);
   smmu_stuck = true;
@@ -388,6 +433,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
     u64 ccmd{0};
     u64 iotlb{0};
     const bool* stuck{nullptr};  // IVT never clears
+    u64* frcd{nullptr};          // one fault record at FRO
 
     u32 read32(u32 off) const noexcept {
       if (off == quark::arch::vtd::kRegVer) return ver;
@@ -398,6 +444,8 @@ void test_k4_smmuv3_and_vtd_drivers() {
       if (off == quark::arch::vtd::kRegCap) return cap;
       if (off == quark::arch::vtd::kRegEcap) return ecap;
       if (off == quark::arch::vtd::kRegCcmd) return ccmd & ~(1ull << 63u);
+      if (frcd && off == 0x100u) return frcd[0];
+      if (frcd && off == 0x108u) return frcd[1];
       if (off == 0x208u) return (stuck && *stuck) ? iotlb : iotlb & ~(1ull << 63u);
       return 0ull;
     }
@@ -408,6 +456,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
       if (off == quark::arch::vtd::kRegRtaddr) rtaddr = val;
       if (off == quark::arch::vtd::kRegCcmd) ccmd = val;
       if (off == 0x208u) iotlb = val;
+      if (frcd && off == 0x108u) frcd[1] &= ~val;  // F is write-1-to-clear
     }
     void barrier() noexcept {}
   };
@@ -416,6 +465,8 @@ void test_k4_smmuv3_and_vtd_drivers() {
   bool vtd_stuck = false;
   MockVtdMmio vtd_mmio{};
   vtd_mmio.stuck = &vtd_stuck;
+  u64 vtd_frcd[2]{};
+  vtd_mmio.frcd = vtd_frcd;
   quark::arch::vtd::VtdDriver<8u, 32u, MockVtdMmio> vtd{};
   CHECK(vtd.init(vtd_mmio, vtd_backing));
   CHECK(vtd.active() && vtd.four_level());
@@ -428,8 +479,32 @@ void test_k4_smmuv3_and_vtd_drivers() {
   CHECK((spte & quark::arch::vtd::kSlptAddrMask) == 0x0300'0000ull);
   CHECK((spte & (quark::arch::vtd::kSlptRead | quark::arch::vtd::kSlptWrite)) ==
         quark::arch::vtd::kSlptRead);
+  const IoPage vwraps{(1ull << 52u) + 0x200u};
+  CHECK(!vtd.io_map(dctx0, vwraps, 0x0300'0000ull, DeviceAccess::ReadOnly).has_value());
+  vtd.io_unmap(dctx0, vwraps);
+  CHECK(vtd.debug_read_pte(0u, 0x0020'0000ull) == spte);
   vtd.io_unmap(dctx0, IoPage{0x200u});
   CHECK(vtd.debug_read_pte(0u, 0x0020'0000ull) == 0ull);
+  vtd_frcd[0] = 0x5000ull;
+  vtd_frcd[1] = (1ull << 63u) | 0x77ull;  // unbound RID: cleared and dropped
+  CHECK(!vtd.io_next_fault() && vtd_frcd[1] == 0x77ull);
+  vtd_frcd[1] = (1ull << 63u) | 0x18ull;
+  const auto vf = vtd.io_next_fault();
+  CHECK(vf && vf->context.index() == 0u && vf->iova.raw == 0x5000ull);
+  const auto vdctx1 = *SlotIdx<DeviceCtxTag>::from_raw(1u);
+  CHECK(!vtd.io_bind(vdctx1, Rid{0x18u}).has_value());
+  (void)vtd.io_block(dctx0);
+  CHECK(vtd.io_bind(vdctx1, Rid{0x18u}).has_value());
+  (void)vtd.io_block(dctx0);
+  CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 1ull);
+  (void)vtd.io_block(vdctx1);
+  CHECK(vtd.io_bind(dctx0, Rid{0x18u}).has_value());
+  (void)vtd.io_block(dctx0);
+  CHECK(vtd.io_bind(dctx0, Rid{0x20u}).has_value());
+  vtd_frcd[1] = (1ull << 63u) | 0x18ull;
+  CHECK(!vtd.io_next_fault());
+  (void)vtd.io_block(dctx0);
+  CHECK(vtd.io_bind(dctx0, Rid{0x18u}).has_value());
   CHECK(vtd.sync_status(IoSyncToken{0}) == SyncStatus::Done);
   CHECK(vtd.sync_status(vtd.io_invalidate(dctx0)) == SyncStatus::Done);
   CHECK(vtd.sync_status(vtd.io_block(dctx0)) == SyncStatus::Done);

@@ -129,6 +129,16 @@ class KernelHwBase : protected KernelIpcBase {
     }
   }
 
+  static bool overlaps_read_only(const LeaseRecord& lr, const PhysRange& r) noexcept {
+    for (usize i = 0; i < 4; ++i) {
+      if ((lr.mmio_ro & (1u << i)) != 0u && lr.mmio_ranges[i] &&
+          phys_ranges_overlap(*lr.mmio_ranges[i], r)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // Unmap a loan's IOVA pages and start an invalidation. Advancing `unmap_epoch` and dropping any
   // earlier ReleaseQuarantine token means a flush started before this unmap is never mistaken for
   // one covering these pages.
@@ -917,6 +927,9 @@ class KernelHwBase : protected KernelIpcBase {
                 auto pr = PhysRange::create(PhysAddr{sw.mmio_base[i]}, sw.mmio_len[i]);
                 if (!pr) { err(ValidationError::InvalidRange); return; }
                 child.mmio_ranges[i] = *pr;
+                if (overlaps_read_only(parent, *pr)) {
+                  child.mmio_ro = static_cast<u8>(child.mmio_ro | (1u << i));
+                }
               }
               if ((sw.flags & LeaseSpecWire::kFlagHasRid) != 0u) {
                 if (sw.rid_lo > sw.rid_hi) { err(ValidationError::InvalidRange); return; }
@@ -1269,7 +1282,10 @@ class KernelHwBase : protected KernelIpcBase {
                             .map_refs = 0, .handle_refs = 0,
                         });
                         if (!wid) { err(wid.error()); return; }
-                        auto h = cap_insert(dom.idx, WindowCap{*wid, WindowRights::all()});
+                        const WindowRights wrights = overlaps_read_only(lr, w.range)
+                                                         ? WindowRights::all().without(WindowRight::MapRw)
+                                                         : WindowRights::all();
+                        auto h = cap_insert(dom.idx, WindowCap{*wid, wrights});
                         if (!h) {
                           arenas_.windows.release(wid->idx);
                           err(h.error()); return;

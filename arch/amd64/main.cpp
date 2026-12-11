@@ -784,6 +784,11 @@ struct Amd64Hw {
     if (line.index() >= kMaxHwObjects || wire >= 24u) {
       return Unexpected{ValidationError::InvalidRange};
     }
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i] && line_is_wire[i] && line_gsi[i] == wire) {
+        return Unexpected{ValidationError::Conflict};
+      }
+    }
     const u32 vec = kDeviceVecBase + static_cast<u32>(line.index());
     line_active[line.index()] = true;
     line_is_wire[line.index()] = true;
@@ -1357,7 +1362,9 @@ extern "C" [[noreturn]] void kmain(void) {
           cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
           lapic_eoi();
         } else {
-          amd64_ring0_panic(tr.vec, tr.err, tf->rip, tr.cr2);
+          // Stray vector (e.g. an MSI still firing after its line closed): drop it. The spurious
+          // vector 0xFF must not be acknowledged.
+          if (tr.vec != 0xFFu) lapic_eoi();
         }
         continue;
       }

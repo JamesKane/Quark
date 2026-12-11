@@ -381,6 +381,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
     };
     if (config.board_mmio0) board_lease_rec.mmio_ranges[0] = *config.board_mmio0;
     if (config.board_mmio1) board_lease_rec.mmio_ranges[1] = *config.board_mmio1;
+    if (config.board_mmio1 && config.board_mmio1_read_only) board_lease_rec.mmio_ro = 1u << 1u;
     board_lease_rec.object_quota = 16u;
     board_lease_rec.grantable = LeaseRights::all();
     auto board_lease_res = k.arenas_.leases.alloc(board_lease_rec);

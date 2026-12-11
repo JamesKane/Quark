@@ -1781,3 +1781,50 @@ QTEST(cap_attenuate_dropping_hold_updates_lease_holder_count) {
 }
 
 QTEST_MAIN("hw_caps")
+
+// A read-only board window (the boot FDT) stays read-only, also through a child lease.
+QTEST(read_only_board_window_cannot_be_mapped_writable) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.board_mmio1 = PhysRange::create(PhysAddr{0x4560'0000ull}, 0x1000ull);
+  cfg.board_mmio1_read_only = true;
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  Array<u8, BootInfo::kSize> raw{};
+  QREQUIRE(hw.read_user(root_dom, h.boot_info_va, Span<u8>(raw)).has_value());
+  const BootInfo bi = BootInfo::from_bytes(Span<const u8>{raw.data(), raw.size()});
+
+  auto map_window = [&](u64 lease_h, PageProt prot) -> bool {
+    auto w = invoke_syscall(k, hw, syscall::kHwMint, {lease_h, 0u, 0x4560'0000ull, 0x1000ull, 0, 0});
+    if (!w || w->comp.status != Status::Ok) return !(prot == PageProt::ReadOnly);
+    MapItem mi{};
+    mi.prot = static_cast<u8>(prot);
+    mi.backing = w->comp.r0;
+    mi.pages = 1u;
+    mi.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+    if (!hw.write_user(root_dom, scratch_ptr, mi.to_bytes()).has_value()) return false;
+    auto m = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+    return m.has_value() && m->comp.r0 == 1u;
+  };
+  QEXPECT(!map_window(bi.board.hold, PageProt::ReadWrite));
+  QEXPECT(map_window(bi.board.hold, PageProt::ReadOnly));
+
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x4560'0000ull;
+  sw.mmio_len[0] = 0x1000ull;
+  sw.object_quota = 4u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {bi.board.hold, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  QEXPECT(!map_window(*hold, PageProt::ReadWrite));
+  QEXPECT(map_window(*hold, PageProt::ReadOnly));
+}

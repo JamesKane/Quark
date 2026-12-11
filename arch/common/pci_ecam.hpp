@@ -118,11 +118,13 @@ inline qstd::u32 pci_assign_bus0_bars(ReadFn&& rd, WriteFn&& wr, qstd::u64 mmio_
           if ((orig & 1u) != 0u) continue;  // Skip legacy I/O BARs on MMIO-only platforms
 
           const bool is_64 = ((orig >> 1u) & 3u) == 2u;
+          const bool has_hi = is_64 && bar + 1u < 6u;
+          const qstd::u16 off_hi = static_cast<qstd::u16>(off + 4u);
+          const qstd::u32 orig_hi = has_hi ? rd(rid, off_hi, AccessWidth::B4) : 0u;
           wr(rid, off, AccessWidth::B4, 0xFFFF'FFFFu);
           const qstd::u32 mask_lo = rd(rid, off, AccessWidth::B4) & ~0xFu;
           qstd::u64 size = 0u;
-          if (is_64 && bar + 1u < 6u) {
-            const qstd::u16 off_hi = static_cast<qstd::u16>(off + 4u);
+          if (has_hi) {
             wr(rid, off_hi, AccessWidth::B4, 0xFFFF'FFFFu);
             const qstd::u32 mask_hi = rd(rid, off_hi, AccessWidth::B4);
             const qstd::u64 full_mask =
@@ -134,6 +136,7 @@ inline qstd::u32 pci_assign_bus0_bars(ReadFn&& rd, WriteFn&& wr, qstd::u64 mmio_
 
           if (size == 0u || size > mmio_len) {
             wr(rid, off, AccessWidth::B4, orig);
+            if (has_hi) wr(rid, off_hi, AccessWidth::B4, orig_hi);
             if (is_64) ++bar;
             continue;
           }
@@ -149,6 +152,7 @@ inline qstd::u32 pci_assign_bus0_bars(ReadFn&& rd, WriteFn&& wr, qstd::u64 mmio_
             cursor = aligned + size;
           } else {
             wr(rid, off, AccessWidth::B4, orig);
+            if (has_hi) wr(rid, off_hi, AccessWidth::B4, orig_hi);
           }
           if (is_64) ++bar;
         }

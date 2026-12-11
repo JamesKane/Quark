@@ -1,7 +1,8 @@
 ENTRY(_start)
 
 SECTIONS {
-    . = 0x40080000;
+    /* 1 MiB above RAM base: QEMU puts its 1 MiB device tree at 0x40000000 only if it fits here. */
+    . = 0x40100000;
 
     .text : {
         __text_start = .;

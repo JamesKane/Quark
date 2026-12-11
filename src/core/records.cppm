@@ -930,6 +930,8 @@ struct LeaseRecord {
   LeaseState state{LeaseState::Held};
   qstd::Optional<Instant> grace_deadline{};
   qstd::Array<qstd::Optional<PhysRange>, 4> mmio_ranges{};
+  /// C++ deviation: bit i set means windows on `mmio_ranges[i]` can only be mapped read-only.
+  u8 mmio_ro{0};
   qstd::Optional<RidRange> rid_range{};
   qstd::Optional<BusRange> bus_range{};
   qstd::Array<qstd::Optional<PortRange>, 2> port_ranges{};
@@ -1082,6 +1084,8 @@ struct BootConfig {
   /// Optional K8 board hardware lease MMIO windows (e.g. early UART in mmio0, read-only FDT in mmio1).
   qstd::Optional<PhysRange> board_mmio0{};
   qstd::Optional<PhysRange> board_mmio1{};
+  /// `board_mmio1` holds data user space must not modify (the boot FDT copy).
+  bool board_mmio1_read_only{false};
   /// Optional K8 read-only root image (bootfs) VA and byte length published in BootInfo.
   u64 root_image_va{0};
   u64 root_image_len{0};

@@ -120,7 +120,17 @@ void plic_disable_irq(u32 irq) noexcept {
 }
 
 u32 plic_claim() noexcept { return *plic_mmio(0x20'1004u); }
-void plic_complete(u32 irq) noexcept { *plic_mmio(0x20'1004u) = irq; }
+// The PLIC ignores completion for a disabled source, and the core masks (disables) a level line
+// before we get here, so enable it around the write.
+void plic_complete(u32 irq) noexcept {
+  if (irq == 0u || irq >= kMaxPlicIrqs) return;
+  volatile u32* en = plic_mmio(0x2080u + (irq / 32u) * 4u);
+  const u32 saved = *en;
+  const u32 bit = 1u << (irq % 32u);
+  if ((saved & bit) == 0u) *en = saved | bit;
+  *plic_mmio(0x20'1004u) = irq;
+  if ((saved & bit) == 0u) *en = saved;
+}
 // QEMU virt ACLINT timebase = 10 MHz -> 100 ns per tick
 constexpr u64 kNsPerTick = 100ull;
 // sstatus for U-mode: SPP=0 (U-mode), SPIE=1 (bit 5), FS=Dirty (3 << 13), SUM=0, MXR=0
@@ -976,6 +986,7 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
       const u64 aligned = (static_cast<u64>(tsz) + 4095ull) & ~4095ull;
       copy_fdt(reinterpret_cast<u8*>(kFdtCopyPa), dtb, tsz);
       cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, aligned);
+      cfg.board_mmio1_read_only = true;
     }
   }
   if (bootfs_img.size() > 0u) {

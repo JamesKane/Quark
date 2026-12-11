@@ -175,6 +175,7 @@ struct alignas(16384) SmmuV3Backing {
   u64* ctx_l1[MaxCtx]{};
   bool ctx_bound[MaxCtx]{};
   u16 ctx_rid[MaxCtx]{};
+  u16 rid_owner[256]{};  // context index + 1 that last bound this RID; 0 = none
 };
 
 // Direct MMIO accessor for bare-metal SMMUv3 registers.
@@ -293,6 +294,17 @@ class SmmuV3Driver {
     if (ci >= MaxCtx || rid.raw >= kMaxStreamIds) {
       return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
     }
+    // A reused context slot gives up its previous RID, so that device's faults are not charged here.
+    if (backing_->ctx_bound[ci] && backing_->ctx_rid[ci] != rid.raw &&
+        backing_->rid_owner[backing_->ctx_rid[ci] & 0xFFu] == ci + 1u) {
+      backing_->rid_owner[backing_->ctx_rid[ci] & 0xFFu] = 0u;
+    }
+
+    // One live context per RID: a second bind would silently replace the first's translation.
+    const u16 owner = backing_->rid_owner[rid.raw & 0xFFu];
+    if (owner != 0u && owner != ci + 1u && (backing_->strtab[rid.raw].dw[0] & 1ull) != 0u) {
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     if (backing_->ctx_l1[ci] == nullptr) {
       u64* l1 = alloc_pt();
       if (l1 == nullptr) return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
@@ -307,6 +319,7 @@ class SmmuV3Driver {
     backing_->strtab[rid.raw] = encode_stage1_ste(cd_pa);
     backing_->ctx_bound[ci] = true;
     backing_->ctx_rid[ci] = rid.raw;
+    backing_->rid_owner[rid.raw & 0xFFu] = static_cast<u16>(ci + 1u);
     mmio_.barrier_full();
 
     bool ok = submit_cmd(make_cmd_cfgi_ste(rid.raw, true));
@@ -327,6 +340,9 @@ class SmmuV3Driver {
     if (!active_ || backing_ == nullptr) {
       return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
     }
+    if (iova_pg.raw >= (kIovaLimit >> 12u)) {  // checked before the shift can wrap
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     const u64 iova = iova_pg.raw << 12u;
     u64* pte = walk_or_create_l3(dctx.index(), iova, true);
     if (pte == nullptr || (*pte & kPteValid) != 0u) {
@@ -339,7 +355,7 @@ class SmmuV3Driver {
 
   void io_unmap(quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx,
                 quark::abi::IoPage iova_pg) noexcept {
-    if (!active_ || backing_ == nullptr) return;
+    if (!active_ || backing_ == nullptr || iova_pg.raw >= (kIovaLimit >> 12u)) return;
     const u64 iova = iova_pg.raw << 12u;
     if (u64* pte = walk_or_create_l3(dctx.index(), iova, false)) {
       *pte = 0ull;
@@ -361,8 +377,10 @@ class SmmuV3Driver {
     bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx && backing_->ctx_bound[dctx.index()]) {
       const u16 sid = backing_->ctx_rid[dctx.index()];
-      backing_->strtab[sid] = StreamTableEntry{};  // V = 0 -> abort all DMA
-      mmio_.barrier_full();
+      if (backing_->rid_owner[sid & 0xFFu] == dctx.index() + 1u) {  // not rebound since
+        backing_->strtab[sid] = StreamTableEntry{};  // V = 0 -> abort all DMA
+        mmio_.barrier_full();
+      }
       ok = submit_cmd(make_cmd_cfgi_ste(sid, true));
       ok = ok && submit_cmd(make_cmd_tlbi_asid(static_cast<u16>(dctx.index() + 1u)));
       ok = ok && sync_cmdq();
@@ -378,32 +396,30 @@ class SmmuV3Driver {
 
   qstd::Optional<quark::core::IoFault> io_next_fault() noexcept {
     if (!active_ || backing_ == nullptr) return qstd::nullopt;
-    const u32 prod = mmio_.read32(kRegEventqProd);
-    if (prod == eventq_cons_) return qstd::nullopt;
+    // Events from a RID no context owns are consumed and dropped.
+    for (usize n = 0u; n < kEventqEntries; ++n) {
+      const u32 prod = mmio_.read32(kRegEventqProd);
+      if (prod == eventq_cons_) break;
 
-    const usize idx = eventq_cons_ & (kEventqEntries - 1u);
-    const EventEntry ev = backing_->eventq[idx];
-    eventq_cons_ = advance_qidx(eventq_cons_, kEventqLog2);
-    mmio_.write32(kRegEventqCons, eventq_cons_);
+      const usize idx = eventq_cons_ & (kEventqEntries - 1u);
+      const EventEntry ev = backing_->eventq[idx];
+      eventq_cons_ = advance_qidx(eventq_cons_, kEventqLog2);
+      mmio_.write32(kRegEventqCons, eventq_cons_);
 
-    const u32 code = static_cast<u32>(ev.dw[0] & 0xFFu);
-    const u32 sid = static_cast<u32>(ev.dw[0] >> 32u);
-    const bool is_read = (ev.dw[1] & (1ull << 3u)) != 0u;
-    const u64 iova = ev.dw[2];
+      const u32 code = static_cast<u32>(ev.dw[0] & 0xFFu);
+      const u32 sid = static_cast<u32>(ev.dw[0] >> 32u);
+      const bool is_read = (ev.dw[1] & (1ull << 35u)) != 0u;  // RnW is event bit 99
+      const u64 iova = ev.dw[2];
 
-    usize ctx_i = 0u;
-    for (usize i = 0u; i < MaxCtx; ++i) {
-      if (backing_->ctx_bound[i] && backing_->ctx_rid[i] == sid) {
-        ctx_i = i;
-        break;
-      }
+      if (sid >= kMaxStreamIds || backing_->rid_owner[sid] == 0u) continue;
+      return quark::core::IoFault{
+          *quark::abi::SlotIdx<quark::abi::DeviceCtxTag>::from_raw(backing_->rid_owner[sid] - 1u),
+          quark::abi::Iova{iova},
+          is_read ? quark::abi::Direction::Read : quark::abi::Direction::Write,
+          code,
+      };
     }
-    return quark::core::IoFault{
-        *quark::abi::SlotIdx<quark::abi::DeviceCtxTag>::from_raw(static_cast<u32>(ctx_i)),
-        quark::abi::Iova{iova},
-        is_read ? quark::abi::Direction::Read : quark::abi::Direction::Write,
-        code,
-    };
+    return qstd::nullopt;
   }
 
   // Test/inspection helper: read back leaf PTE for an IOVA

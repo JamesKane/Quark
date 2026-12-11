@@ -466,7 +466,11 @@ struct Arm64Hw {
 
   static u64 pte_for_device(u64 pa, DeviceAccess acc) noexcept {
     const u64 ap = (acc == DeviceAccess::ReadWrite) ? kPteApEl0Rw : kPteApEl0Ro;
-    return (pa & kPteAddrMask) | kPteValid | kPteTableOrPage | kPteAttrDevice |
+    // A window onto DRAM (the FDT copy) must match the kernel's cacheable mapping; Device memory
+    // would also fault on the unaligned loads an FDT parser makes.
+    const bool dram = pa >= kArm64RamBase && pa < kArm64RamBase + kWxDefaultRamBytes;
+    const u64 attr = dram ? (kPteAttrNormal | kPteShInner) : kPteAttrDevice;
+    return (pa & kPteAddrMask) | kPteValid | kPteTableOrPage | attr |
            kPteAf | kPteNg | kPtePxn | kPteUxn | ap;
   }
 
@@ -757,6 +761,9 @@ struct Arm64Hw {
       SlotIdx<LineTag> line, u16 wire, TriggerMode trigger, CpuId) noexcept {
     if (line.index() >= kMaxHwObjects || wire < 32u || wire >= 1020u) {
       return Unexpected{ValidationError::InvalidRange};
+    }
+    for (usize i = 0; i < kMaxHwObjects; ++i) {
+      if (line_active[i] && line_intid[i] == wire) return Unexpected{ValidationError::Conflict};
     }
     line_active[line.index()] = true;
     line_intid[line.index()] = wire;
@@ -1248,12 +1255,8 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
     if (found_pa != 0u) {
       const u64 aligned = (static_cast<u64>(found_tsz) + 4095ull) & ~4095ull;
       copy_fdt(reinterpret_cast<u8*>(kFdtCopyPa), reinterpret_cast<const u8*>(found_pa), found_tsz);
-      // User space maps the window as Device memory, so push the copy out of the D-cache.
-      for (u64 line = kFdtCopyPa; line < kFdtCopyPa + aligned; line += 64u) {
-        asm volatile("dc cvac, %0" ::"r"(line) : "memory");
-      }
-      asm volatile("dsb sy" ::: "memory");
       cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, aligned);
+      cfg.board_mmio1_read_only = true;
     }
   }
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kArm64PciMmioBase}, kArm64PciMmioSize);
