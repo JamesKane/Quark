@@ -98,6 +98,7 @@ inline constexpr u32 kStreamQuery = 0x3D;
 inline constexpr u32 kTrapQuery = 0x3E;
 inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
+inline constexpr u32 kLeaseAddRange = 0x41;
 }  // namespace syscall
 
 // ---------------------------------------------------------------------------

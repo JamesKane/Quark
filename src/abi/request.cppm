@@ -269,6 +269,7 @@ struct EndpointMint { HandleId endpoint; Badge badge; u16 mask; constexpr bool o
 struct StreamQueryReq { HandleId stream; StreamQuery query; constexpr bool operator==(const StreamQueryReq&) const noexcept = default; };
 struct TrapQuery { HandleId trap; constexpr bool operator==(const TrapQuery&) const noexcept = default; };
 struct PartRevoke { HandleId lease; Rid rid; constexpr bool operator==(const PartRevoke&) const noexcept = default; };
+struct LeaseAddRange { HandleId parent; HandleId child; PhysAddr base; u64 len; constexpr bool operator==(const LeaseAddRange&) const noexcept = default; };
 struct LineAck { Batch batch; constexpr bool operator==(const LineAck&) const noexcept = default; };
 }  // namespace req
 
@@ -287,7 +288,7 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck>;
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange>;
 
 namespace detail {
 
@@ -1155,6 +1156,14 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       auto rid = req_rid(a[1]);
       if (!rid) return fail(rid.error());
       return Request{req::PartRevoke{*l, *rid}};
+    }
+    case syscall::kLeaseAddRange: {
+      if (auto r = mbz(a, 4); !r) return fail(r.error());
+      auto parent = req_handle(a[0]);
+      if (!parent) return fail(parent.error());
+      auto child = req_handle(a[1]);
+      if (!child) return fail(child.error());
+      return Request{req::LeaseAddRange{*parent, *child, PhysAddr{a[2]}, a[3]}};
     }
     case syscall::kLineAck: {
       if (auto r = mbz(a, 2); !r) return fail(r.error());

@@ -26,10 +26,10 @@ class KernelHwBase : protected KernelIpcBase {
 
   // Swift `LeaseSpec.containedIn`.
   static constexpr bool lease_spec_contained_in(const LeaseRecord& c, const LeaseRecord& p) noexcept {
-    for (usize i = 0; i < 4; ++i) {
+    for (usize i = 0; i < kLeaseMmioRanges; ++i) {
       if (!c.mmio_ranges[i]) continue;
       bool ok = false;
-      for (usize j = 0; j < 4 && !ok; ++j) ok = p.mmio_ranges[j] && p.mmio_ranges[j]->contains(*c.mmio_ranges[i]);
+      for (usize j = 0; j < kLeaseMmioRanges && !ok; ++j) ok = p.mmio_ranges[j] && p.mmio_ranges[j]->contains(*c.mmio_ranges[i]);
       if (!ok) return false;
     }
     if (c.rid_range && (!p.rid_range || !p.rid_range->contains_range(*c.rid_range))) return false;
@@ -45,9 +45,9 @@ class KernelHwBase : protected KernelIpcBase {
   }
 
   static constexpr bool leases_overlap(const LeaseRecord& a, const LeaseRecord& b) noexcept {
-    for (usize i = 0; i < 4; ++i) {
+    for (usize i = 0; i < kLeaseMmioRanges; ++i) {
       if (!a.mmio_ranges[i]) continue;
-      for (usize j = 0; j < 4; ++j) {
+      for (usize j = 0; j < kLeaseMmioRanges; ++j) {
         if (b.mmio_ranges[j] && phys_ranges_overlap(*a.mmio_ranges[i], *b.mmio_ranges[j])) {
           return true;
         }
@@ -130,7 +130,7 @@ class KernelHwBase : protected KernelIpcBase {
   }
 
   static bool overlaps_read_only(const LeaseRecord& lr, const PhysRange& r) noexcept {
-    for (usize i = 0; i < 4; ++i) {
+    for (usize i = 0; i < kLeaseMmioRanges; ++i) {
       if ((lr.mmio_ro & (1u << i)) != 0u && lr.mmio_ranges[i] &&
           phys_ranges_overlap(*lr.mmio_ranges[i], r)) {
         return true;
@@ -1002,6 +1002,55 @@ class KernelHwBase : protected KernelIpcBase {
               ok(h->raw());
             },
 
+            // C++ extension: a lease past the spec's four MMIO ranges. It widens the child, so it
+            // takes the authority that minted it, and only before LEASE_GRANT.
+            [&](const req::LeaseAddRange& r) noexcept {
+              const auto* d = arenas_.domains.get_idx(dom.idx);
+              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease)) {
+                err(PolicyError::Denied); return;
+              }
+              auto pres = resolve_lease(dom.idx, r.parent, LeaseRights(LeaseRight::MintChild));
+              if (!pres) { err(pres.error()); return; }
+              auto cres = resolve_lease(dom.idx, r.child, LeaseRights(LeaseRight::Manage));
+              if (!cres) { err(cres.error()); return; }
+              const auto* parent = arenas_.leases.get_idx(pres->id.idx);
+              auto* child = arenas_.leases.get_idx_mut(cres->id.idx);
+              if (parent == nullptr || child == nullptr) { err(CapError::Revoked); return; }
+              if (child->parent != pres->id.idx) { err(ValidationError::InvalidRange); return; }
+              if (parent->state != LeaseState::Held || child->state != LeaseState::Minted) {
+                err(StateError::LeaseEnding); return;
+              }
+              const u64 gran = granule_bytes(config_.granule);
+              if ((r.base.raw & (gran - 1u)) != 0u || (r.len & (gran - 1u)) != 0u) {
+                err(ValidationError::UnalignedAddress); return;
+              }
+              auto pr = PhysRange::create(r.base, r.len);
+              if (!pr) { err(ValidationError::InvalidRange); return; }
+              LeaseRecord added{.owner = dom};
+              added.mmio_ranges[0] = *pr;
+              if (!lease_spec_contained_in(added, *parent)) { err(ValidationError::InvalidRange); return; }
+              if (leases_overlap(added, *child)) { err(ValidationError::Conflict); return; }
+              for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+                auto sidx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+                const auto* sib = arenas_.leases.get_idx(sidx);
+                if (sib == nullptr || sidx == cres->id.idx || sib->parent != pres->id.idx ||
+                    sib->state == LeaseState::Ended) {
+                  continue;
+                }
+                if (leases_overlap(added, *sib)) { err(ValidationError::Conflict); return; }
+              }
+              for (usize i = 0; i < kLeaseMmioRanges; ++i) {
+                if (child->mmio_ranges[i]) continue;
+                child->mmio_ranges[i] = *pr;
+                if (overlaps_read_only(*parent, *pr)) {
+                  child->mmio_ro = static_cast<u8>(child->mmio_ro | (1u << i));
+                }
+                ok(i);
+                return;
+              }
+              err(ResourceError::BudgetExceeded);
+            },
+
             [&](const req::LeaseGrant& r) noexcept {
               // Swift `sysLeaseGrant`: once, while minted; the holder gets copy|hold|watch plus the
               // requested use rights the lease may confer (`grantable`).
@@ -1089,7 +1138,7 @@ class KernelHwBase : protected KernelIpcBase {
                       },
                       // Swift layouts: an absent field answers (0, 0, 0); a present range sets r2 = 1.
                       [&](const LeaseQueryMmioRange& q) noexcept {
-                        if (q.index >= 4) { err(ValidationError::InvalidRange); return; }
+                        if (q.index >= kLeaseMmioRanges) { err(ValidationError::InvalidRange); return; }
                         if (!lr.mmio_ranges[q.index]) { ok(); return; }
                         ok(lr.mmio_ranges[q.index]->base.raw, lr.mmio_ranges[q.index]->len());
                       },
@@ -1268,7 +1317,7 @@ class KernelHwBase : protected KernelIpcBase {
                           err(ValidationError::UnalignedAddress); return;
                         }
                         bool covered = false;
-                        for (usize i = 0; i < 4; ++i) {
+                        for (usize i = 0; i < kLeaseMmioRanges; ++i) {
                           if (lr.mmio_ranges[i] && lr.mmio_ranges[i]->contains(w.range)) {
                             covered = true; break;
                           }

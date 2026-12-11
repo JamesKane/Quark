@@ -152,6 +152,7 @@ SYSCALLS = [
     (0x3E, "TRAP_QUERY"),
     (0x3F, "PART_REVOKE"),
     (0x40, "LINE_ACK"),
+    (0x41, "LEASE_ADD_RANGE"),
 ]
 
 STRUCT_LAYOUTS = [

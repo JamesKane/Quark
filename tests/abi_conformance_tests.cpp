@@ -105,7 +105,7 @@ static_assert(static_cast<u16>(StreamRight::ReleaseQ) == QUARK_RIGHT_STREAM_RELE
 static_assert(static_cast<u16>(TrapRight::Write) == QUARK_RIGHT_TRAP_WRITE);
 static_assert(static_cast<u16>(PartRight::Claim) == QUARK_RIGHT_PART_CLAIM);
 
-// All 65 Syscall numbers
+// All 66 Syscall numbers
 static_assert(syscall::kCapClose == QUARK_SYS_CAP_CLOSE);
 static_assert(syscall::kCapDestroy == QUARK_SYS_CAP_DESTROY);
 static_assert(syscall::kCapAttenuate == QUARK_SYS_CAP_ATTENUATE);
@@ -171,6 +171,7 @@ static_assert(syscall::kStreamQuery == QUARK_SYS_STREAM_QUERY);
 static_assert(syscall::kTrapQuery == QUARK_SYS_TRAP_QUERY);
 static_assert(syscall::kPartRevoke == QUARK_SYS_PART_REVOKE);
 static_assert(syscall::kLineAck == QUARK_SYS_LINE_ACK);
+static_assert(syscall::kLeaseAddRange == QUARK_SYS_LEASE_ADD_RANGE);
 
 // All 16 wire struct sizes
 static_assert(MsgBlock::kSize == sizeof(quark_msg_block_t));

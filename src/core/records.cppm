@@ -924,12 +924,15 @@ struct WireRange {
   constexpr bool operator==(const WireRange&) const noexcept = default;
 };
 
+/// MMIO ranges one lease can hold: 4 from `LEASE_MINT`, the rest from `LEASE_ADD_RANGE`.
+inline constexpr usize kLeaseMmioRanges = 8;
+
 struct LeaseRecord {
   qstd::Optional<SlotIdx<LeaseTag>> parent{};
   GenId<DomainTag> owner;
   LeaseState state{LeaseState::Held};
   qstd::Optional<Instant> grace_deadline{};
-  qstd::Array<qstd::Optional<PhysRange>, 4> mmio_ranges{};
+  qstd::Array<qstd::Optional<PhysRange>, kLeaseMmioRanges> mmio_ranges{};
   /// C++ deviation: bit i set means windows on `mmio_ranges[i]` can only be mapped read-only.
   u8 mmio_ro{0};
   qstd::Optional<RidRange> rid_range{};

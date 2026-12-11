@@ -700,10 +700,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         if (lr->parent) {
           const auto* p = arenas_.leases.get_idx(*lr->parent);
           if (p == nullptr) return qstd::Unexpected{InvariantError::LeaseMalformed};
-          for (usize m = 0; m < 4; ++m) {
+          for (usize m = 0; m < kLeaseMmioRanges; ++m) {
             if (!lr->mmio_ranges[m]) continue;
             bool ok_mmio = false;
-            for (usize pm = 0; pm < 4; ++pm) {
+            for (usize pm = 0; pm < kLeaseMmioRanges; ++pm) {
               if (p->mmio_ranges[pm] && p->mmio_ranges[pm]->contains(*lr->mmio_ranges[m])) {
                 ok_mmio = true; break;
               }

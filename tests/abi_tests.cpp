@@ -79,7 +79,7 @@ struct XorShift64 {
 QTEST(abi_manifest_sha256_is_canonical) {
   QEXPECT(AbiManifest::kVersion == 1u);
   QEXPECT(std::strcmp(AbiManifest::kSha256,
-                      "3ec2a304640958611a952bb316b64473986fa806e6137771fb800b135068640f") == 0);
+                      "bb9d5d1430bfea67f275f655ed1b7b08769a5f27e5de8e17fd883ca086914380") == 0);
 }
 
 QTEST(swift_golden_vectors_match_100_percent) {
@@ -88,6 +88,8 @@ QTEST(swift_golden_vectors_match_100_percent) {
   usize mismatches = 0;
   for (usize i = 0; i < kCount; ++i) {
     const auto& v = quark::test::kSwiftGoldenVectors[i];
+    // C++ extension (parity ledger): Swift's vectors expect these numbers to be unknown.
+    if (v.syscall == syscall::kLeaseAddRange) continue;
     qstd::Array<u64, 6> a{v.a[0], v.a[1], v.a[2], v.a[3], v.a[4], v.a[5]};
     auto res = decode(v.syscall, a);
     const u16 got = res.has_value() ? static_cast<u16>(Status::Ok)
@@ -102,10 +104,10 @@ QTEST(swift_golden_vectors_match_100_percent) {
   QEXPECT(mismatches == 0);
 }
 
-QTEST(must_be_zero_table_all_65_syscalls) {
-  // Number of used registers (0..=6) for each syscall 0x00..=0x40.
+QTEST(must_be_zero_table_all_66_syscalls) {
+  // Number of used registers (0..=6) for each syscall 0x00..=0x41.
   // Any non-zero value in a[used..5] must be rejected with ValidationError::InvalidFlags.
-  constexpr qstd::Array<u8, 65> kUsedArgs{
+  constexpr qstd::Array<u8, 66> kUsedArgs{
       2,  // 0x00 cap_close
       1,  // 0x01 cap_destroy
       2,  // 0x02 cap_attenuate
@@ -171,9 +173,10 @@ QTEST(must_be_zero_table_all_65_syscalls) {
       1,  // 0x3E trap_query
       2,  // 0x3F part_revoke
       2,  // 0x40 line_ack
+      4,  // 0x41 lease_add_range
   };
 
-  for (u32 num = 0; num < 65; ++num) {
+  for (u32 num = 0; num < 66; ++num) {
     for (usize reg = kUsedArgs[num]; reg < 6; ++reg) {
       qstd::Array<u64, 6> a{};
       a[reg] = 1;
@@ -185,8 +188,8 @@ QTEST(must_be_zero_table_all_65_syscalls) {
 
 QTEST(seeded_boundary_sweep_accepts_every_syscall_and_never_traps) {
   const u64 h = HandleId::self_handle().raw();
-  // Verify every single one of the 65 syscalls has at least one accepted encoding
-  const qstd::Array<qstd::Array<u64, 6>, 65> valid_inputs{{
+  // Verify every single one of the 66 syscalls has at least one accepted encoding
+  const qstd::Array<qstd::Array<u64, 6>, 66> valid_inputs{{
       args(0x1000, 1),                      // 0x00 cap_close
       args(h),                              // 0x01 cap_destroy
       args(h, 1),                           // 0x02 cap_attenuate
@@ -252,8 +255,9 @@ QTEST(seeded_boundary_sweep_accepts_every_syscall_and_never_traps) {
       args(h),                              // 0x3E trap_query
       args(h, 0x100),                       // 0x3F part_revoke
       args(0x1000, 1),                      // 0x40 line_ack
+      args(h, h, 0x1000, 0x1000),           // 0x41 lease_add_range
   }};
-  for (u32 num = 0; num < 65; ++num) {
+  for (u32 num = 0; num < 66; ++num) {
     auto res = decode(num, valid_inputs[num]);
     QEXPECT(res.has_value());
   }

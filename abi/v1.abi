@@ -184,6 +184,7 @@ syscall 0x3D STREAM_QUERY
 syscall 0x3E TRAP_QUERY
 syscall 0x3F PART_REVOKE
 syscall 0x40 LINE_ACK
+syscall 0x41 LEASE_ADD_RANGE
 struct quark_msg_block_t size=304 align=8
 field quark_msg_block_t.tag offset=0x0
 field quark_msg_block_t.data_len offset=0x8

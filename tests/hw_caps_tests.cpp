@@ -1964,3 +1964,95 @@ QTEST(attenuating_the_last_hold_right_ends_the_lease) {
   QEXPECT(after->comp.status != Status::Ok || after->comp.r0 != 2u);
   QEXPECT(k.check_invariants().has_value());
 }
+
+// ---------------------------------------------------------------------------
+// LEASE_ADD_RANGE: more MMIO ranges than the lease spec holds.
+// ---------------------------------------------------------------------------
+QTEST(a_minted_lease_takes_more_ranges_than_the_spec_holds) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 root = h.lease_hold.raw();
+  auto mint = [&](u64 base) -> Optional<u64> {
+    LeaseSpecWire sw{};
+    sw.mmio_base[0] = base;
+    sw.mmio_len[0] = 0x1000u;
+    sw.object_quota = 8u;
+    (void)hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes());
+    auto r = invoke_syscall(k, hw, syscall::kLeaseMint, {root, kScratchVa, 0, 0, 0, 0});
+    if (!r || r->comp.status != Status::Ok) return nullopt;
+    return r->comp.r0;
+  };
+  auto add = [&](u64 child, u64 base, u64 len) {
+    return invoke_syscall(k, hw, syscall::kLeaseAddRange, {root, child, base, len, 0, 0})->comp;
+  };
+  const auto a = mint(0x1000'0000ull);
+  const auto b = mint(0x1080'0000ull);
+  QREQUIRE(a.has_value() && b.has_value());
+
+  QEXPECT(add(*a, 0x1000'0000ull, 0x1000u).status == Status::Conflict);   // its own
+  QEXPECT(add(*a, 0x1080'0000ull, 0x1000u).status == Status::Conflict);   // a sibling's
+  QEXPECT(add(*a, 0x1000'2001ull, 0x1000u).status == Status::Invalid);  // unaligned
+  QEXPECT(add(*a, 0x2'0000'0000'0000ull, 0x1000u).status == Status::Invalid);  // not the parent's
+  for (u64 i = 1; i < 8; ++i) {
+    const auto c = add(*a, 0x1000'0000ull + i * 0x2000u, 0x1000u);
+    QEXPECT(c.status == Status::Ok && c.r0 == i);
+    QEXPECT(k.check_invariants().has_value());
+  }
+  QEXPECT(add(*a, 0x1002'0000ull, 0x1000u).status == Status::BudgetExceeded);  // full
+  // An added range counts against later siblings, at mint and at add.
+  QEXPECT(!mint(0x1000'E000ull).has_value());
+  QEXPECT(add(*b, 0x1000'E000ull, 0x1000u).status == Status::Conflict);
+
+  auto q = invoke_syscall(k, hw, syscall::kLeaseQuery, {*a, 1u, 7u, 0, 0, 0});
+  QEXPECT(q->comp.r0 == 0x1000'E000ull && q->comp.r1 == 0x1000u);
+
+  auto hold = grant_full_holder(k, hw, *a);
+  QREQUIRE(hold.has_value());
+  auto w = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 0u, 0x1000'E000ull, 0x1000u, 0, 0});
+  QEXPECT(w->comp.status == Status::Ok);
+  // Granted: the holder's ranges no longer change.
+  QEXPECT(add(*a, 0x1003'0000ull, 0x1000u).status == Status::LeaseEnding);
+  QEXPECT(k.check_invariants().has_value());
+}
+
+QTEST(an_added_range_inherits_read_only) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.board_mmio0 = PhysRange::create(PhysAddr{0x0900'0000ull}, 0x1000u).value();
+  cfg.board_mmio1 = PhysRange::create(PhysAddr{0x0A00'0000ull}, 0x2000u).value();
+  cfg.board_mmio1_read_only = true;
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  Array<u8, BootInfo::kSize> raw{};
+  QREQUIRE(hw.read_user(root_dom, booted->handles.boot_info_va, Span<u8>(raw)).has_value());
+  const u64 board = BootInfo::from_bytes(Span<const u8>{raw.data(), raw.size()}).board.hold;
+  QREQUIRE(board != 0u);
+  LeaseSpecWire sw{};
+  sw.mmio_base[0] = 0x0900'0000ull;
+  sw.mmio_len[0] = 0x1000u;
+  sw.object_quota = 4u;
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {board, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto ad = invoke_syscall(k, hw, syscall::kLeaseAddRange,
+                           {board, lm->comp.r0, 0x0A00'0000ull, 0x1000u, 0, 0});
+  QREQUIRE(ad->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto w = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 0u, 0x0A00'0000ull, 0x1000u, 0, 0});
+  QREQUIRE(w->comp.status == Status::Ok);
+  auto ci = invoke_syscall(k, hw, syscall::kCapInfo, {w->comp.r0, 0, 0, 0, 0, 0});
+  QREQUIRE(ci->comp.status == Status::Ok);
+  QEXPECT((ci->comp.r1 & WindowRights(WindowRight::MapRw).bits) == 0u);
+}
