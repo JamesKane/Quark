@@ -46,6 +46,7 @@ struct BareMetalStubHw {
   void zero(PhysFrame) noexcept {}
   void copy(PhysFrame, PhysFrame) noexcept {}
   void write_frame(PhysFrame, usize, Span<const u8>) noexcept {}
+  void read_frame(PhysFrame, usize, Span<u8>) const noexcept {}
   void sync_instructions(PhysFrame) noexcept {}
   Expected<void, UserFault> read_user(SlotIdx<DomainTag>, UserPtr, Span<u8>) const noexcept {
     return {};

@@ -2435,6 +2435,156 @@ QTEST(debug_poke_writes_through_the_targets_mappings) {
   QREQUIRE(k.check_invariants().has_value());
 }
 
+// ---------------------------------------------------------------------------
+// DEBUG_PEEK (docs/05 §8.1)
+// ---------------------------------------------------------------------------
+QTEST(debug_peek_reads_through_the_targets_mappings) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 2u);
+  const u64 va = poke_map(k, hw, h, mem, 2u, PageProt::ReadWrite);
+  QREQUIRE(mem != 0u && va != 0u);
+  const u64 dst_va = kScratchVa + 0x100u;
+
+  // Written through DEBUG_POKE, read back through DEBUG_PEEK across the page boundary.
+  Array<u8, 12> src{};
+  for (usize i = 0; i < src.size(); ++i) src[i] = static_cast<u8>(0xA0u + i);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa + 0x200u).value(), src).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va + 4090u, kScratchVa + 0x200u, 12u, 0, 0})->comp.r0 == 12u);
+  auto r = invoke_syscall(k, hw, syscall::kDebugPeek, {self, va + 4090u, dst_va, 12u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 12u);
+  Array<u8, 12> got{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(dst_va).value(), got).has_value());
+  QEXPECT(got == src);
+
+  // Running off the end of the mapping is a short count; nothing at all is OUT_OF_RANGE.
+  auto tail = invoke_syscall(k, hw, syscall::kDebugPeek, {self, va + 8192u - 4u, dst_va, 12u, 0, 0});
+  QREQUIRE(tail.has_value());
+  QEXPECT(tail->comp.status == Status::Ok && tail->comp.r0 == 4u);
+  auto none = invoke_syscall(k, hw, syscall::kDebugPeek, {self, va + 8192u, dst_va, 4u, 0, 0});
+  QREQUIRE(none.has_value());
+  QEXPECT(none->comp.status == Status::OutOfRange && none->comp.r0 == 0u);
+
+  // A destination the caller cannot write is a short count too (the first page decides).
+  auto bad_dst = invoke_syscall(k, hw, syscall::kDebugPeek, {self, va, 0x10u, 4u, 0, 0});
+  QREQUIRE(bad_dst.has_value());
+  QEXPECT(bad_dst->comp.status != Status::Ok);
+
+  // Decoder limits: length 1..4096, nothing in the unused registers.
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPeek, {self, va, dst_va, 0u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPeek, {self, va, dst_va, 4097u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPeek, {self, va, dst_va, 4u, 1u, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPeek, {self, va, dst_va, 4u, 0, 1u})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPeek, {self, 0u, dst_va, 4u, 0, 0})->comp.status != Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(debug_peek_reads_untouched_pages_as_zeros_and_read_only_pages) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 1u);
+  const u64 va = poke_map(k, hw, h, mem, 1u, PageProt::ReadOnly);
+  QREQUIRE(mem != 0u && va != 0u);
+  const u64 dst_va = kScratchVa + 0x100u;
+  // Seed the destination with non-zero bytes so a zero read is a real result.
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(dst_va).value(), Array<u8, 8>{7, 7, 7, 7, 7, 7, 7, 7}).has_value());
+  auto r = invoke_syscall(k, hw, syscall::kDebugPeek, {self, va + 16u, dst_va, 8u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 8u);
+  Array<u8, 8> got{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(dst_va).value(), got).has_value());
+  QEXPECT((got == Array<u8, 8>{0, 0, 0, 0, 0, 0, 0, 0}));
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(debug_peek_does_not_break_a_cow_share) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 1u);
+  const u64 orig_va = poke_map(k, hw, h, mem, 1u, PageProt::ReadWrite);
+  QREQUIRE(mem != 0u && orig_va != 0u);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(orig_va).value(), Array<u8, 4>{5, 6, 7, 8}).has_value());
+  auto clone = invoke_syscall(k, hw, syscall::kMemCloneCow, {mem, static_cast<u64>(PageProt::ReadWrite), 0u, 0, 0, 0});
+  QREQUIRE(clone.has_value() && clone->comp.status == Status::Ok);
+  const u64 clone_va = poke_map(k, hw, h, clone->comp.r0, 1u, PageProt::ReadWrite);
+  QREQUIRE(clone_va != 0u);
+
+  auto frames_before = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 48u, 0u});
+  QREQUIRE(frames_before.has_value() && frames_before->comp.status == Status::Ok);
+  Array<u8, 48> a{}, b{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kScratchVa).value(), a).has_value());
+  const u64 dst_va = kScratchVa + 0x200u;
+  auto r = invoke_syscall(k, hw, syscall::kDebugPeek, {self, clone_va, dst_va, 4u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 4u);
+  Array<u8, 4> got{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(dst_va).value(), got).has_value());
+  QEXPECT((got == Array<u8, 4>{5, 6, 7, 8}));
+  // The peek allocated nothing: the domain's kstats are unchanged.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 48u, 0u})->comp.status == Status::Ok);
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kScratchVa).value(), b).has_value());
+  QEXPECT(a == b);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(debug_peek_needs_the_debug_right_and_an_allowing_target) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 1u);
+  const u64 va = poke_map(k, hw, h, mem, 1u, PageProt::ReadWrite);
+  QREQUIRE(mem != 0u && va != 0u);
+  const u64 dst_va = kScratchVa + 0x100u;
+
+  const u16 no_debug = static_cast<u16>(DomainRights::all().bits & ~DomainRights(DomainRight::Debug).bits);
+  auto weak = dup_attenuated(k, hw, root_dom, self, no_debug);
+  QREQUIRE(weak.has_value());
+  auto denied = invoke_syscall(k, hw, syscall::kDebugPeek, {*weak, va, dst_va, 4u, 0, 0});
+  QREQUIRE(denied.has_value());
+  QEXPECT(denied->comp.status == Status::NoRights);
+
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  auto dd = invoke_syscall(k, hw, syscall::kDebugPeek, {dc->comp.r0, va, dst_va, 4u, 0, 0});
+  QREQUIRE(dd.has_value());
+  QEXPECT(dd->comp.status == Status::PolicyDenied);
+}
+
 QTEST(debug_poke_needs_the_debug_right_and_an_allowing_target) {
   HostKernelBacking backing{};
   SimHw hw(Granule::K4);

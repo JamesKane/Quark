@@ -38,7 +38,7 @@ This document specifies the debugging and observability surface of Quark. It app
 
 All additions are **additive to ABI v1**:
 
-1. The new syscall numbers `0x42`–`0x4A` (`0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
+1. The new syscall numbers `0x42`–`0x4A` (`0x44` `DEBUG_PEEK`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_*` and `0x4A` `THREAD_INFO` are implemented) decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
 2. The new `DomainPolicy.debug` byte occupies offset `0x4`, which was `reserved` and MBZ. `0` decodes to `PolicyRule::Allow`, so existing policy images keep their current meaning.
 3. The new rights bits (`DOMAIN 0x0100`, `THREAD 0x0080`) were outside the previous rights masks (`0x00FF`, `0x007F`), so no existing handle carries them. Handles minted with `DomainRights::all()` or `ThreadRights::all()` gain them automatically once the masks grow. That covers every domain's `SELF` (`lifecycle.cppm:1007`), the parent's handle from `domain_create` (`:1012`) and `thread_create` results (`:1191`).
 4. The `quark_event_record_t.reserved` field at offset `0x4` becomes `detail`. It is zero for every event that existed before.
@@ -357,6 +357,8 @@ Any other `kind` returns `KIND_MISMATCH`. `object_id` generation mismatch return
 ## 8. Debugger Memory Access
 
 ### 8.1 `DEBUG_PEEK` (`0x44`)
+
+> **Implemented.** Differences: (1) The target needs `DomainRight::Debug` on the handle and `policy.debug == Allow`; a `Deny` target returns `POLICY_DENIED`. (2) The first page decides the status; a later page that is unmapped or device-backed ends the call with the bytes copied so far, and nothing copied is `OUT_OF_RANGE`. A destination the caller cannot write shortens the count in the same way. (3) Only pages held by a kernel mapping can be reached, as for `DEBUG_POKE`. (4) The kernel reads the frame through a new `HwDevice::read_frame(frame, offset, bytes)` (simulator and the three architectures), so it needs no user mapping and changes nothing: a page with no frame yet reads as zeros and stays unmaterialized, and a copy-on-write page is not broken. (5) No trace event is emitted. Tests: the `debug_peek_*` tests in `lifecycle_fault_tests.cpp`.
 
 ```
 DEBUG_PEEK(dom_h, va, dst_ptr, len) -> (r0 = bytes copied)

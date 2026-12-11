@@ -1168,6 +1168,13 @@ class KernelMemBase : protected KernelStateBase {
               set_comp(bc.done());
             },
 
+            // DEBUG_PEEK (docs/05 §8.1): read another domain's memory through its mappings.
+            [&](const req::DebugPeek& r) noexcept {
+              auto res = sys_debug_peek(hw, dom, r);
+              if (!res) { err(res.error()); return; }
+              ok(*res);
+            },
+
             // DEBUG_POKE (docs/05 §8.2): write into another domain's memory through its mappings.
             [&](const req::DebugPoke& r) noexcept {
               auto res = sys_debug_poke(hw, dom, r);
@@ -1296,6 +1303,67 @@ class KernelMemBase : protected KernelStateBase {
     (void)arenas_.frames.inc_map_ref(*frame);
     release_memory_if_unreferenced(hw, old_mem_idx);
     return {};
+  }
+
+  /// DEBUG_PEEK. Needs `DomainRight::Debug` on the handle and `policy.debug == Allow` on the target.
+  /// Reads through the target's mappings a page at a time without changing anything: a page that
+  /// has no frame yet reads as zeros and stays unmaterialized, and a copy-on-write page is not
+  /// broken. The first page decides the status; a later page that cannot be read ends the call
+  /// with the bytes copied so far.
+  template <HwDevice H>
+  qstd::Expected<u64, SyscallError> sys_debug_peek(H& hw, GenId<DomainTag> dom, const req::DebugPeek& r) noexcept {
+    auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+    if (!dres) return qstd::Unexpected{dres.error()};
+    const auto* target = arenas_.domains.get_idx(dres->id.idx);
+    if (target == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    if (target->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+    const SlotIdx<DomainTag> space = dres->id.idx;
+    const u64 gran = granule_bytes(config_.granule);
+    const u64 len = r.len;
+    if (r.va.raw() > ~u64{0} - len) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+
+    u64 done = 0;
+    qstd::Array<u8, 256> buf{};
+    while (done < len) {
+      const u64 va = r.va.raw() + done;
+      const u64 page_va = va & ~(gran - 1u);
+      const u64 in_page = gran - (va - page_va);
+      const u64 want = len - done < in_page ? len - done : in_page;
+      const bool first = done == 0;
+      auto stop = [&](SyscallError e) noexcept -> qstd::Expected<u64, SyscallError> {
+        if (first) return qstd::Unexpected{e};
+        return done;
+      };
+      auto midx = mapping_at(space, page_va);
+      if (!midx) return stop(SyscallError{ValidationError::OutOfRange});
+      const auto* mr = arenas_.mappings.get_idx(*midx);
+      const auto* mb = mr == nullptr ? nullptr : mr->backing.template get_if<MapBackingMemory>();
+      if (mb == nullptr) return stop(SyscallError{PolicyError::Denied});  // a device window: reads can have side effects
+      if (mr->prot != PageProt::ReadOnly && mr->prot != PageProt::ReadWrite && mr->prot != PageProt::ReadExec) {
+        return stop(SyscallError{PolicyError::Denied});
+      }
+      const u32 page = mb->page_offset.raw + static_cast<u32>((page_va - mr->va_range.base.raw) / gran);
+      const auto frame = mem_get_frame(mb->memory, page);  // none: never touched, reads as zeros
+      u64 off = 0;
+      while (off < want) {
+        const u64 n = want - off < buf.size() ? want - off : buf.size();
+        const qstd::Span<u8> chunk(buf.data(), static_cast<usize>(n));
+        if (frame) {
+          hw.read_frame(arenas_.frames.phys_of(*frame), static_cast<usize>(va - page_va + off), chunk);
+        } else {
+          for (usize i = 0; i < chunk.size(); ++i) chunk[i] = 0u;
+        }
+        auto dp = UserPtr::from_raw(r.dst.raw() + done + off);
+        if (!dp || !hw.write_user(dom.idx, *dp, qstd::Span<const u8>(buf.data(), static_cast<usize>(n)))) break;
+        off += n;
+      }
+      done += off;
+      if (off < want) {
+        if (done == 0) return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+        break;
+      }
+    }
+    return done;
   }
 
   /// DEBUG_POKE. Needs `DomainRight::Debug` on the handle and `policy.debug == Allow` on the target.

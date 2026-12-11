@@ -91,6 +91,7 @@ static_assert(static_cast<u16>(TraceRight::Copy) == QUARK_RIGHT_TRACE_COPY);
 static_assert(static_cast<u16>(TraceRight::Read) == QUARK_RIGHT_TRACE_READ);
 static_assert(static_cast<u16>(TraceRight::Control) == QUARK_RIGHT_TRACE_CONTROL);
 static_assert(static_cast<u16>(TraceRight::Watch) == QUARK_RIGHT_TRACE_WATCH);
+static_assert(syscall::kDebugPeek == QUARK_SYS_DEBUG_PEEK);
 static_assert(syscall::kDebugPoke == QUARK_SYS_DEBUG_POKE);
 static_assert(syscall::kTraceOpen == QUARK_SYS_TRACE_OPEN);
 static_assert(syscall::kTraceCtl == QUARK_SYS_TRACE_CTL);

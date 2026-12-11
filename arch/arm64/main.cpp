@@ -725,6 +725,14 @@ struct Arm64Hw {
     for (usize i = 0; i < n; ++i) p[i] = bytes[i];
   }
 
+  void read_frame(PhysFrame f, usize off, Span<u8> out) const noexcept {
+    auto pa = frame_to_pa(f);
+    if (!pa || off >= kPageSize) return;
+    const auto* p = reinterpret_cast<const u8*>(*pa) + off;
+    const usize n = out.size() < kPageSize - off ? out.size() : kPageSize - off;
+    for (usize i = 0; i < n; ++i) out[i] = p[i];
+  }
+
   void copy(PhysFrame src, PhysFrame dst) noexcept {
     auto spa = frame_to_pa(src);
     auto dpa = frame_to_pa(dst);

@@ -168,6 +168,7 @@ concept HwDevice = requires(H& hw,
   { hw.zero(frame) };
   { hw.copy(frame, frame) };
   { hw.write_frame(frame, usize_v, ro_bytes) };  // kernel write into a frame no user mapping reaches
+  { chw.read_frame(frame, usize_v, mut_bytes) };  // kernel read of a frame, whatever maps it
   { hw.sync_instructions(frame) };
   { hw.read_user(space, uptr_va, mut_bytes) } -> qstd::SameAs<qstd::Expected<void, UserFault>>;
   { hw.write_user(space, uptr_va, ro_bytes) } -> qstd::SameAs<qstd::Expected<void, UserFault>>;

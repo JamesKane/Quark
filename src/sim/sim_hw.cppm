@@ -498,6 +498,14 @@ class SimHw {
     for (usize i = 0; i < bytes.size() && off + i < pg_bytes; ++i) f[off + i] = bytes[i];
   }
 
+  void read_frame(PhysFrame frame, usize off, qstd::Span<u8> out) const {
+    const usize pg_bytes = static_cast<usize>(granule_bytes(granule));
+    auto it = ram.find(frame.addr.raw);
+    for (usize i = 0; i < out.size(); ++i) {
+      out[i] = (it != ram.end() && off + i < it->second.size() && off + i < pg_bytes) ? it->second[off + i] : u8{0};
+    }
+  }
+
   void sync_instructions(PhysFrame) noexcept { ++sync_icache_count; }
 
   qstd::Expected<void, UserFault> read_user(

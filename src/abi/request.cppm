@@ -285,6 +285,7 @@ struct TraceOpen { HandleId dom; TraceScope scope; u16 mask; constexpr bool oper
 struct TraceCtl { HandleId trace; TraceOp op; u64 arg; constexpr bool operator==(const TraceCtl&) const noexcept = default; };
 struct TraceRead { HandleId trace; UserPtr buf; u32 max; constexpr bool operator==(const TraceRead&) const noexcept = default; };
 struct ThreadInfo { HandleId thread; ThreadQuery query; constexpr bool operator==(const ThreadInfo&) const noexcept = default; };
+struct DebugPeek { HandleId dom; UserPtr va; UserPtr dst; u32 len; constexpr bool operator==(const DebugPeek&) const noexcept = default; };
 struct DebugPoke { HandleId dom; UserPtr va; UserPtr src; u32 len; constexpr bool operator==(const DebugPoke&) const noexcept = default; };
 struct KStats { HandleId dom; KStatSet set; u32 index; qstd::Optional<UserPtr> buf; u32 len; constexpr bool operator==(const KStats&) const noexcept = default; };
 struct LineAck { Batch batch; constexpr bool operator==(const LineAck&) const noexcept = default; };
@@ -305,7 +306,7 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DebugPoke,
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo, req::DebugPeek, req::DebugPoke,
     req::TraceOpen, req::TraceCtl, req::TraceRead>;
 
 namespace detail {
@@ -1235,6 +1236,19 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       auto t = req_handle(a[0]);
       if (!t) return fail(t.error());
       return Request{req::ThreadInfo{*t, q}};
+    }
+    case syscall::kDebugPeek: {
+      if (auto r = mbz(a, 4); !r) return fail(r.error());
+      auto dom = req_handle(a[0]);
+      if (!dom) return fail(dom.error());
+      auto va = req_ptr(a[1]);
+      if (!va) return fail(va.error());
+      auto dst = req_ptr(a[2]);
+      if (!dst) return fail(dst.error());
+      auto len = req_u32(a[3]);
+      if (!len) return fail(len.error());
+      if (*len == 0 || *len > kDebugPeekMaxLen) return fail(ValidationError::InvalidRange);
+      return Request{req::DebugPeek{*dom, *va, *dst, *len}};
     }
     case syscall::kDebugPoke: {
       if (auto r = mbz(a, 4); !r) return fail(r.error());
