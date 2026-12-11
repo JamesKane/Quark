@@ -2085,6 +2085,8 @@ QTEST(a_lease_with_stream_ids_mints_platform_streams) {
 
   QEXPECT(mint(LeaseSpecWire::kFlagHasSid, 0u).status == Status::Invalid);       // no SMMU named
   QEXPECT(mint(1u << LeaseSpecWire::kSmmuShift, 0u).status == Status::Invalid);  // SMMU, no flag
+  // Only the boot lease covers every SMMU.
+  QEXPECT(mint(LeaseSpecWire::kFlagHasSid | LeaseSpecWire::kSmmuMask, 0u).status == Status::Invalid);
   QEXPECT(mint(sid1, 5u | (4u << 16u)).status == Status::Invalid);               // lo > hi
   const auto dpu = mint(sid1, 0u | (5u << 16u));
   QREQUIRE(dpu.status == Status::Ok);

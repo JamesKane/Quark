@@ -919,7 +919,7 @@ class KernelHwBase : protected KernelIpcBase {
               const bool has_sid = (sw.flags & LeaseSpecWire::kFlagHasSid) != 0u;
               const u8 sid_smmu = static_cast<u8>(sw.flags >> LeaseSpecWire::kSmmuShift);
               const u32 known = 0x1Fu | (has_sid ? LeaseSpecWire::kFlagHasSid | LeaseSpecWire::kSmmuMask : 0u);
-              if ((sw.flags & ~known) != 0u || (has_sid ? sid_smmu == 0u : sw.reserved != 0u)) {
+              if ((sw.flags & ~known) != 0u || (has_sid ? sid_smmu == 0u || sid_smmu == kAnySmmu : sw.reserved != 0u)) {
                 err(ValidationError::InvalidFlags); return;
               }
               LeaseRecord child{
