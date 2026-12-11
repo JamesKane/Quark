@@ -1226,6 +1226,7 @@ QTEST(multi_domain_two_cpu_fuzz) {
   u32 total_ipc_deliveries = 0;
   u32 total_fault_deliveries = 0;
   u32 total_handle_copies = 0;
+  u32 total_trace_sessions = 0;
 
   constexpr u32 kSeeds = 16u;
   constexpr u32 kStepsPerSeed = 250u;
@@ -1294,6 +1295,7 @@ QTEST(multi_domain_two_cpu_fuzz) {
     Pool endpoints{};
     Pool mems{};
     Pool suspends{};
+    Pool trace_h{};
 
     const u64 pc = cfg.user.base.raw + 0x20000u;
     const u64 sp = cfg.user.base.raw + 0x30000u;
@@ -1483,7 +1485,7 @@ QTEST(multi_domain_two_cpu_fuzz) {
       }
 
       // Root thread actions: always keeps root alive and non-blocked!
-      const u32 op = static_cast<u32>(next() % 18u);
+      const u32 op = static_cast<u32>(next() % 22u);
       u32 sc_num = syscall::kTimeNow;
       Array<u64, 6> args{0, 0, 0, 0, 0, 0};
 
@@ -1608,6 +1610,47 @@ QTEST(multi_domain_two_cpu_fuzz) {
           }
           break;
         }
+        case 18: {  // Open a trace session over a random domain (SUBTREE) or the root (GLOBAL)
+          sc_num = syscall::kTraceOpen;
+          if ((next() & 1u) != 0u && doms.len > 0) {
+            args = {doms.pick(next()), 0u, next() & kTraceClassMask, 0, 0, 0};
+          } else {
+            args = {h.self_domain.raw(), next() & 1u, next() & kTraceClassMask, 0, 0, 0};
+          }
+          break;
+        }
+        case 19: {  // Control a session: any op, any argument that may be valid or not
+          if (trace_h.len > 0) {
+            sc_num = syscall::kTraceCtl;
+            const u64 top = next() % 6u;
+            u64 targ = 0;
+            if (top == 2u) targ = next() & 0x7FFu;
+            else if (top == 4u) targ = next() % 70u;
+            else if (top == 5u) targ = next() % 3u;
+            args = {trace_h.pick(next()), top, targ, 0, 0, 0};
+            if (top == 0u || (next() % 3u) == 0u) args = {trace_h.pick(next()), 0u, 0u, 0, 0, 0};  // START
+          }
+          break;
+        }
+        case 20: {  // Drain a session
+          if (trace_h.len > 0) {
+            sc_num = syscall::kTraceRead;
+            args = {trace_h.pick(next()), kScratchVa, 1u + next() % 64u, 0, 0, 0};
+          }
+          break;
+        }
+        case 21: {  // Close a session handle (the last one frees the slot and clears observers)
+          if (trace_h.len > 0) {
+            const usize idx = next() % trace_h.len;
+            Array<u8, CloseItem::kSize> cl{};
+            write_u64_le(Span<u8>(cl), 0x08, trace_h.items[idx]);
+            (void)hw.write_user(root_dom, scratch_ptr, cl);
+            trace_h.remove_at(idx);
+            sc_num = syscall::kCapClose;
+            args = {kScratchVa, 1u, 0, 0, 0, 0};
+          }
+          break;
+        }
         case 12:
         case 13:
         case 14: {  // Root IpcRecv on ep0 with poll timeout (never blocks root; replies immediately!)
@@ -1647,6 +1690,7 @@ QTEST(multi_domain_two_cpu_fuzz) {
       if (auto comp = k.last_completion(*cur); comp && comp->status == Status::Ok) {
         if (sc_num == syscall::kDomainCreate) doms.add(comp->r0);
         else if (sc_num == syscall::kDomainKill) ++total_kills;
+        else if (sc_num == syscall::kTraceOpen) { trace_h.add(comp->r0); ++total_trace_sessions; }
         else if (sc_num == syscall::kThreadSuspend) {
           suspends.add(comp->r0);
           ++total_suspends;
@@ -1669,6 +1713,7 @@ QTEST(multi_domain_two_cpu_fuzz) {
   QEXPECT(total_ipc_deliveries >= 15u);
   QEXPECT(total_fault_deliveries >= 10u);
   QEXPECT(total_handle_copies >= 32u);
+  QEXPECT(total_trace_sessions >= 8u);
 }
 
 // A stale handle must not destroy whatever now occupies its object's slot.

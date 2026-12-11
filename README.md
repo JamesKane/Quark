@@ -6,14 +6,14 @@
 >
 > **Here:**
 > - **Foundations:** freestanding `quark.std`; Wire ABI v1 (`tools/gen-abi.py` + `quark.abi`, C23/C++26 conformance, golden vectors).
-> - **Kernel core (`quark.core`):** all 68 syscalls (65 ABI v1, and the `LEASE_ADD_RANGE`, `KSTATS` and `THREAD_INFO` extensions) and all 6 entry events. This covers generational arenas, two-level capability directories, domains, fixed-priority and `TimeConstraint` scheduling with replenishing budgets, memory/CoW/AVL regions, IPC/Signals/WaitSets/AddrWait, suspend/faults, hardware leases/DMA/lines/traps, resumable domain teardown, K-bounded memory step machines (library API) and `Kernel::check_invariants()`.
+> - **Kernel core (`quark.core`):** all 71 syscalls (65 ABI v1, and the `LEASE_ADD_RANGE`, `KSTATS`, `THREAD_INFO` and `TRACE_OPEN`/`TRACE_CTL`/`TRACE_READ` extensions) and all 6 entry events. This covers generational arenas, two-level capability directories, domains, fixed-priority and `TimeConstraint` scheduling with replenishing budgets, memory/CoW/AVL regions, IPC/Signals/WaitSets/AddrWait, suspend/faults, hardware leases/DMA/lines/traps, resumable domain teardown, K-bounded memory step machines (library API) and `Kernel::check_invariants()`.
 > - **Host verification:** the `quark_sim` simulator, seeded fuzzers under ASan/UBSan, a BFS state-space checker (`quark.sim.checker`), the `quark_bench` Tier 1 benchmark and Swift-parity tests.
 > - **Bare metal (`arm64`, `amd64`, `rv64` on QEMU):** real EL0 / Ring-3 / U-mode kernels with hardware MMU, FP/SIMD isolation, demand paging, timer IRQs, multi-domain IPC, `DomainKill`/`space_retire`, a 4 KiB-granular kernel W^X split with boot-time fault probes, and an ELF64/bootfs init handoff with the `m0` capacity profile.
 > - **Platform and I/O:** PCI ECAM with bus-0 BAR assignment and IRQ routing on all three ISAs, and IOMMU drivers (ARM SMMUv3, Intel VT-d, RISC-V IOMMU v1.0) with fail-closed DMA. Board handoff exposes the FDT (arm64/rv64) or a read-only ACPI 6.5 bundle (amd64, PVH/BIOS and UEFI) through `board_mmio1`.
 > - **SMP (K2):** secondary CPUs on all three ISAs (PSCI, INIT-SIPI-SIPI, IPI-released harts) behind one ticket lock. It is checked by `tests/smp/run.sh`, which is outside `ctest`.
 >
 > **Planned / not yet here:**
-> - Most of the debugging and observability surface ([docs/05](docs/05-debug-and-observability.md)). Only `KSTATS` (all four sets), `THREAD_INFO` (except `EXIT`), `DomainRight::Debug`, `DomainPolicy.debug` and `SCHED_INFO` exist; `DOMAIN_ENUM`, `DEBUG_ATTACH`, `DEBUG_PEEK`/`POKE`, single-step and breakpoints, tracing and death records do not.
+> - Most of the debugging and observability surface ([docs/05](docs/05-debug-and-observability.md)). Only `KSTATS` (all four sets), `THREAD_INFO` (except `EXIT`), kernel event tracing (`TRACE_OPEN`/`CTL`/`READ`), `DomainRight::Debug`, `DomainPolicy.debug` and `SCHED_INFO` exist; `DOMAIN_ENUM`, `DEBUG_ATTACH`, `DEBUG_PEEK`/`POKE`, single-step and breakpoints and death records do not.
 > - Hardening knobs that change kernel behavior (`QUARK_BENCH_NO_*` only report today), and their guard on amd64/rv64; `quark_bench` has five benchmarks so far ([docs/03 §4](docs/03-wire-abi-and-tooling.md)).
 > - K-bounded step machines on the syscall path (CoW clone/break and bulk region map/unmap/protect still finish within one entry).
 > - Firmware traps (no C++ trap class), and DMA offsets for bus masters with no IOMMU.
@@ -59,7 +59,7 @@ src/
   sim/               # Host simulator (quark.sim: SimHw, HostKernelBacking, sim_boot/sim_entry)
 tests/
   qtest.hpp          # Fast zero-dependency C++26 test harness
-  *_tests.cpp        # Host unit, ABI conformance, IPC, lifecycle/fault, hw_caps, and seeded fuzz suites (16 test executables + ABI-manifest and kernel-discipline checks = 18 host CTest targets)
+  *_tests.cpp        # Host unit, ABI conformance, IPC, lifecycle/fault, hw_caps, and seeded fuzz suites (20 test executables + ABI-manifest and kernel-discipline checks = 22 host CTest targets)
 arch/
   common/            # Shared bare-metal headers (bare_metal_arenas.hpp, bare_metal_runtime.hpp, kernel_wx.hpp, syscall_abi.hpp, rv64_state_check.hpp) & fallback main.cpp
   arm64/             # AArch64 EL1/EL0 kernel: boot.S, vectors.S, main.cpp, user_smoke.S, hal.c, link.ld
@@ -111,7 +111,7 @@ It boots [tests/smp/smp_probe.c](tests/smp/smp_probe.c) as the root task and is 
 ## Architecture Documentation
 
 1. **[01. Modern C++26 Algebraic Foundations](docs/01-cpp26-algebraic-foundations.md)** — Compiler constraints, freestanding `quark.std` vocabulary types, C++26 modules, phantom-tagged `NonMaxU32`/`SlotIdx<Tag>`/`GenId<Tag>`, zero-heap `Arena<T, Tag>`, `RightsSet` rights, and compile-time/post-build enforcement gates.
-2. **[02. Kernel Core Architecture](docs/02-kernel-architecture.md)** — The 18 capability kinds, two-level capability directory, orthogonal thread state machine, fixed-priority scheduling, `Memory`/CoW/`Region` AVL tree, fail-closed `Lease`/`Stream`/`Loan` DMA, synchronous IPC/WaitSets, and `Kernel::check_invariants()`.
+2. **[02. Kernel Core Architecture](docs/02-kernel-architecture.md)** — The 19 capability kinds, two-level capability directory, orthogonal thread state machine, fixed-priority scheduling, `Memory`/CoW/`Region` AVL tree, fail-closed `Lease`/`Stream`/`Loan` DMA, synchronous IPC/WaitSets, and `Kernel::check_invariants()`.
 3. **[03. Wire ABI v1, Codegen & Benchmarking](docs/03-wire-abi-and-tooling.md)** — Cross-architecture calling conventions, dispatch table, batched calls, `tools/gen-abi.py` determinism and `--check` drift gate (`QUARK-ABI v1 sha256=...`), and the `quark_bench` harness (its hardening knobs only report so far).
 4. **[04. Bare-Metal HAL & Boot Architecture](docs/04-bare-metal-hal-and-boot.md)** — The `HwDevice` concept, per-architecture `Arm64Hw`/`Amd64Hw`/`Rv64Hw` implementations, shared bare-metal headers (`BareMetalArenaBacking`, `bare_metal_runtime.hpp`, `kernel_wx.hpp`), kernel W^X, and the QEMU verification matrix.
 5. **[05. Debugging Hooks & Observability](docs/05-debug-and-observability.md)** *(proposed)* — Capability-gated debugger primitives (`Debug` rights, single-step/hardware breakpoints, W^X-safe text patching), discovery & post-mortem death causes, `KSTATS` arena/frame/CPU counters, and bounded `TRACE` sessions.

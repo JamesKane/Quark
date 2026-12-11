@@ -155,7 +155,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 
 ## 7. Continuous Invariant Verification (`Kernel::check_invariants()`)
 
-`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (28 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
+`Kernel::check_invariants()` returns `qstd::Expected<void, InvariantError>` (30 error kinds, `src/core/records.cppm`). Host unit and fuzz tests call it after operations, and the bare-metal smoke kernels call it after mapping init and before reporting success. It verifies:
 - Run-queue and per-CPU running-state consistency, suspend-token counts, and that no `Stopped` thread is running (`RunQueueMalformed`, `CpuStateMismatch`, `StopCountMismatch`, `StoppedThreadRunning`)
 - Strict `W^X` across all mappings and memories (`WxViolation`)
 - Frame table structure, memory map counts, and DMA loan/pin counts (`FrameTableMalformed`, `MemoryMapRefsMismatch`, `DmaLoanMismatch`, `FrameLoanMismatch`)
@@ -168,6 +168,7 @@ Exit Kernel::entry(H& hw, CpuId cpu, Entry event);
 - Scheduling: a ready thread queued at its effective priority (`SchedulingInversion`); a `Stopping` thread running on a kicked CPU (`StoppingWithoutKick`); no CPU that needs an entry left unkicked (`CpuNotKicked`, or `SchedulingInversion` when it is running something)
 - A blocked thread's reason names a live call it made (not abandoned), endpoint, wait set or address record (`DanglingBlockReason`)
 - No arena holds a record above its high-water mark (`LiveAboveHighWater`)
+- Trace sessions: ring bounds and watermark, the started and global bitmaps, a session's handle count, and each domain's `trace_observers` equal to the set of live `SUBTREE` sessions whose scope contains it (`TraceMalformed`, `TraceObserversMismatch`, `HandleRefsMismatch`)
 
 The host simulator adds a hardware-agreement check, `quark::sim::hw_disagreement(kernel, hw)`, matching Swift's `checkHwAgreement`. It compares every page in `SimHw`'s page tables, except pages a test mapped with `map_direct`, against the kernel's `for_each_translation` view. It compares every IOMMU entry against `for_each_io_translation`. The result codes are:
 - 1: a page no mapping covers.
