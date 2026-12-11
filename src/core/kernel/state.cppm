@@ -22,6 +22,25 @@ using namespace quark::abi;
 
 inline constexpr usize kMaxCpus = 8;
 
+/// Per-CPU observability counters (KSTATS `Cpu` set, docs/05 §9). Monotonic, never reset, written
+/// only by the entry running on that CPU, and never part of state equality or a clone.
+struct CpuStats {
+  u64 syscalls{0};
+  u64 faults{0};
+  u64 timer_irqs{0};
+  u64 line_irqs{0};
+  u64 context_switches{0};  // a thread newly given the CPU (not a resume of the same thread)
+  u64 entries{0};
+  u64 ipis_sent{0};         // `hw.notify` calls made while this CPU was in the kernel
+  u64 ipis_received{0};     // `EntryCrossCpu` entries
+  u64 tlb_flushes{0};       // `hw.flush` calls the core made
+  u64 flush_failures{0};    // not counted yet: always 0
+  u64 step_yields{0};       // not counted yet: always 0 (the K-step machines are library API)
+  u64 idle_ns{0};
+  u64 busy_ns{0};
+  u64 deadline_misses{0};
+};
+
 // ---------------------------------------------------------------------------
 // Zero-overhead concept adapters over KernelArenas
 // ---------------------------------------------------------------------------
@@ -793,6 +812,12 @@ class KernelStateBase {
     if (now_.ns <= since.ns) return;
     const u64 elapsed = now_.ns - since.ns;
     const auto cur = current_[c];
+    CpuStats& stats = cpu_stats_[c];
+    // Busy is time a thread was running on this CPU; everything else is idle.
+    const auto* ct = cur ? arenas_.threads.get_idx(cur->idx) : nullptr;
+    const auto* cact = ct ? ct->lifecycle.get_if<ThreadActive>() : nullptr;
+    if (cact != nullptr && cact->exec.holds<ExecRunning>()) stats.busy_ns += elapsed;
+    else stats.idle_ns += elapsed;
     if (!cur) return;
     auto t = arenas_.threads.get(*cur);
     if (!t) return;
@@ -1001,7 +1026,10 @@ class KernelStateBase {
       const bool waiting = sched_has_runnable(sidx);
       auto& c = *s->tc;
       if (c.pending_deadline && now_ >= *c.pending_deadline) {
-        if (waiting && c.used.ns < c.budget.ns) ++c.misses;
+        if (waiting && c.used.ns < c.budget.ns) {
+          ++c.misses;
+          ++cpu_stats_[stats_cpu_.index()].deadline_misses;
+        }
         c.pending_deadline.reset();
       }
       if (waiting && c.window_over(now_)) c.start_window(now_);
@@ -1047,6 +1075,7 @@ class KernelStateBase {
   void kick_cpu(H& hw, CpuId cpu) noexcept {
     if (cpu.index() >= config_.cpus || kick_[cpu.index()]) return;
     kick_[cpu.index()] = true;
+    ++cpu_stats_[stats_cpu_.index()].ipis_sent;
     hw.notify(cpu);
   }
 
@@ -1077,6 +1106,13 @@ class KernelStateBase {
       if (auto bk = ts.rq_key(*best); bk && bk->level > (*t)->prio.effective()) return true;
     }
     return false;
+  }
+
+  /// `hw.flush` for a space, counted for KSTATS.
+  template <HwDevice H, typename Space>
+  FlushEpoch flush_counted(H& hw, Space space) noexcept {
+    ++cpu_stats_[stats_cpu_.index()].tlb_flushes;
+    return hw.flush(space);
   }
 
   template <HwDevice H>
@@ -1397,6 +1433,7 @@ class KernelStateBase {
       }
       if (auto gid = arenas_.threads.gen_id(*best)) {
         current_[cpu.index()] = *gid;
+        ++cpu_stats_[cpu.index()].context_switches;
         return ExitRun{*gid};
       }
     }
@@ -1411,6 +1448,9 @@ class KernelStateBase {
   Instant now_{Instant::zero()};
   // Per-CPU start of the interval being charged to that CPU's running thread (account_running).
   qstd::Array<Instant, kMaxCpus> run_since_{};
+  // Observability only (KSTATS): not compared, not cloned. `stats_cpu_` is the CPU inside `entry`.
+  qstd::Array<CpuStats, kMaxCpus> cpu_stats_{};
+  CpuId stats_cpu_{CpuId::boot()};
   qstd::Optional<u8> halted_{};
   // Set when a charge spends a budget (or a budget changes): throttle_exhausted must look.
   bool spent_check_{false};

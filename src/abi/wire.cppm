@@ -127,7 +127,8 @@ constexpr void write_u16_le(qstd::Span<u8> buf, usize off, u16 v) noexcept {
 // KSTATS (docs/05 §9) struct sizes and arena count. Arena ids follow `KernelArenas` order.
 inline constexpr usize kKStatArenaSize = 32;
 inline constexpr usize kKStatFramesSize = 48;
-inline constexpr usize kKStatMax = 48;
+inline constexpr usize kKStatCpuSize = 112;
+inline constexpr usize kKStatMax = 112;
 inline constexpr u32 kKStatArenaCount = 24;
 
 constexpr void write_u32_le(qstd::Span<u8> buf, usize off, u32 v) noexcept {

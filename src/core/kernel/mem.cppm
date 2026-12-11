@@ -91,7 +91,7 @@ class KernelMemBase : protected KernelStateBase {
         hw.unmap(space, va);
         (void)hw.map(space, va, arenas_.frames.phys_of(*new_frame), mr->prot, coh);
       }
-      const FlushEpoch ep = hw.flush(space);
+      const FlushEpoch ep = flush_counted(hw, space);
       note_frame_flush(hw, old_frame, ep);
       arenas_.frames.dec_map_ref(old_frame, flush_done_fn(hw));
       (void)arenas_.frames.inc_map_ref(*new_frame);
@@ -422,7 +422,7 @@ class KernelMemBase : protected KernelStateBase {
           if (!e || !e->cow) continue;
           hw.protect(space, Va{mr->va_range.base.raw + static_cast<u64>(k) * gran}, PageProt::ReadOnly);
         }
-        (void)hw.flush(space);
+        (void)flush_counted(hw, space);
       }
     }
     auto h = cap_insert(dom.idx, MemoryCap{*dst, memory_rights_for(out_prot)});
@@ -526,7 +526,7 @@ class KernelMemBase : protected KernelStateBase {
           for (u32 j = 0; j < i; ++j) {
             hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
           }
-          if (i > 0) (void)hw.flush(reg_copy.owner.idx);  // Device MMIO: no pool frames to drain
+          if (i > 0) (void)flush_counted(hw, reg_copy.owner.idx);  // Device MMIO: no pool frames to drain
           arenas_.mappings.release(mid_rec->idx);
           refund_objects(reg_copy.owner.idx, 1u);
           return qstd::Unexpected{SyscallError{mr.error()}};
@@ -615,7 +615,7 @@ class KernelMemBase : protected KernelStateBase {
       for (u32 j = 0; j < installed; ++j) {
         hw.unmap(reg_copy.owner.idx, Va{target_range->base.raw + static_cast<u64>(j) * gran});
       }
-      const FlushEpoch rb_ep = hw.flush(reg_copy.owner.idx);
+      const FlushEpoch rb_ep = flush_counted(hw, reg_copy.owner.idx);
       for (u32 j = 0; j < installed; ++j) {
         if (auto pf = mem_get_frame(mres->id.idx, backing_page.raw + j)) {
           note_frame_flush(hw, *pf, rb_ep);
@@ -797,7 +797,7 @@ class KernelMemBase : protected KernelStateBase {
       // Another CPU may still cache the old (possibly more permissive) PTEs until this epoch
       // completes. Record it on the frames so a Failed shootdown keeps them out of reuse. A
       // failed re-install still flushes: pages already narrowed or removed must not stay cached.
-      const FlushEpoch ep = hw.flush(reg_copy.owner.idx);
+      const FlushEpoch ep = flush_counted(hw, reg_copy.owner.idx);
       if (const auto* mb = backing.get_if<MapBackingMemory>()) {
         const u32 n = static_cast<u32>(mrange.len() / gran);
         for (u32 pg = 0; pg < n; ++pg) {
@@ -913,7 +913,7 @@ class KernelMemBase : protected KernelStateBase {
     for (u32 i = 0; i < pages; ++i) {
       hw.unmap(space, Va{vr.base.raw + static_cast<u64>(i) * gran});
     }
-    const FlushEpoch ep = hw.flush(space);
+    const FlushEpoch ep = flush_counted(hw, space);
     if (const auto* mb = backing.get_if<MapBackingMemory>()) {
       for (u32 i = 0; i < pages; ++i) {
         if (auto pf = mem_get_frame(mb->memory, mb->page_offset.raw + i)) {
@@ -968,7 +968,7 @@ class KernelMemBase : protected KernelStateBase {
     range_remove_entry(rstore, parent_idx, RangeEntryRegion{reg_idx});
     arenas_.regions.release(reg_idx);
     refund_objects(owner_idx, 1u);
-    (void)hw.flush(owner_idx);
+    (void)flush_counted(hw, owner_idx);
     return {};
   }
 
@@ -1323,7 +1323,7 @@ class KernelMemBase : protected KernelStateBase {
           KernelRangeStore rstore{&arenas_, config_.granule};
           range_remove_entry(rstore, reg_idx, RangeEntryMapping{rb.mapping});
           unmap_and_free_mapping(hw, owner, rb.mapping);
-          const FlushEpoch ep = hw.flush(owner);
+          const FlushEpoch ep = flush_counted(hw, owner);
           set_live();
           return done(rb.status, 0, ep);
         }
@@ -1365,7 +1365,7 @@ class KernelMemBase : protected KernelStateBase {
   FlushEpoch flush_touched(H& hw, const TouchedSpaces& t) noexcept {
     FlushEpoch last{0};
     for (const auto& d : t.doms) {
-      if (d) last = hw.flush(*d);
+      if (d) last = flush_counted(hw, *d);
     }
     return last;
   }

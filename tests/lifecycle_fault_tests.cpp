@@ -2042,10 +2042,79 @@ QTEST(kstats_arena_and_frames_sets) {
               ->comp.status != Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 32u, 1u})
               ->comp.status != Status::Ok);
-  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 2u, 0u, kScratchVa, 112u, 0u})
-              ->comp.status == Status::Unsupported);
   QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 3u, 0u, kScratchVa, 48u, 0u})
               ->comp.status == Status::Unsupported);
+}
+
+QTEST(kstats_cpu_set_counts_entries_by_kind) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.cpus = 2;
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  const u64 self = HandleId::self_handle().raw();
+  Array<u8, 112> raw{};
+
+  struct Cpu { u64 v[14]; };
+  auto read_cpu = [&](u64 idx, Cpu& out) -> Optional<SyscallResult> {
+    auto r = invoke_syscall(k, hw, syscall::kKstats, {self, 2u, idx, kScratchVa, 112u, 0u});
+    if (!r.has_value() || r->comp.status != Status::Ok) return r;
+    if (!hw.read_user(root_dom, scratch_ptr, Span<u8>(raw)).has_value()) return nullopt;
+    for (usize i = 0; i < 14; ++i) out.v[i] = read_u64_le(Span<u8>(raw), i * 8);
+    return r;
+  };
+  enum : usize { Sys, Flt, Tim, Line, Sw, Ent, IpiS, IpiR, Tlb, FlushFail, Yield, Idle, Busy, Miss };
+
+  // Two CPUs; index 2 is out of range, and the probe reports the count.
+  auto probe = invoke_syscall(k, hw, syscall::kKstats, {self, 2u, 0u, 0u, 0u, 0u});
+  QREQUIRE(probe.has_value() && probe->comp.status == Status::Ok);
+  QEXPECT(probe->comp.r0 == 0u && probe->comp.r1 == 2u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 2u, 2u, kScratchVa, 112u, 0u})
+              ->comp.status == Status::OutOfRange);
+
+  Cpu a{}, b{};
+  QREQUIRE(read_cpu(0, a).has_value());
+  QEXPECT(a.v[Sys] >= 1u && a.v[Ent] >= a.v[Sys]);
+  // Three TIME_NOW, one timer entry, then the second read: syscalls +4 (the read itself), entries +5.
+  for (int i = 0; i < 3; ++i) {
+    QREQUIRE(invoke_syscall(k, hw, syscall::kTimeNow)->comp.status == Status::Ok);
+  }
+  (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(read_cpu(0, b).has_value());
+  QEXPECT(b.v[Sys] - a.v[Sys] == 4u);
+  QEXPECT(b.v[Tim] - a.v[Tim] == 1u);
+  QEXPECT(b.v[Ent] - a.v[Ent] == 5u);
+  QEXPECT(b.v[Flt] == a.v[Flt] && b.v[Line] == a.v[Line]);
+  QEXPECT(b.v[Idle] >= a.v[Idle] && b.v[Busy] >= a.v[Busy]);
+  QEXPECT(b.v[FlushFail] == 0u && b.v[Yield] == 0u);
+
+  // The other CPU is untouched until it enters the kernel.
+  Cpu c0{}, c1{};
+  QREQUIRE(read_cpu(1, c0).has_value());
+  QEXPECT(c0.v[Ent] == 0u && c0.v[Sys] == 0u);
+  (void)sim_entry(k, hw, CpuId::from_index(1).value(), EntryCrossCpu{});
+  QREQUIRE(read_cpu(1, c1).has_value());
+  QEXPECT(c1.v[Ent] == 1u && c1.v[IpiR] == 1u && c1.v[Sys] == 0u);
+
+  // Starting a same-priority thread and yielding hands it the CPU: a context switch.
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {h.self_domain.raw(), pc, sp, 0u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  Cpu s0{}, s1{};
+  QREQUIRE(read_cpu(0, s0).has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {tc->comp.r0, h.root_sched.raw(), 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  (void)invoke_syscall(k, hw, syscall::kThreadYield);
+  QREQUIRE(read_cpu(0, s1).has_value());
+  QEXPECT(s1.v[Sw] - s0.v[Sw] == 1u);
+  QEXPECT(s1.v[IpiS] > s0.v[IpiS]);  // CPU 1 was kicked to run the other ready thread
 }
 
 QTEST(kstats_needs_debug_on_the_root_domain_object) {

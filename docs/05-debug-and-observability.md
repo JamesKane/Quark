@@ -38,7 +38,7 @@ This document specifies the debugging and observability surface of Quark. It app
 
 All additions are **additive to ABI v1**:
 
-1. The new syscall numbers `0x42`–`0x49` currently decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **Numbering conflict:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, so `THREAD_INFO` cannot use it. It needs another number before it is implemented; the manifest sketch below still shows the old assignment.
+1. The new syscall numbers `0x42`–`0x4A` currently decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **`THREAD_INFO` is `0x4A`, not `0x41`:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, and `0x4A` is the next free number after the block this document reserves, so every other assignment stays as written.
 2. The new `DomainPolicy.debug` byte occupies offset `0x4`, which was `reserved` and MBZ. `0` decodes to `PolicyRule::Allow`, so existing policy images keep their current meaning.
 3. The new rights bits (`DOMAIN 0x0100`, `THREAD 0x0080`) were outside the previous rights masks (`0x00FF`, `0x007F`), so no existing handle carries them. Handles minted with `DomainRights::all()` or `ThreadRights::all()` gain them automatically once the masks grow. That covers every domain's `SELF` (`lifecycle.cppm:1007`), the parent's handle from `domain_create` (`:1012`) and `thread_create` results (`:1191`).
 4. The `quark_event_record_t.reserved` field at offset `0x4` becomes `detail`. It is zero for every event that existed before.
@@ -67,7 +67,6 @@ right TRACE 0 COPY 0x0001
 right TRACE 1 READ 0x0002
 right TRACE 2 CONTROL 0x0004
 right TRACE 3 WATCH 0x0008
-syscall 0x41 THREAD_INFO
 syscall 0x42 DOMAIN_ENUM
 syscall 0x43 DEBUG_ATTACH
 syscall 0x44 DEBUG_PEEK
@@ -76,6 +75,7 @@ syscall 0x46 KSTATS
 syscall 0x47 TRACE_OPEN
 syscall 0x48 TRACE_CTL
 syscall 0x49 TRACE_READ
+syscall 0x4A THREAD_INFO
 enum DEBUG_OP 0x00 MARK
 enum DEBUG_OP 0x01 FINISH
 enum DEBUG_OP 0x02 CHECK_INVARIANTS
@@ -244,7 +244,7 @@ All counters are monotonic `u64`. Consumers compute deltas.
 
 ## 7. Discovery & Attach
 
-### 7.1 `THREAD_INFO` (`0x41`)
+### 7.1 `THREAD_INFO` (`0x4A`)
 
 ```
 THREAD_INFO(thread_h, query) -> (r0, r1, r2)
@@ -396,7 +396,7 @@ This makes software breakpoints possible under strict `W^X` without giving the d
 
 ## 9. Kernel Statistics — `KSTATS` (`0x46`)
 
-> **Implemented (partial):** the `ARENA` (`0`) and `FRAMES` (`1`) sets, with `DomainRight::Debug` (`0x0100`) and the root-object check of §3.1. The `CPU` (`2`) and `DOMAIN` (`3`) sets decode but return `UNSUPPORTED`, because the per-CPU counters, `DomainPolicy.debug` and the per-domain quota counters do not exist yet. Arena ids 24–26 (`debug_states`, `traces`, `obituaries`) are not present, so the `ARENA` index count is 24. Differences from the text below: `high_water` is the peak of `live` (occupied slots) sampled at each allocation, not of `live + unnamed`; `frames.allocated` includes draining frames; `pt_pages_used` and `pt_pages_capacity` are `0`, because page tables belong to the HAL; and a bad `set` or a misaligned or missing buffer fails in the decoder (`INVALID_OPCODE` or `INVALID_RANGE`). The census of unnamed and retired slots scans the arena, so each call costs O(capacity). Tests: `kstats_arena_and_frames_sets`, `kstats_needs_debug_on_the_root_domain_object`.
+> **Implemented (partial):** the `ARENA` (`0`), `FRAMES` (`1`) and `CPU` (`2`) sets, with `DomainRight::Debug` (`0x0100`) and the root-object check of §3.1. The `DOMAIN` (`3`) set decodes but returns `UNSUPPORTED`, because `DomainPolicy.debug` and the per-domain quota counters do not exist yet. `CPU` has one entry per configured CPU (`BootConfig.cpus`), and the index count is that number. `context_switches` counts a thread newly given the CPU; `ipis_sent` counts `hw.notify` calls made while that CPU was in the kernel; `tlb_flushes` counts the core's `hw.flush` calls (not the HAL's own flushes); `deadline_misses` is credited to the CPU whose entry noticed the miss. `idle_ns` and `busy_ns` are the time between that CPU's entries, split by whether a thread was running. `flush_failures` and `step_yields` are always `0`: nothing in the core produces those events yet. An `EntryIoFault` counts only in `entries`. The counters live in the kernel (`CpuStats`), are updated by the one CPU whose entry is running (under the big lock on SMP), and are excluded from equality and clones. Arena ids 24–26 (`debug_states`, `traces`, `obituaries`) are not present, so the `ARENA` index count is 24. Differences from the text below: `high_water` is the peak of `live` (occupied slots) sampled at each allocation, not of `live + unnamed`; `frames.allocated` includes draining frames; `pt_pages_used` and `pt_pages_capacity` are `0`, because page tables belong to the HAL; and a bad `set` or a misaligned or missing buffer fails in the decoder (`INVALID_OPCODE` or `INVALID_RANGE`). The census of unnamed and retired slots scans the arena, so each call costs O(capacity). Tests: `kstats_arena_and_frames_sets`, `kstats_cpu_set_counts_entries_by_kind`, `kstats_needs_debug_on_the_root_domain_object`.
 
 ```
 KSTATS(dom_h, set, index, buf_ptr, buf_len) -> (r0 = bytes written, r1 = index count in set, r2 = 0)
@@ -670,7 +670,7 @@ When a watched source dies, `WAITSET_WAIT` today delivers a `quark_event_record_
 | Area | Change |
 |---|---|
 | `tools/gen-abi.py` | `abi_revision`, `enum` and `event` facts; new kind, rights, syscalls and structs; regenerate the four artifacts |
-| `src/abi/` | `StateFlavor::Debug`, `FaultClass` 6–8, `PolicyRule debug`, `TraceRights`, decoders for `0x41`–`0x49`, `DEBUG_OP` 4-arg decode, `DOMAIN_INFO` selector, `TraceTag` |
+| `src/abi/` | `StateFlavor::Debug`, `FaultClass` 6–8, `PolicyRule debug`, `TraceRights`, decoders for `0x42`–`0x4A`, `DEBUG_OP` 4-arg decode, `DOMAIN_INFO` selector, `TraceTag` |
 | `src/core/records.cppm` | `DebugStateRecord`, `TraceRecord`, `DeathRecord`, `ObituaryRecord`, per-CPU `CpuStats`, per-arena `high_water`/`alloc_failures` in `Arena<T, Tag>`; `debug_states`, `traces` and `obituaries` arenas; `MappingRecord.debug_patched`; `DomainRecord.trace_observers`; death cause in `ReadyLink` |
 | `src/core/kernel/` | New `debug.cppm` partition (`THREAD_INFO`, `DOMAIN_ENUM`, `DEBUG_ATTACH`, `PEEK`/`POKE`, `KSTATS`, `DEBUG_OP`), new `trace.cppm` partition, emission points in the existing partitions |
 | `src/core/hw.cppm` | `HwDevice` additions: `debug_caps() -> DebugCaps`, `debug_load(thread, const DebugImage&)`, `debug_clear(cpu)` |

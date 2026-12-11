@@ -1778,12 +1778,12 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             // KSTATS (docs/05 §9). The kernel-global sets need a `Debug` capability whose object is
-            // the root domain; the check is on the object, never on the caller. `Cpu` and `Domain`
-            // are not implemented yet and return UNSUPPORTED.
+            // the root domain; the check is on the object, never on the caller. `Domain` is not
+            // implemented yet and returns UNSUPPORTED.
             [&](const req::KStats& r) noexcept {
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
               if (!dres) { err(dres.error()); return; }
-              if (r.set == KStatSet::Cpu || r.set == KStatSet::Domain) {
+              if (r.set == KStatSet::Domain) {
                 err(ValidationError::Unsupported); return;
               }
               if (!(dres->id == root_domain_)) { err(CapError::InsufficientRights); return; }
@@ -1831,6 +1831,26 @@ class KernelLifecycleBase : protected KernelHwBase {
                   case 22: fill(arenas_.traps); break;
                   default: fill(arenas_.parts); break;
                 }
+              } else if (r.set == KStatSet::Cpu) {
+                count = config_.cpus;
+                if (r.index >= config_.cpus) { err(ValidationError::OutOfRange); return; }
+                size = kKStatCpuSize;
+                const CpuStats& cs = cpu_stats_[r.index];
+                qstd::Span<u8> o(img.data(), size);
+                write_u64_le(o, 0x00, cs.syscalls);
+                write_u64_le(o, 0x08, cs.faults);
+                write_u64_le(o, 0x10, cs.timer_irqs);
+                write_u64_le(o, 0x18, cs.line_irqs);
+                write_u64_le(o, 0x20, cs.context_switches);
+                write_u64_le(o, 0x28, cs.entries);
+                write_u64_le(o, 0x30, cs.ipis_sent);
+                write_u64_le(o, 0x38, cs.ipis_received);
+                write_u64_le(o, 0x40, cs.tlb_flushes);
+                write_u64_le(o, 0x48, cs.flush_failures);
+                write_u64_le(o, 0x50, cs.step_yields);
+                write_u64_le(o, 0x58, cs.idle_ns);
+                write_u64_le(o, 0x60, cs.busy_ns);
+                write_u64_le(o, 0x68, cs.deadline_misses);
               } else {
                 count = 1;
                 if (r.index != 0) { err(ValidationError::OutOfRange); return; }

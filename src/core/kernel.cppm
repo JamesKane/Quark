@@ -86,6 +86,9 @@ class Kernel : protected KernelInvariantsBase {
     if (cpu.index() >= config_.cpus) {
       return ExitIdle{};
     }
+    stats_cpu_ = cpu;
+    CpuStats& stats = cpu_stats_[cpu.index()];
+    ++stats.entries;
     now_ = hw.now();
     account_running(cpu);
     replenish_budgets();
@@ -95,19 +98,30 @@ class Kernel : protected KernelInvariantsBase {
 
     qstd::visit(
         qstd::Overloaded{
-            [&](const EntrySyscall& sc) noexcept { handle_syscall(hw, cpu, sc.number, sc.args); },
+            [&](const EntrySyscall& sc) noexcept {
+              ++stats.syscalls;
+              handle_syscall(hw, cpu, sc.number, sc.args);
+            },
             [&](const EntryTimer&) noexcept {
+              ++stats.timer_irqs;
               process_expired_deadlines(hw);
               expire_lease_grace_deadlines(hw);
               advance_severing_leases(hw);
             },
-            [&](const EntryCrossCpu&) noexcept { settle_stop(cpu, entry_tid); },
+            [&](const EntryCrossCpu&) noexcept {
+              ++stats.ipis_received;
+              settle_stop(cpu, entry_tid);
+            },
             [&](const EntryFault& f) noexcept {
+              ++stats.faults;
               if (auto cur = current_[cpu.index()]) {
                 handle_thread_fault(hw, cpu, *cur, f.info);
               }
             },
-            [&](const EntryLine& l) noexcept { handle_line_entry(hw, l.line); },
+            [&](const EntryLine& l) noexcept {
+              ++stats.line_irqs;
+              handle_line_entry(hw, l.line);
+            },
             [&](const EntryIoFault&) noexcept { handle_io_fault_entry(hw, cpu); },
         },
         event);

@@ -345,7 +345,7 @@ class KernelHwBase : protected KernelIpcBase {
         for (u64 p = 0; p < npages; ++p) {
           hw.unmap(*rdom, Va{vrange.base.raw + p * gran});
         }
-        const FlushEpoch ep = hw.flush(*rdom);
+        const FlushEpoch ep = flush_counted(hw, *rdom);
         if (!latest || ep.raw > *latest) latest = ep.raw;
         refund_objects(*rdom, 1u);
       }
