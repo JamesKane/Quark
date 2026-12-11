@@ -46,9 +46,12 @@ static_assert(offsetof(AthanorUefiHandoff, fb_pa) == 40u);
 static_assert(offsetof(AthanorUefiHandoff, total_ram_bytes) == 64u);
 static_assert(offsetof(AthanorUefiHandoff, flags) == 88u);
 
+// The loader must place the whole struct inside [ram_lo, ram_hi), the RAM the kernel can read at
+// entry (the first 128 MiB); one placed elsewhere is not used. The same holds for `dtb_pa`.
 inline const AthanorUefiHandoff* try_parse_uefi_handoff(uint64_t pa, uint64_t ram_lo,
                                                         uint64_t ram_hi) noexcept {
-  if (pa < ram_lo || pa + sizeof(AthanorUefiHandoff) > ram_hi || (pa & 7ull) != 0u) {
+  // Subtract rather than add: `pa` is untrusted and may be near the top of the address space.
+  if (pa < ram_lo || pa > ram_hi || ram_hi - pa < sizeof(AthanorUefiHandoff) || (pa & 7ull) != 0u) {
     return nullptr;
   }
   const auto* h = reinterpret_cast<const AthanorUefiHandoff*>(pa);

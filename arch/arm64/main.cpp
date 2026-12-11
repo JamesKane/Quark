@@ -1158,6 +1158,7 @@ void print_qbench_banner() noexcept {
 extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
   BareMetalConsole console{};
   uint64_t dtb_pa = boot_arg;
+  [[maybe_unused]] bool from_uefi = false;
   if (const auto* uefi =
           try_parse_uefi_handoff(boot_arg, kArm64RamBase, kArm64RamBase + kWxDefaultRamBytes)) {
     console.console_write("QUARK-ARM64 UEFI HANDOFF OK dtb=");
@@ -1167,7 +1168,9 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
     console.console_write(" mmap=");
     write_dec(uefi->mmap_entries);
     console.console_write("\n");
-    dtb_pa = uefi->dtb_pa;
+    // After a handoff the firmware's word is final: no FDT means none, not a leftover in RAM.
+    from_uefi = true;
+    dtb_pa = (uefi->flags & kUefiFlagHasDtb) != 0u ? uefi->dtb_pa : 0u;
   }
   (void)dtb_pa;
   arm64_install_vectors();
@@ -1235,7 +1238,8 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
           {kM0IommuPa, kM0IommuPa + 0x0020'0000ull},
 #endif
       };
-      if (pa < kArm64RamBase || pa + 64u > kArm64RamBase + kWxDefaultRamBytes) return false;
+      const u64 ram_end = kArm64RamBase + kWxDefaultRamBytes;
+      if (pa < kArm64RamBase || pa > ram_end || ram_end - pa < 64u) return false;
       const auto* dtb = reinterpret_cast<const u8*>(pa);
       const u32 magic = (static_cast<u32>(dtb[0]) << 24u) | (static_cast<u32>(dtb[1]) << 16u) |
                         (static_cast<u32>(dtb[2]) << 8u) | static_cast<u32>(dtb[3]);
@@ -1252,9 +1256,9 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
     u32 found_tsz = 0u;
     if (try_fdt(dtb_pa, found_tsz)) {
       found_pa = dtb_pa;
-    } else if (try_fdt(kArm64RamBase, found_tsz)) {
+    } else if (!from_uefi && try_fdt(kArm64RamBase, found_tsz)) {
       found_pa = kArm64RamBase;
-    } else {
+    } else if (!from_uefi) {
       for (u64 cand = kArm64RamBase + 0x10'0000ull; cand < kArm64RamBase + kWxDefaultRamBytes;
            cand += 0x10'0000ull) {
         if (cand >= reinterpret_cast<u64>(__text_start) && cand < reinterpret_cast<u64>(__rw_end)) {

@@ -21,6 +21,7 @@ void arch_console_write(const char*) {}
 
 #include "bare_metal_runtime.hpp"
 #include "fdt_window.hpp"
+#include "uefi_handoff.hpp"
 #include "pci_ecam.hpp"
 #include "smmuv3.hpp"
 #include "vtd.hpp"
@@ -168,6 +169,20 @@ void test_k8_board_lease_and_root_image() {
   CHECK(hw2.read_user(root_dom, *UserPtr::from_raw(cfg.root_image_va), Span<u8>{bf_read, 16u})
             .has_value());
   CHECK(std::memcmp(bf_read, fake_bootfs, sizeof(fake_bootfs)) == 0);
+}
+
+// Firmware supplies the address: one near the top of the address space must not wrap past the check.
+void test_uefi_handoff_address_check() {
+  using quark::arch::try_parse_uefi_handoff;
+  CHECK(try_parse_uefi_handoff(0xFFFF'FFFF'FFFF'FFA0ull, 0x1000ull, 0x800'0000ull) == nullptr);
+  CHECK(try_parse_uefi_handoff(0x800'0000ull - 8ull, 0x1000ull, 0x800'0000ull) == nullptr);
+  quark::arch::AthanorUefiHandoff h{};
+  h.magic = quark::arch::kUefiHandoffMagic;
+  h.version = quark::arch::kUefiHandoffVersion;
+  h.size = sizeof(h);
+  const u64 pa = reinterpret_cast<u64>(&h);
+  CHECK(try_parse_uefi_handoff(pa, pa, pa + sizeof(h)) == &h);
+  CHECK(try_parse_uefi_handoff(pa, pa, pa + sizeof(h) - 1u) == nullptr);
 }
 
 void test_k4_pci_ecam_and_boot_config() {
@@ -542,6 +557,7 @@ int main() {
   test_k8_fdt_placement();
   test_k8_board_lease_and_root_image();
   test_k4_pci_ecam_and_boot_config();
+  test_uefi_handoff_address_check();
   test_k4_smmuv3_and_vtd_drivers();
   if (g_failures != 0) {
     std::fprintf(stderr, "k1_k8_boot_tests: %d failure(s)\n", g_failures);
