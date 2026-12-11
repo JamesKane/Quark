@@ -373,13 +373,14 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   // 5b. Optional K8 board hardware lease (non-overlapping platform MMIO, e.g. early UART)
   qstd::Optional<HandleId> board_manage_h{};
   qstd::Optional<HandleId> board_hold_h{};
-  if (config.board_mmio0) {
+  if (config.board_mmio0 || config.board_mmio1) {
     LeaseRecord board_lease_rec{
         .parent = qstd::nullopt,
         .owner = root_dom,
         .state = LeaseState::Held,
     };
-    board_lease_rec.mmio_ranges[0] = *config.board_mmio0;
+    if (config.board_mmio0) board_lease_rec.mmio_ranges[0] = *config.board_mmio0;
+    if (config.board_mmio1) board_lease_rec.mmio_ranges[1] = *config.board_mmio1;
     board_lease_rec.object_quota = 16u;
     board_lease_rec.grantable = LeaseRights::all();
     auto board_lease_res = k.arenas_.leases.alloc(board_lease_rec);
@@ -414,11 +415,17 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       info.pci.mmio_len[i] = r->len();
     }
   }
-  if (config.board_mmio0 && board_manage_h && board_hold_h) {
+  if ((config.board_mmio0 || config.board_mmio1) && board_manage_h && board_hold_h) {
     info.board.manage = board_manage_h->raw();
     info.board.hold = board_hold_h->raw();
-    info.board.mmio_base[0] = config.board_mmio0->base.raw;
-    info.board.mmio_len[0] = config.board_mmio0->len();
+    if (config.board_mmio0) {
+      info.board.mmio_base[0] = config.board_mmio0->base.raw;
+      info.board.mmio_len[0] = config.board_mmio0->len();
+    }
+    if (config.board_mmio1) {
+      info.board.mmio_base[1] = config.board_mmio1->base.raw;
+      info.board.mmio_len[1] = config.board_mmio1->len();
+    }
   }
   info.root_image = config.root_image_va;
   info.root_image_len = config.root_image_len;

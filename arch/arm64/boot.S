@@ -2,6 +2,7 @@
     .global _start
     .type _start, %function
 _start:
+    mov  x19, x0               // Preserve firmware/QEMU DTB pointer across boot setup
     mrs  x0, cpacr_el1
     orr  x0, x0, #(3 << 20)
     msr  cpacr_el1, x0
@@ -43,6 +44,7 @@ _start:
     str  xzr, [x1], #8
     b    1b
 2:
+    mov  x0, x19
     bl   kmain
 3:
     wfi

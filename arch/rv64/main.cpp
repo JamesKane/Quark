@@ -893,7 +893,8 @@ extern "C" [[noreturn]] void rv64_s_panic(uint64_t scause, uint64_t sepc, uint64
   arch_poweroff(2);
 }
 
-extern "C" [[noreturn]] void kmain(void) {
+extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
+  (void)dtb_pa;
   BareMetalConsole console{};
   rv64_install_vectors();
   if (!init_and_verify_kernel_wx()) {
@@ -948,6 +949,27 @@ extern "C" [[noreturn]] void kmain(void) {
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB U-mode stack below child stacks
   cfg.board_mmio0 = PhysRange::create(PhysAddr{0x1000'0000ull}, 0x1000ull);  // QEMU virt NS16550A
+  // Expose live QEMU virt FDT (passed in a1 -> dtb_pa) via board_mmio1 if present in RAM
+  if (dtb_pa >= kRv64RamBase && dtb_pa + 64u <= kRv64RamBase + kWxDefaultRamBytes) {
+    const auto* dtb = reinterpret_cast<const u8*>(dtb_pa);
+    const u32 magic = (static_cast<u32>(dtb[0]) << 24u) | (static_cast<u32>(dtb[1]) << 16u) |
+                      (static_cast<u32>(dtb[2]) << 8u) | static_cast<u32>(dtb[3]);
+    const u32 tsz = (static_cast<u32>(dtb[4]) << 24u) | (static_cast<u32>(dtb[5]) << 16u) |
+                    (static_cast<u32>(dtb[6]) << 8u) | static_cast<u32>(dtb[7]);
+    if (magic == 0xD00D'FEEDu && tsz >= 40u && tsz <= 0x20'0000u &&
+        dtb_pa + tsz <= kRv64RamBase + kWxDefaultRamBytes) {
+      const u64 aligned = (static_cast<u64>(tsz) + 4095ull) & ~4095ull;
+      u64 expose_pa = dtb_pa;
+      if ((dtb_pa & 4095ull) != 0u || dtb_pa < kM0PhysPoolPa + phys_pool_bytes()) {
+        // Copy into a dedicated page-aligned buffer above the 64 MiB user frame pool
+        constexpr u64 kM0FdtCopyPa = kRv64RamBase + 0x0540'0000ull;
+        auto* dst = reinterpret_cast<u8*>(kM0FdtCopyPa);
+        for (u32 i = 0u; i < tsz; ++i) dst[i] = dtb[i];
+        expose_pa = kM0FdtCopyPa;
+      }
+      cfg.board_mmio1 = PhysRange::create(PhysAddr{expose_pa}, aligned);
+    }
+  }
   if (bootfs_img.size() > 0u) {
     cfg.root_image_va = 0x0001'1000'0000ull;
     cfg.root_image_len = bootfs_img.size();

@@ -1137,7 +1137,8 @@ void print_qbench_banner() noexcept {
 
 }  // namespace
 
-extern "C" [[noreturn]] void kmain(void) {
+extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
+  (void)dtb_pa;
   BareMetalConsole console{};
   arm64_install_vectors();
   if (!init_and_verify_kernel_wx()) {
@@ -1191,6 +1192,53 @@ extern "C" [[noreturn]] void kmain(void) {
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB EL0 stack below child stacks
   cfg.board_mmio0 = PhysRange::create(PhysAddr{0x0900'0000ull}, 0x1000ull);  // QEMU virt PL011 UART
+  // Locate live QEMU virt FDT (passed in x0, at RAM base 0x4000_0000, or on a 1 MiB RAM boundary)
+  // and expose a page-aligned read-only copy via board_mmio1.
+  {
+    auto try_fdt = [](u64 pa, u32& out_tsz) noexcept -> bool {
+      if (pa < kArm64RamBase || pa + 64u > kArm64RamBase + kWxDefaultRamBytes) return false;
+      const auto* dtb = reinterpret_cast<const u8*>(pa);
+      const u32 magic = (static_cast<u32>(dtb[0]) << 24u) | (static_cast<u32>(dtb[1]) << 16u) |
+                        (static_cast<u32>(dtb[2]) << 8u) | static_cast<u32>(dtb[3]);
+      const u32 tsz = (static_cast<u32>(dtb[4]) << 24u) | (static_cast<u32>(dtb[5]) << 16u) |
+                      (static_cast<u32>(dtb[6]) << 8u) | static_cast<u32>(dtb[7]);
+      if (magic != 0xD00D'FEEDu || tsz < 40u || tsz > 0x20'0000u) return false;
+      if (pa + tsz > kArm64RamBase + kWxDefaultRamBytes) return false;
+      out_tsz = tsz;
+      return true;
+    };
+    u64 found_pa = 0u;
+    u32 found_tsz = 0u;
+    if (try_fdt(dtb_pa, found_tsz)) {
+      found_pa = dtb_pa;
+    } else if (try_fdt(kArm64RamBase, found_tsz)) {
+      found_pa = kArm64RamBase;
+    } else {
+      for (u64 cand = kArm64RamBase + 0x10'0000ull; cand < kArm64RamBase + kWxDefaultRamBytes;
+           cand += 0x10'0000ull) {
+        if (cand >= reinterpret_cast<u64>(__text_start) && cand < reinterpret_cast<u64>(__rw_end)) {
+          continue;
+        }
+        if (try_fdt(cand, found_tsz)) {
+          found_pa = cand;
+          break;
+        }
+      }
+    }
+    if (found_pa != 0u) {
+      const u64 aligned = (static_cast<u64>(found_tsz) + 4095ull) & ~4095ull;
+      u64 expose_pa = found_pa;
+      if ((found_pa & 4095ull) != 0u ||
+          (found_pa >= kM0ArenasPa && found_pa < kM0PhysPoolPa + phys_pool_bytes())) {
+        constexpr u64 kM0FdtCopyPa = kArm64RamBase + 0x0540'0000ull;
+        const auto* src = reinterpret_cast<const u8*>(found_pa);
+        auto* dst = reinterpret_cast<u8*>(kM0FdtCopyPa);
+        for (u32 i = 0u; i < found_tsz; ++i) dst[i] = src[i];
+        expose_pa = kM0FdtCopyPa;
+      }
+      cfg.board_mmio1 = PhysRange::create(PhysAddr{expose_pa}, aligned);
+    }
+  }
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kArm64PciMmioBase}, kArm64PciMmioSize);
   cfg.pci_wire_range = WireRange{32u, 127u};
   if (bootfs_img.size() > 0u) {

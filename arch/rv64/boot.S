@@ -5,6 +5,7 @@
 _start:
     csrr t0, mhartid
     bnez t0, .Lhart_park
+    mv   s1, a1                // Preserve firmware/QEMU DTB physical address across boot setup
 
     csrw mie, zero
     csrw mip, zero
@@ -67,6 +68,7 @@ _start:
     csrw satp, t0
     sfence.vma zero, zero
 
+    mv   a0, s1
     call kmain
 
 .Lhart_park:
