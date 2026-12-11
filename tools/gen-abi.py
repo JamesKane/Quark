@@ -155,6 +155,7 @@ SYSCALLS = [
     (0x3F, "PART_REVOKE"),
     (0x40, "LINE_ACK"),
     (0x41, "LEASE_ADD_RANGE"),
+    (0x45, "DEBUG_POKE"),
     (0x46, "KSTATS"),
     (0x47, "TRACE_OPEN"),
     (0x48, "TRACE_CTL"),

@@ -2350,6 +2350,164 @@ QTEST(kstats_arena_and_frames_sets) {
               ->comp.status != Status::Ok);
 }
 
+// ---------------------------------------------------------------------------
+// DEBUG_POKE (docs/05 §8.2)
+// ---------------------------------------------------------------------------
+namespace {
+
+// Maps `pages` pages of memory handle `mem_h` into the root region at an auto-chosen address.
+u64 poke_map(Kernel& k, SimHw& hw, const BootHandles& h, u64 mem_h, u32 pages, PageProt prot) {
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  Array<u8, 40> item{};
+  Span<u8> mi(item);
+  mi[0x04] = static_cast<u8>(prot);
+  write_u64_le(mi, 0x08, mem_h);
+  write_u32_le(mi, 0x14, pages);
+  write_u64_le(mi, 0x18, 0xFFFF'FFFF'FFFF'FFFFull);
+  if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), mi)) return 0;
+  auto r = invoke_syscall(k, hw, syscall::kRegionMap, {h.root_region.raw(), kScratchVa, 1u, 0, 0, 0});
+  if (!r || r->comp.status != Status::Ok || r->comp.r0 != 1u) return 0;
+  if (!hw.read_user(root_dom, UserPtr::from_raw(kScratchVa).value(), mi)) return 0;
+  return read_u32_le(mi, 0x00) == 0u ? read_u64_le(mi, 0x20) : 0u;
+}
+
+u64 poke_mem(Kernel& k, SimHw& hw, u32 pages) {
+  auto m = invoke_syscall(k, hw, syscall::kMemCreate,
+                          {pages, static_cast<u64>(PageProt::ReadWrite),
+                           static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  return (m && m->comp.status == Status::Ok) ? m->comp.r0 : 0u;
+}
+
+}  // namespace
+
+QTEST(debug_poke_writes_through_the_targets_mappings) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 2u);
+  QREQUIRE(mem != 0u);
+  const u64 va = poke_map(k, hw, h, mem, 2u, PageProt::ReadWrite);
+  QREQUIRE(va != 0u);
+
+  Array<u8, 12> src{};
+  for (usize i = 0; i < src.size(); ++i) src[i] = static_cast<u8>(0xA0u + i);
+  const u64 src_va = kScratchVa + 0x100u;
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(src_va).value(), src).has_value());
+
+  // Twelve bytes straddling the page boundary land in both pages.
+  auto r = invoke_syscall(k, hw, syscall::kDebugPoke, {self, va + 4090u, src_va, 12u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 12u);
+  Array<u8, 12> back{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(va + 4090u).value(), back).has_value());
+  QEXPECT(back == src);
+
+  // Running off the end of the mapping is a short count; nothing at all is OUT_OF_RANGE.
+  auto tail = invoke_syscall(k, hw, syscall::kDebugPoke, {self, va + 8192u - 4u, src_va, 12u, 0, 0});
+  QREQUIRE(tail.has_value());
+  QEXPECT(tail->comp.status == Status::Ok && tail->comp.r0 == 4u);
+  auto none = invoke_syscall(k, hw, syscall::kDebugPoke, {self, va + 8192u, src_va, 4u, 0, 0});
+  QREQUIRE(none.has_value());
+  QEXPECT(none->comp.status != Status::Ok && none->comp.r0 == 0u);
+
+  // A page that is not a kernel mapping (the test's scratch page) cannot be reached.
+  auto unmapped = invoke_syscall(k, hw, syscall::kDebugPoke, {self, kScratchVa, src_va, 4u, 0, 0});
+  QREQUIRE(unmapped.has_value());
+  QEXPECT(unmapped->comp.status != Status::Ok);
+
+  // Decoder limits: length 1..4096, nothing in the unused registers.
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va, src_va, 0u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va, src_va, 4097u, 0, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va, src_va, 4u, 1u, 0})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va, src_va, 4u, 0, 1u})->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, 0u, src_va, 4u, 0, 0})->comp.status != Status::Ok);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
+QTEST(debug_poke_needs_the_debug_right_and_an_allowing_target) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 1u);
+  const u64 va = poke_map(k, hw, h, mem, 1u, PageProt::ReadWrite);
+  QREQUIRE(mem != 0u && va != 0u);
+  const u64 src_va = kScratchVa + 0x100u;
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(src_va).value(), Array<u8, 4>{1, 2, 3, 4}).has_value());
+
+  // A handle without Debug.
+  const u16 no_debug = static_cast<u16>(DomainRights::all().bits & ~DomainRights(DomainRight::Debug).bits);
+  auto weak = dup_attenuated(k, hw, root_dom, self, no_debug);
+  QREQUIRE(weak.has_value());
+  auto denied = invoke_syscall(k, hw, syscall::kDebugPoke, {*weak, va, src_va, 4u, 0, 0});
+  QREQUIRE(denied.has_value());
+  QEXPECT(denied->comp.status == Status::NoRights);
+  // The same call with Debug works; the memory was not touched by the failed one.
+  Array<u8, 4> back{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(va).value(), back).has_value());
+  QEXPECT(back[0] == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kDebugPoke, {self, va, src_va, 4u, 0, 0})->comp.r0 == 4u);
+
+  // A target whose policy.debug is Deny refuses, even through its parent's all-rights handle.
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), pol.to_bytes()).has_value());
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  auto dd = invoke_syscall(k, hw, syscall::kDebugPoke, {dc->comp.r0, va, src_va, 4u, 0, 0});
+  QREQUIRE(dd.has_value());
+  QEXPECT(dd->comp.status == Status::PolicyDenied);
+}
+
+QTEST(debug_poke_does_not_write_through_to_a_cow_clone) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  const u64 mem = poke_mem(k, hw, 1u);
+  QREQUIRE(mem != 0u);
+  const u64 orig_va = poke_map(k, hw, h, mem, 1u, PageProt::ReadWrite);
+  QREQUIRE(orig_va != 0u);
+  const Array<u8, 4> before{9, 9, 9, 9};
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(orig_va).value(), before).has_value());
+  auto clone = invoke_syscall(k, hw, syscall::kMemCloneCow, {mem, static_cast<u64>(PageProt::ReadWrite), 0u, 0, 0, 0});
+  QREQUIRE(clone.has_value() && clone->comp.status == Status::Ok);
+  const u64 clone_va = poke_map(k, hw, h, clone->comp.r0, 1u, PageProt::ReadWrite);
+  QREQUIRE(clone_va != 0u);
+  const u64 src_va = kScratchVa + 0x100u;
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(src_va).value(), Array<u8, 4>{1, 2, 3, 4}).has_value());
+
+  // The clone shares the original's frame until written; the poke must break the share first.
+  auto r = invoke_syscall(k, hw, syscall::kDebugPoke, {self, clone_va, src_va, 4u, 0, 0});
+  QREQUIRE(r.has_value());
+  QEXPECT(r->comp.status == Status::Ok && r->comp.r0 == 4u);
+  Array<u8, 4> got{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(clone_va).value(), got).has_value());
+  QEXPECT((got == Array<u8, 4>{1, 2, 3, 4}));
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(orig_va).value(), got).has_value());
+  QEXPECT(got == before);
+  QREQUIRE(k.check_invariants().has_value());
+}
+
 QTEST(kstats_cpu_set_counts_entries_by_kind) {
   HostKernelBacking backing{};
   SimHw hw(Granule::K4);

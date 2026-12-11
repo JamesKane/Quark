@@ -659,6 +659,12 @@ QTEST(memory_and_irq_events) {
   QREQUIRE(f.sys(syscall::kRegionMap, {f.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
   QREQUIRE(f.hw.read_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(mi)).has_value());
   const u64 va = read_u64_le(Span<u8>(mi), 0x20);
+  // DEBUG_POKE records MEMORY.POKE against the target domain: here the root pokes itself.
+  const u64 self = HandleId::self_handle().raw();
+  const Array<u8, 4> patch{1, 2, 3, 4};
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa + 0x100u).value(), patch).has_value());
+  auto poke = f.sys(syscall::kDebugPoke, {self, va + 8u, kScratchVa + 0x100u, 4u, 0, 0});
+  QREQUIRE(poke.has_value() && poke->comp.status == Status::Ok && poke->comp.r0 == 4u);
   Array<u8, RangeItem::kSize> ui{};
   write_u64_le(Span<u8>(ui), 0x08, va);
   write_u32_le(Span<u8>(ui), 0x10, 1u);
@@ -672,6 +678,10 @@ QTEST(memory_and_irq_events) {
   QREQUIRE(map.size() == 1u && unmap.size() == 1u);
   QEXPECT(map[0].a0 == va && map[0].a1 == 1u && map[0].a2 == static_cast<u64>(PageProt::ReadWrite));
   QEXPECT(unmap[0].a0 == va && unmap[0].a1 == 1u);
+  auto pk = Fx::only(r, trace_event::kMemoryPoke);
+  QREQUIRE(pk.size() == 1u);
+  QEXPECT(pk[0].a0 == va + 8u && pk[0].a1 == 4u && pk[0].subject == f.object_id(self));
+  QEXPECT(pk[0].seq > map[0].seq && pk[0].seq < unmap[0].seq);
   QEXPECT(Fx::only(r, trace_event::kIrqTimer).size() == 1u);
 }
 

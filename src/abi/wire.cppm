@@ -99,6 +99,7 @@ inline constexpr u32 kTrapQuery = 0x3E;
 inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
+inline constexpr u32 kDebugPoke = 0x45;
 inline constexpr u32 kKstats = 0x46;
 inline constexpr u32 kTraceOpen = 0x47;
 inline constexpr u32 kTraceCtl = 0x48;
@@ -134,6 +135,7 @@ inline constexpr usize kKStatFramesSize = 48;
 // Tracing (docs/05 §11): record size and limits. Event numbers are `(class << 8) | n`.
 inline constexpr usize kTraceRecordSize = 48;
 inline constexpr u32 kTraceMaxRead = 64;
+inline constexpr u32 kDebugPokeMaxLen = 4096;  // DEBUG_POKE: bytes per call (docs/05 §8)
 inline constexpr u16 kTraceClassMask = 0x03FF;  // ten classes, bits 0..9
 
 /// Trace event numbers, `(class << 8) | n` (docs/05 §11.4). Pinned by `enum TRACE_EVENT` in the manifest.

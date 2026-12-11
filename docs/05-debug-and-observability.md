@@ -370,6 +370,8 @@ Requires `DomainRight::Debug`. Copies from the target's address space through it
 
 ### 8.2 `DEBUG_POKE` (`0x45`)
 
+> **Implemented** for `ReadWrite` pages. The private text patch for `ReadExec` pages is not: such a page returns `POLICY_DENIED` for now. Differences: (1) The target needs `DomainRight::Debug` on the handle and `policy.debug == Allow`; a `Deny` target returns `POLICY_DENIED`. (2) The first page decides the status. A later page that is unmapped, device-backed, or not `ReadWrite` ends the call with the bytes written so far, and nothing written is `OUT_OF_RANGE`. (3) Only pages held by a kernel mapping can be reached; a page installed straight into the hardware tables (as the host tests do for scratch memory) is `OUT_OF_RANGE`. (4) A page that is still shared copy-on-write is made private before the write, as a user write fault would, so the poke never reaches the clone or the original. This is unlike `DEBUG_PEEK`, which does not materialize pages. (5) The source buffer is copied in 256-byte chunks, so a fault in it shortens the count. Tests: the `debug_poke_*` tests in `lifecycle_fault_tests.cpp`.
+
 ```
 DEBUG_POKE(dom_h, va, src_ptr, len) -> (r0 = bytes written)
 ```
@@ -537,7 +539,7 @@ DEBUG_OP(op, a, b) -> (r0, r1, r2)
 > **Configuration.** `QUARK_TRACE_SESSIONS` (CMake cache variable, default 4, `0`–`8`) and `QUARK_TRACE_RING_RECORDS` (default 1024) set the bare-metal capacity; the default is 192 KiB of `.bss` (4 × 1024 × 48 B). With `0` sessions `TRACE_OPEN` returns `UNSUPPORTED`. The host simulator uses 4 sessions of 64 records, so the pinned model-checker state counts are unchanged.
 >
 > **Deviations from the text below.**
-> 1. `MEMORY.POKE` has no producer: `DEBUG_POKE` does not exist (§8.2). The event number is reserved.
+> 1. `MEMORY.POKE` is emitted by `DEBUG_POKE` (§8.2) when at least one byte was written, as `(va, bytes written, 0)`. It is recorded against the **target** domain, so a `SUBTREE` session on the debuggee sees it.
 > 2. `DOMAIN.KILL` and `DOMAIN.DEAD` carry the death cause of §12 (`KILL` is `(domain, cause, 0)`, `DEAD` is `(domain, cause, detail)`). `KILL` is recorded when teardown begins, from any path (syscall, fault, policy, bad handle, parent death); `DEAD` when the domain reaches `Dead`, which can be a few entries later.
 > 3. Destroying a session clears its observer bits synchronously, in the same entry that closes the last handle, so no `Draining` slot is ever visible and `TRACE_OPEN` never has to treat one as busy. The domain count is small enough for the walk to be done inline.
 > 4. `TRACE_OPEN` does not charge the object quota. Instead each session records its opener, and a domain other than the root may hold at most half the slots (`capacity / 2`, at least one); a further open returns `BUDGET_EXCEEDED`. Domains can therefore not starve one another, while the root (which is trusted) may take every free slot. Handles passed to another domain still count against the opener. Test: `a_domain_may_hold_at_most_half_of_the_session_slots`.
@@ -550,7 +552,7 @@ DEBUG_OP(op, a, b) -> (r0, r1, r2)
 > 11. §11.3 says `subject` is a thread or domain id. For events about another object it is that object's id: `SCHED.DEADLINE_MISS` the scheduling context, `IRQ.LINE` the line, `LEASE.*` the lease or stream. `IRQ.TIMER` and `IRQ.IPI` use `0`.
 > 12. Closing the last handle of a **watched** session ends the registration with the source-dead flag (`kEventFlagSourceDead`), once. A session never reports source-dead because a domain it observes died.
 >
-> **Coverage.** Every event has a test that checks its arguments, except `MEMORY.POKE` (no producer). `DOMAIN.DEAD` is checked for a killed child (`domain_kill_syscall_records_kill_then_dead`); teardown takes a few entries, so it follows `KILL` after some further calls. The `ALLOC.FAIL` test exhausts the `endpoints` arena. Mutation checks: skipping the last-handle destroy and disabling redaction each fail a test.
+> **Coverage.** Every event has a test that checks its arguments, (`MEMORY.POKE` in `memory_and_irq_events`). `DOMAIN.DEAD` is checked for a killed child (`domain_kill_syscall_records_kill_then_dead`); teardown takes a few entries, so it follows `KILL` after some further calls. The `ALLOC.FAIL` test exhausts the `endpoints` arena. Mutation checks: skipping the last-handle destroy and disabling redaction each fail a test.
 
 ### 11.1 The `TRACE` capability kind (`0x12`)
 

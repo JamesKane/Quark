@@ -1168,10 +1168,87 @@ class KernelMemBase : protected KernelStateBase {
               set_comp(bc.done());
             },
 
+            // DEBUG_POKE (docs/05 §8.2): write into another domain's memory through its mappings.
+            [&](const req::DebugPoke& r) noexcept {
+              auto res = sys_debug_poke(hw, dom, r);
+              if (!res) { err(res.error()); return; }
+              ok(*res);
+            },
+
             [&](const auto&) noexcept { handled = false; },
         },
         decoded);
     return handled;
+  }
+
+  /// The mapping that holds `page_va` in `space`'s address space, if any.
+  qstd::Optional<SlotIdx<MapRecTag>> mapping_at(SlotIdx<DomainTag> space, u64 page_va) const noexcept {
+    for (usize i = 0; i < arenas_.mappings.high_water(); ++i) {
+      auto midx = *SlotIdx<MapRecTag>::from_raw(static_cast<u32>(i));
+      const auto* mr = arenas_.mappings.get_idx(midx);
+      if (mr == nullptr) continue;
+      const auto* reg = arenas_.regions.get_idx(mr->region);
+      if (reg == nullptr || reg->owner.idx != space) continue;
+      if (page_va >= mr->va_range.base.raw && page_va < mr->va_range.end().raw) return midx;
+    }
+    return qstd::nullopt;
+  }
+
+  /// DEBUG_POKE. Needs `DomainRight::Debug` on the handle and `policy.debug == Allow` on the target.
+  /// Pages are written one at a time through the target's mappings; the first page decides the
+  /// status, and a later page that cannot be written ends the call with the bytes done so far.
+  template <HwDevice H>
+  qstd::Expected<u64, SyscallError> sys_debug_poke(H& hw, GenId<DomainTag> dom, const req::DebugPoke& r) noexcept {
+    auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+    if (!dres) return qstd::Unexpected{dres.error()};
+    const auto* target = arenas_.domains.get_idx(dres->id.idx);
+    if (target == nullptr) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    if (target->policy.debug != PolicyRule::Allow) return qstd::Unexpected{SyscallError{PolicyError::Denied}};
+    const SlotIdx<DomainTag> space = dres->id.idx;
+    const u64 gran = granule_bytes(config_.granule);
+    const u64 len = r.len;
+    if (r.va.raw() > ~u64{0} - len) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+
+    u64 done = 0;
+    qstd::Array<u8, 256> buf{};
+    while (done < len) {
+      const u64 va = r.va.raw() + done;
+      const u64 page_va = va & ~(gran - 1u);
+      const u64 in_page = gran - (va - page_va);
+      const u64 want = len - done < in_page ? len - done : in_page;
+      const bool first = done == 0;
+      auto stop = [&](SyscallError e) noexcept -> qstd::Expected<u64, SyscallError> {
+        if (first) return qstd::Unexpected{e};
+        return done;
+      };
+      auto midx = mapping_at(space, page_va);
+      if (!midx) return stop(SyscallError{ValidationError::OutOfRange});
+      const auto* mr = arenas_.mappings.get_idx(*midx);
+      if (mr == nullptr || !mr->backing.template holds<MapBackingMemory>()) {
+        return stop(SyscallError{PolicyError::Denied});  // a device window: writes can have side effects
+      }
+      if (mr->prot != PageProt::ReadWrite) {
+        return stop(SyscallError{PolicyError::Denied});  // ReadExec arrives with the private text patch
+      }
+      // A page still shared copy-on-write is made private first: the write must not reach clones.
+      (void)try_handle_cow_write_fault(hw, space, page_va);
+      u64 off = 0;
+      while (off < want) {
+        const u64 n = want - off < buf.size() ? want - off : buf.size();
+        auto sp = UserPtr::from_raw(r.src.raw() + done + off);
+        auto dp = UserPtr::from_raw(va + off);
+        if (!sp || !dp || !hw.read_user(dom.idx, *sp, qstd::Span<u8>(buf.data(), static_cast<usize>(n)))) break;
+        if (!hw.write_user(space, *dp, qstd::Span<const u8>(buf.data(), static_cast<usize>(n)))) break;
+        off += n;
+      }
+      done += off;
+      if (off < want) {
+        if (done == 0) return qstd::Unexpected{SyscallError{ValidationError::OutOfRange}};
+        break;
+      }
+    }
+    trace_emit(trace_event::kMemoryPoke, space, dres->id.object_id(), r.va.raw(), done, 0u);
+    return done;
   }
 
   // -------------------------------------------------------------------------

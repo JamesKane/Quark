@@ -45,7 +45,7 @@ A handler emulates the foreign call with `FAULT_RESOLVE(EmulateReturn)`, which w
 
 ## 2. Syscall Boundary & Batched Calls (`quark.abi`, `src/abi/`)
 
-`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 71 syscalls (`0x00`–`0x40`; `0x41` `LEASE_ADD_RANGE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_OPEN`/`TRACE_CTL`/`TRACE_READ` and `0x4A` `THREAD_INFO` are C++ extensions) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles all 71.
+`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 72 syscalls (`0x00`–`0x40`; `0x41` `LEASE_ADD_RANGE`, `0x45` `DEBUG_POKE`, `0x46` `KSTATS`, `0x47`–`0x49` `TRACE_OPEN`/`TRACE_CTL`/`TRACE_READ` and `0x4A` `THREAD_INFO` are C++ extensions) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles all 72.
 - **Capability ops (`0x00`–`0x05`):** `cap_close`*, `cap_destroy`, `cap_attenuate`, `cap_copy`*, `cap_transfer`*, `cap_info`.
 - **Domains (`0x06`–`0x09`, `0x3B`):** `domain_create`, `domain_kill`, `domain_set_policy`, `domain_info`, `domain_root_region`.
 - **Threads & Faults (`0x0A`–`0x13`, `0x3A`):** `thread_create`, `thread_start`, `thread_exit`, `thread_yield`, `thread_suspend`, `thread_read_state`, `thread_write_state`, `thread_set_tls`, `fault_bind`, `fault_resolve`, `thread_interrupt`.
@@ -70,7 +70,7 @@ Batch results:
 
 Running `python3 tools/gen-abi.py` generates four synchronized artifacts from one definition. `python3 tools/gen-abi.py --check` regenerates them in memory and fails on any difference; host builds run it as the `abi_manifest_check` CTest.
 
-1. `abi/v1.abi` — Canonical flat-fact manifest (version, status codes, kinds, rights bitmasks, 71 syscalls, and all 17 struct layouts/offsets).
+1. `abi/v1.abi` — Canonical flat-fact manifest (version, status codes, kinds, rights bitmasks, 72 syscalls, and all 17 struct layouts/offsets).
 2. `include/quark/abi.h` — C23/C++26 constants, wire structs, and `static_assert` / `_Static_assert` checks on every `sizeof`, `alignof`, and `offsetof`.
 3. `include/quark/syscall.h` — Syscall numbers and inline `quark_syscall6(...)` wrappers for AMD64, ARM64, and RV64.
 4. `src/abi/manifest.cppm` — C++26 module partition exporting `constexpr` `AbiManifest::sha256` printed at kernel boot:
