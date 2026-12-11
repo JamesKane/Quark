@@ -116,6 +116,7 @@ _start:
     .type _start64, %function
 _start64:
     xorq %r12, %r12
+    xorl %r13d, %r13d                 // not a UEFI entry
     jmp  _start64_common
     .size _start64, . - _start64
 
@@ -126,6 +127,7 @@ _start_uefi:
     cli
     cld
     movq %rdi, %r12
+    movl $1, %r13d                    // UEFI entry (kmain's second argument)
 
     // Initialize COM1 (0x3F8) 115200 8N1
     movw $0x3F9, %dx
@@ -260,6 +262,7 @@ _start64_common:
     andq $-16, %rsp
     xorq %rbp, %rbp
     movq %r12, %rdi
+    movq %r13, %rsi
     call kmain
 
 2:

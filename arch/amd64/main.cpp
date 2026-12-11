@@ -1191,7 +1191,7 @@ extern "C" [[noreturn]] void amd64_ring0_panic(
   arch_poweroff(2);
 }
 
-extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
+extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   BareMetalConsole console{};
   if (const auto* uefi = try_parse_uefi_handoff(boot_arg, 0x0010'0000ull, kWxDefaultRamBytes)) {
     console.console_write("QUARK-AMD64 UEFI HANDOFF OK acpi=");
@@ -1200,6 +1200,10 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
     write_hex64(uefi->fb_pa);
     console.console_write(" mmap=");
     write_dec(uefi->mmap_entries);
+    console.console_write("\n");
+  } else if (via_uefi != 0u) {
+    console.console_write("QUARK-AMD64 UEFI HANDOFF REJECTED (bad, or above 128 MiB) at ");
+    write_hex64(boot_arg);
     console.console_write("\n");
   }
   amd64_init_cpu_tables();
