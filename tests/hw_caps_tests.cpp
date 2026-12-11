@@ -1780,6 +1780,114 @@ QTEST(cap_attenuate_dropping_hold_updates_lease_holder_count) {
   QEXPECT(k.check_invariants().has_value());
 }
 
+// Moving a lease handle with Hold masked off drops a holder as surely as closing it does.
+namespace {
+struct HeldLeaseRig {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  Optional<Kernel> k{};
+  BootHandles h{};
+  SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  u64 mgr = 0, hold = 0;
+  const u16 no_hold = LeaseRights::all().without(LeaseRight::Manage).without(LeaseRight::Hold).bits;
+
+  bool start() {
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!booted) return false;
+    h = booted->handles;
+    k = move(booted->kernel);
+    install_scratch_pages(hw, root_dom);
+    LeaseSpecWire sw = make_child_lease_spec();
+    if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes())) return false;
+    auto lm = invoke_syscall(*k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+    if (!lm || lm->comp.status != Status::Ok) return false;
+    mgr = lm->comp.r0;
+    auto g = grant_full_holder(*k, hw, mgr);
+    if (!g) return false;
+    hold = *g;
+    return held();
+  }
+  bool held() {
+    auto q = invoke_syscall(*k, hw, syscall::kLeaseQuery, {mgr, 0u, 0, 0, 0, 0});
+    return q && q->comp.status == Status::Ok && q->comp.r0 == 2u;
+  }
+  bool put(u64 va, const MsgBlock& m) {
+    return hw.write_user(root_dom, UserPtr::from_raw(va).value(), m.to_bytes()).has_value();
+  }
+  // A higher-priority server in the same domain, blocked receiving on a new endpoint.
+  Optional<u64> server() {
+    auto ep = invoke_syscall(*k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+    auto sc = invoke_syscall(*k, hw, syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+    auto th = invoke_syscall(*k, hw, syscall::kThreadCreate,
+                             {h.self_domain.raw(), cfg.user.base.raw + 0x20000u, cfg.user.base.raw + 0x30000u,
+                              0u, 0, 0});
+    if (!ep || !sc || !th || th->comp.status != Status::Ok) return nullopt;
+    (void)invoke_syscall(*k, hw, syscall::kSchedConfigure, {sc->comp.r0, 0u, 60u, 0, 0, 0});
+    (void)invoke_syscall(*k, hw, syscall::kThreadStart, {th->comp.r0, sc->comp.r0, 0u, 0, 0, 0});
+    (void)invoke_syscall(*k, hw, syscall::kIpcRecv, {ep->comp.r0, kScratchVa + 0x800u, ~u64{0}, 0, 0, 0});
+    return ep->comp.r0;
+  }
+};
+}  // namespace
+
+QTEST(transferring_the_last_hold_right_away_ends_the_lease) {
+  HeldLeaseRig r;
+  QREQUIRE(r.start());
+  auto dc = invoke_syscall(*r.k, r.hw, syscall::kDomainCreate, {4u, 16u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  Array<u8, CopyItem::kSize> item{};
+  write_u16_le(Span<u8>(item), 0x04, r.no_hold);
+  write_u64_le(Span<u8>(item), 0x08, r.hold);
+  QREQUIRE(r.hw.write_user(r.root_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+  auto tr = invoke_syscall(*r.k, r.hw, syscall::kCapTransfer, {dc->comp.r0, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(tr.has_value() && tr->comp.r0 == 1u);
+  QEXPECT(!r.held());
+  QEXPECT(r.k->check_invariants().has_value());
+}
+
+QTEST(moving_the_last_hold_right_in_a_call_ends_the_lease) {
+  HeldLeaseRig r;
+  QREQUIRE(r.start());
+  auto ep = r.server();
+  QREQUIRE(ep.has_value());
+  MsgBlock m{};
+  m.cap_count = 1u;
+  m.flags = 1u;  // move
+  m.caps[0] = r.hold;
+  m.rights[0] = r.no_hold;
+  QREQUIRE(r.put(kScratchVa, m));
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {*ep, kScratchVa, ~u64{0}, 0, 0, 0}});
+  QEXPECT(!r.held());
+  QEXPECT(r.k->check_invariants().has_value());
+}
+
+QTEST(moving_the_last_hold_right_in_a_reply_ends_the_lease) {
+  HeldLeaseRig r;
+  QREQUIRE(r.start());
+  auto ep = r.server();
+  QREQUIRE(ep.has_value());
+  QREQUIRE(r.put(kScratchVa, MsgBlock{}));
+  (void)sim_entry(*r.k, r.hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {*ep, kScratchVa, ~u64{0}, 0, 0, 0}});
+  const auto srv = r.k->current_thread(CpuId::boot());
+  QREQUIRE(srv.has_value() && *srv != r.h.root_thread);
+  const u64 token = r.k->last_completion(*srv)->r0;
+  QREQUIRE(r.held());
+  MsgBlock m{};
+  m.cap_count = 1u;
+  m.flags = 1u;
+  m.caps[0] = r.hold;
+  m.rights[0] = r.no_hold;
+  QREQUIRE(r.put(kScratchVa + 0x800u, m));
+  auto rr = invoke_syscall(*r.k, r.hw, syscall::kIpcReplyRecv,
+                           {token, *ep, kScratchVa + 0x800u, kDeadlinePoll, 0, 0});
+  QREQUIRE(rr.has_value() && rr->comp.r1 == 1u);
+  QEXPECT(!r.held());
+  QEXPECT(r.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("hw_caps")
 
 // A read-only board window (the boot FDT) stays read-only, also through a child lease.

@@ -1054,6 +1054,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                     st = ins.error().status();
                   } else {
                     (void)cap_take(dom.idx, ci.h);
+                    note_lease_rights_lost(*src, *att);
                     new_h = ins->raw();
                   }
                 }

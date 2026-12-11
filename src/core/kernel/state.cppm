@@ -466,6 +466,20 @@ class KernelStateBase {
 
   /// Removes a handle and adjusts refcounts WITHOUT triggering destroy/close side-effects.
   /// Used for moves, reply token consumption, and rollback paths.
+  /// For a handle that moved as `after`: the rights `before` had that it lost. `Kernel::entry`
+  /// runs the lease reaction, which sits above the IPC layer and rewrites arenas.
+  void note_lease_rights_lost(const Capability& before, const Capability& after) noexcept {
+    const auto* o = before.template get_if<LeaseCap>();
+    const auto* n = after.template get_if<LeaseCap>();
+    if (o == nullptr || n == nullptr) return;
+    const LeaseRights lost = o->rights.without(n->rights);
+    if (lost == LeaseRights::empty()) return;
+    if (auto* l = arenas_.leases.named_mut(o->id)) {
+      l->rights_lost = l->rights_lost | lost;
+      lease_rights_lost_ = true;
+    }
+  }
+
   qstd::Expected<Capability, SyscallError> cap_take(
       SlotIdx<DomainTag> dom_idx, HandleId h) noexcept {
     auto* dom = arenas_.domains.get_idx_mut(dom_idx);
@@ -1400,6 +1414,7 @@ class KernelStateBase {
   qstd::Optional<u8> halted_{};
   // Set when a charge spends a budget (or a budget changes): throttle_exhausted must look.
   bool spent_check_{false};
+  bool lease_rights_lost_{false};  // some LeaseRecord::rights_lost is set
   // Per-CPU pending kick (hw.notify sent, not yet answered by an entry on that CPU).
   qstd::Array<bool, kMaxCpus> kick_{};
   u32 dying_domains_{0};

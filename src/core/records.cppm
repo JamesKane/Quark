@@ -943,6 +943,8 @@ struct LeaseRecord {
   u32 children{0};
   u32 holder_handles{0};
   u32 manager_handles{0};
+  /// Rights a handle move dropped, awaiting the lease reaction at the end of this entry.
+  LeaseRights rights_lost{};
   u32 total_handles{0};
   LeaseRights grantable{};  // ceiling on the use rights LEASE_GRANT may confer
   EndAck ack{EndAck::Manager};

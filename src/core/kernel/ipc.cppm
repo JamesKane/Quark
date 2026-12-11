@@ -299,6 +299,7 @@ class KernelIpcBase : protected KernelMemBase {
                     cd->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, mv->handle, call_idx)) {
               if (cd->live_caps > 0) --cd->live_caps;
               dec_cap_handle_ref(*committed);
+              if (auto att = cap_attenuate_bits(*committed, mv->mask)) note_lease_rights_lost(*committed, *att);
             }
           }
         }
@@ -370,6 +371,7 @@ class KernelIpcBase : protected KernelMemBase {
     auto msg_res = read_msg_block(hw, caller_dom.idx, msg_ptr);
     if (!msg_res) return qstd::Unexpected{msg_res.error()};
     MsgBlock msg = *msg_res;
+    const auto msg_rights_in = msg.rights;  // overwritten below with the granted rights
 
     auto ct_res = arenas_.threads.get(call.caller_thread);
     if (!ct_res || !(*ct_res)->out_va) {
@@ -425,7 +427,10 @@ class KernelIpcBase : protected KernelMemBase {
     }
 
     for (usize j = 0; j < kMaxMsgCaps; ++j) {
-      if (to_remove_moves[j]) (void)cap_take(caller_dom.idx, *to_remove_moves[j]);
+      if (!to_remove_moves[j]) continue;
+      if (auto taken = cap_take(caller_dom.idx, *to_remove_moves[j])) {
+        if (auto att = cap_attenuate_bits(*taken, msg_rights_in[j])) note_lease_rights_lost(*taken, *att);
+      }
     }
     // Remove reply token without triggering PeerDead wake
     (void)cap_take(caller_dom.idx, token_h);

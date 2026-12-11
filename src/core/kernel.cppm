@@ -118,6 +118,7 @@ class Kernel : protected KernelInvariantsBase {
       return ExitHalt{*halted_};
     }
 
+    if (lease_rights_lost_) react_to_lost_lease_rights(hw);
     if (unreachable_check_) reap_unreachable_waitables(hw);
     advance_dying_domains(hw);
     tc_sweep();
@@ -146,6 +147,20 @@ class Kernel : protected KernelInvariantsBase {
 
 
  private:
+  /// C++ deviation: a lease handle moved with a narrower mask counts as closing what it lost.
+  template <HwDevice H>
+  void react_to_lost_lease_rights(H& hw) noexcept {
+    lease_rights_lost_ = false;
+    for (usize i = 0; i < arenas_.leases.high_water(); ++i) {
+      const auto idx = *SlotIdx<LeaseTag>::from_raw(static_cast<u32>(i));
+      auto* l = arenas_.leases.get_idx_mut(idx);
+      if (l == nullptr || l->rights_lost == LeaseRights::empty()) continue;
+      const LeaseRights lost = l->rights_lost;
+      l->rights_lost = LeaseRights::empty();
+      if (auto lid = arenas_.leases.gen_id(idx)) on_lease_handle_closed(hw, *lid, lost);
+    }
+  }
+
   explicit Kernel(BootConfig cfg, KernelArenas&& arenas) noexcept
       : KernelInvariantsBase(cfg, qstd::move(arenas)) {}
 
