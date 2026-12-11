@@ -1703,11 +1703,21 @@ class KernelLifecycleBase : protected KernelHwBase {
                       }
                     }
                   }
+                  // Read before `exec` is overwritten.
+                  qstd::Optional<HandleId> unreported{};
+                  if (const auto* sw = blk->reason.get_if<BlockSuspending>()) unreported = sw->token;
+                  qstd::Optional<SlotIdx<DomainTag>> waiter_dom{};
                   if (auto tm = arenas_.threads.get_mut(tres->id)) {
+                    waiter_dom = (*tm)->domain.idx;
                     if (auto* act = (*tm)->lifecycle.get_if<ThreadActive>()) {
                       (*tm)->last_completion = with_replied_prior(act->exec, Completion{Status::Interrupted, 0, 0, 0});
                       act->exec = ExecBlocked{BlockStopped{}, qstd::nullopt};
                     }
+                  }
+                  // C++ deviation: the waiter never learned this token, so the suspend is undone.
+                  if (unreported && waiter_dom) {
+                    sw_unlink(tres->id.idx);
+                    drop_suspend_token(*waiter_dom, *unreported);
                   }
                 }
               } else if (const auto* inf = act0->exec.get_if<ExecInFault>()) {

@@ -2307,7 +2307,9 @@ QTEST(an_iommu_entry_no_loan_accounts_for_is_caught) {
 
 // An interrupted suspend waiter (checked against the Swift kernel): it completes INTERRUPTED;
 // the target still stops, held by the token the waiter's domain now owns.
-QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_stops) {
+// C++ deviation from Swift, which leaves the token open and the target stopped for good: the
+// waiter never learned the handle, so the interrupted suspend is undone.
+QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_leaves_no_token) {
   Booted b = smp2();
   QREQUIRE(b.k.has_value());
   map_scratch(b);
@@ -2324,14 +2326,15 @@ QTEST(an_interrupted_suspend_waiter_completes_interrupted_and_the_target_still_s
   auto ta = b.sys(syscall::kThreadSuspend, {ah, 0, 0, 0, 0, 0});
   QREQUIRE(ta.has_value() && ta->comp.status == Status::Ok);
   QEXPECT(status_of(b.sys(syscall::kThreadInterrupt, {ah, 0, 0, 0, 0, 0})) == Status::Ok);
-  QEXPECT(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}).holds<ExitIdle>());
+  QEXPECT(b.k->arenas().suspends.live_count() == 1u);  // only init's token on A
+  QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{}), b_tid));
   put(b, kScratchVa, Span<const u8>(close_item(ta->comp.r0)));
   QREQUIRE(status_of(b.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})) == Status::Ok);
   QEXPECT(runs(sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadYield, {}}), a_tid));
   QEXPECT(b.k->last_completion(a_tid)->status == Status::Interrupted);
   const auto* bx = active_of(b, b_tid);
   QREQUIRE(bx != nullptr);
-  QEXPECT(bx->stop.holds<StopStopped>() && bx->exec.holds<ExecBlocked>());
+  QEXPECT(bx->stop.holds<StopRunning>() && bx->exec.holds<ExecRunning>());
   QEXPECT(b.k->check_invariants().has_value());
 }
 
