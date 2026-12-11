@@ -18,6 +18,9 @@ import quark.core;
 #include "syscall_abi.hpp"
 #include "rv64_state_check.hpp"
 
+static_assert(quark::core::HardeningKnobs::is_hardened(),
+              "bench-no-* hardening knobs must stay off in the rv64 image");
+
 namespace {
 
 using namespace qstd;

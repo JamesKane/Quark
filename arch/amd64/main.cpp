@@ -18,6 +18,9 @@ import quark.core;
 #include "syscall_abi.hpp"
 #include "uefi_handoff.hpp"
 
+static_assert(quark::core::HardeningKnobs::is_hardened(),
+              "bench-no-* hardening knobs must stay off in the amd64 image");
+
 namespace {
 
 using namespace qstd;
