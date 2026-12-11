@@ -80,9 +80,16 @@ Running `python3 tools/gen-abi.py` generates four synchronized artifacts from on
 
 ---
 
-## 4. Benchmarking & Hardening Attribution (not yet implemented)
+## 4. Benchmarking & Hardening Attribution (partly implemented)
 
-`quark_bench` does not exist yet. There is no `src/bench/`, no `CountingHw`, and no `src/core/config.cppm`. The intended design is:
-- **`CountingHw<Inner>`** (constrained by `HwDevice Inner`) wrapping `SimHw` to count every hardware operation (`space_create`, `map`, `unmap`, `protect`, `flush`, `zero`, `copy`, `sync_instructions`, `io_invalidate`, etc.) without affecting `Kernel` state.
-- **Compile-time hardening knobs:** `-DQUARK_BENCH_NO_IOTLB_DRAIN` (skip the IOTLB invalidation wait in `dma_detach`), `-DQUARK_BENCH_NO_WX_SYNC` (skip `sync_instructions` on `ReadExec` clones), and `-DQUARK_BENCH_NO_PCI_SEVER` (skip PCI `function_control` during lease teardown). `quark.core` does not consult any of these macros today.
-- **Safety guard:** a `#error` rejecting any kernel image built with a knob defined. Today this guard exists only in the fallback `arch/common/main.cpp`, which is not compiled when an arch provides its own `main.cpp`; all three do. It must move into each `arch/*/main.cpp` (or a shared header they include) before the knobs are implemented.
+`quark_bench` (`src/bench/main.cpp`, host builds only) runs Tier 1 syscall benchmarks on the simulator and prints one JSON line per benchmark: hardware operation counts for one op plus wall-clock percentiles. Flags: `--iters`, `--warmup`, `--only`. `ctest` runs it as `quark_bench_smoke` with a few iterations. It currently has five benchmarks: `B1_null_syscall`, `B1_decode_reject`, `B2_cap_info`, `B4_mem_create_clone_wx_destroy` and `B6_signal_raise_1`.
+
+Implemented:
+- **`CountingHw<Inner>`** (`src/sim/counting_hw.cppm`, module `quark.sim.counting`), constrained by `HwDevice Inner`. It wraps `SimHw` and counts every hardware operation (`space_create`, `map`, `unmap`, `protect`, `flush`, `zero`, `copy`, `sync_instructions`, `io_invalidate`, etc.) without affecting `Kernel` state.
+- **`HardeningKnobs`** (`src/core/core.cppm`): `-DQUARK_BENCH_NO_IOTLB_DRAIN`, `-DQUARK_BENCH_NO_WX_SYNC` and `-DQUARK_BENCH_NO_PCI_SEVER` set `constexpr` flags that `quark_bench` reports (`hardened` and the `bench-no-*` labels). They are **reporting only**: `quark.core` never branches on them, so defining one does not skip the IOTLB wait in `dma_detach`, `sync_instructions` on `ReadExec` clones, or PCI `function_control` during lease teardown.
+- **Safety guard against a knob in a kernel image:** `arch/arm64/main.cpp` has `static_assert(HardeningKnobs::is_hardened())`, and the fallback `arch/common/main.cpp` has a `#error`. The fallback is not compiled when an arch provides its own `main.cpp`, and all three do.
+
+Not yet implemented:
+- The same guard in `arch/amd64/main.cpp` and `arch/rv64/main.cpp` (or a shared header they include). It must be there before any knob does more than report.
+- Knobs that change what the kernel does.
+- A `src/core/config.cppm`.
