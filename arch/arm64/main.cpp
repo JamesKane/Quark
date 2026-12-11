@@ -11,6 +11,7 @@ import quark.core;
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "fdt_window.hpp"
+#include "smp.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
 #include "smmuv3.hpp"
@@ -107,8 +108,17 @@ constexpr u64 kUserSpsrBase = 1ull << 6u;
 constexpr u64 kGicdBase = 0x0800'0000ull;
 constexpr u64 kGiccBase = 0x0801'0000ull;   // GICv2 only
 constexpr u64 kGicrBase = 0x080A'0000ull;   // GICv3 only: redistributor of CPU 0 (RD frame)
-constexpr u64 kGicrSgiBase = kGicrBase + 0x1'0000ull;  // GICv3: SGI/PPI frame of CPU 0
 constexpr u32 kPpiVtimer = 27u;
+constexpr u32 kSgiIpi = 0u;                 // K2: `Hw::notify`
+constexpr u64 kGicrStride = 0x2'0000ull;    // GICv3: one RD + SGI frame pair per CPU
+
+constinit quark::arch::SmpState g_smp{};
+
+u32 this_cpu() noexcept {
+  u64 mpidr = 0;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  return static_cast<u32>(mpidr & 0xFFu);  // QEMU virt: Aff0 is the CPU index
+}
 
 inline volatile u32* mmio32(u64 addr) noexcept { return reinterpret_cast<volatile u32*>(addr); }
 inline volatile u8* mmio8(u64 addr) noexcept { return reinterpret_cast<volatile u8*>(addr); }
@@ -125,14 +135,42 @@ u32 gic_arch_rev() noexcept {
 
 constinit bool g_gic_v3 = false;
 
+// The banked half of a GICv2: this CPU's PPI and SGI enables and its CPU interface.
+void gicv2_cpu_init() noexcept {
+  constexpr u32 kBits = (1u << kPpiVtimer) | (1u << kSgiIpi);
+  *mmio32(kGicdBase + 0x080u) &= ~kBits;             // Group 0 (non-secure virt)
+  *mmio32(kGicdBase + 0x100u) = kBits;               // Enable PPI 27 (CNTV) and the IPI
+  *mmio8(kGicdBase + 0x400u + kPpiVtimer) = 0x00u;   // Highest priority
+  *mmio8(kGicdBase + 0x400u + kSgiIpi) = 0x00u;
+  *mmio32(kGiccBase + 0x004u) = 0xFFu;               // Priority mask: allow all
+  *mmio32(kGiccBase + 0x000u) = 1u;                  // Enable CPU interface
+}
+
 void gicv2_init() noexcept {
-  *mmio32(kGicdBase + 0x000u) = 0u;                    // Disable distributor while configuring
-  *mmio32(kGicdBase + 0x080u) &= ~(1u << kPpiVtimer);  // Group 0 for PPI 27 (non-secure virt)
-  *mmio32(kGicdBase + 0x100u) = (1u << kPpiVtimer);    // Enable PPI 27 (CNTV)
-  *mmio8(kGicdBase + 0x400u + kPpiVtimer) = 0x00u;     // Highest priority
-  *mmio32(kGicdBase + 0x000u) = 1u;                    // Enable distributor (Group 0)
-  *mmio32(kGiccBase + 0x004u) = 0xFFu;                 // Priority mask: allow all
-  *mmio32(kGiccBase + 0x000u) = 1u;                    // Enable CPU interface
+  *mmio32(kGicdBase + 0x000u) = 0u;  // Disable distributor while configuring
+  gicv2_cpu_init();
+  *mmio32(kGicdBase + 0x000u) = 1u;  // Enable distributor (Group 0)
+}
+
+// This CPU's redistributor and system-register interface. False if it never settles.
+bool gicv3_cpu_init(u32 cpu) noexcept {
+  constexpr u32 kSpinLimit = 1'000'000u;
+  const u64 rd = kGicrBase + cpu * kGicrStride;
+  const u64 sgi = rd + 0x1'0000ull;
+  *mmio32(rd + 0x014u) &= ~(1u << 1u);  // GICR_WAKER.ProcessorSleep
+  for (u32 i = 0; (*mmio32(rd + 0x014u) & (1u << 2u)) != 0u; ++i) {  // ChildrenAsleep
+    if (i >= kSpinLimit) return false;
+  }
+  constexpr u32 kBits = (1u << kPpiVtimer) | (1u << kSgiIpi);
+  *mmio32(sgi + 0x080u) |= kBits;                  // GICR_IGROUPR0: Group 1
+  *mmio8(sgi + 0x400u + kPpiVtimer) = 0x00u;       // GICR_IPRIORITYR
+  *mmio8(sgi + 0x400u + kSgiIpi) = 0x00u;
+  *mmio32(sgi + 0x100u) = kBits;                   // GICR_ISENABLER0
+  for (u32 i = 0; (*mmio32(rd + 0x000u) & (1u << 3u)) != 0u; ++i) {  // GICR_CTLR.RWP
+    if (i >= kSpinLimit) return false;
+  }
+  arm64_gicv3_cpu_init();
+  return true;
 }
 
 // Returns false if a redistributor or distributor never settles.
@@ -148,20 +186,7 @@ bool gicv3_init() noexcept {
   for (u32 i = 0; (*mmio32(kGicdBase + 0x000u) & (1u << 31u)) != 0u; ++i) {
     if (i >= kSpinLimit) return false;
   }
-  // Redistributor: wake CPU 0 (clear GICR_WAKER.ProcessorSleep, wait for ChildrenAsleep = 0).
-  *mmio32(kGicrBase + 0x014u) &= ~(1u << 1u);
-  for (u32 i = 0; (*mmio32(kGicrBase + 0x014u) & (1u << 2u)) != 0u; ++i) {
-    if (i >= kSpinLimit) return false;
-  }
-  // PPI 27 (CNTV): Group 1, highest priority, enabled (SGI/PPI frame).
-  *mmio32(kGicrSgiBase + 0x080u) |= (1u << kPpiVtimer);  // GICR_IGROUPR0
-  *mmio8(kGicrSgiBase + 0x400u + kPpiVtimer) = 0x00u;    // GICR_IPRIORITYR
-  *mmio32(kGicrSgiBase + 0x100u) = (1u << kPpiVtimer);   // GICR_ISENABLER0
-  for (u32 i = 0; (*mmio32(kGicrBase + 0x000u) & (1u << 3u)) != 0u; ++i) {  // GICR_CTLR.RWP
-    if (i >= kSpinLimit) return false;
-  }
-  arm64_gicv3_cpu_init();
-  return true;
+  return gicv3_cpu_init(0u);
 }
 
 bool gic_init() noexcept {
@@ -188,6 +213,16 @@ void gic_eoi(u32 iar) noexcept {
     arm64_gicv3_eoi(iar);
   } else {
     *mmio32(kGiccBase + 0x010u) = iar;
+  }
+}
+
+void send_ipi(u32 cpu) noexcept {
+  __asm__ volatile("dsb ishst" ::: "memory");
+  if (g_gic_v3) {
+    const u64 sgi1r = 1ull << cpu;  // ICC_SGI1R_EL1: INTID 0, target list in affinity 0
+    __asm__ volatile("msr S3_0_C12_C11_5, %0\n\tisb" : : "r"(sgi1r));
+  } else {
+    *mmio32(kGicdBase + 0xF00u) = (1u << (16u + cpu)) | kSgiIpi;  // GICD_SGIR
   }
 }
 
@@ -428,7 +463,8 @@ struct Arm64Hw {
   u32 idle_timer_irqs{0};
   u32 line_irqs{0};
   u32 mark_mask{0};
-  bool timer_armed{false};
+  bool timer_armed[quark::arch::kSmpMaxCpus]{};
+  bool tls_written[kMaxThreads]{};
 
   bool has_active_lines() const noexcept {
     for (usize i = 0; i < kMaxHwObjects; ++i) {
@@ -559,7 +595,21 @@ struct Arm64Hw {
     return {};
   }
 
+  // The tables are freed below: first get every other CPU off them. One in user mode takes the
+  // IPI, restores the kernel's TTBR0 and then waits for the lock held here.
+  void evict_space(SlotIdx<DomainTag> space) noexcept {
+    const u32 want = static_cast<u32>(space.index()) + 1u;
+    for (u32 c = 0; c < g_smp.online; ++c) {
+      if (c == this_cpu() || __atomic_load_n(&g_smp.user_space[c], __ATOMIC_ACQUIRE) != want) continue;
+      g_smp.ipi_pending |= 1u << c;
+      send_ipi(c);
+      while (__atomic_load_n(&g_smp.user_space[c], __ATOMIC_ACQUIRE) == want) {
+      }
+    }
+  }
+
   FlushEpoch space_retire(SlotIdx<DomainTag> space) noexcept {
+    evict_space(space);
     if (space.index() < kMaxDomains && domain_l1[space.index()] != nullptr) {
       u64* l1 = domain_l1[space.index()];
       for (usize i = 2; i < 512; ++i) {
@@ -851,6 +901,7 @@ struct Arm64Hw {
 
   void thread_set_tls(SlotIdx<ThreadTag> thr, Optional<UserPtr> t0, Optional<UserPtr> t1) noexcept {
     if (thr.index() >= kMaxThreads) return;
+    tls_written[thr.index()] = true;  // a running thread's copy must not overwrite these
     if (t0) trap_frames[thr.index()].tpidr_el0 = t0->raw();
     if (t1) trap_frames[thr.index()].tpidrro_el0 = t1->raw();
   }
@@ -920,16 +971,20 @@ struct Arm64Hw {
   // HwDevice: Clock, timer, IPI, debug mark
   // -------------------------------------------------------------------------
   Instant now() const noexcept { return Instant{arm64_cntvct_ns()}; }
-  void set_timer(CpuId, Optional<Instant> deadline) noexcept {
+  // The core arms only the CPU it is entered on, whose timer registers these are.
+  void set_timer(CpuId cpu, Optional<Instant> deadline) noexcept {
     if (!deadline) {
       arm64_timer_disable();
-      timer_armed = false;
+      timer_armed[cpu.index()] = false;
       return;
     }
     arm64_timer_set(ns_to_cntvct_ticks(deadline->ns));
-    timer_armed = true;
+    timer_armed[cpu.index()] = true;
   }
-  void notify(CpuId) noexcept {}
+  void notify(CpuId cpu) noexcept {
+    g_smp.ipi_pending |= 1u << cpu.index();
+    send_ipi(static_cast<u32>(cpu.index()));
+  }
   void debug_mark(u64 a, u64 b) noexcept {
     arch_console_write("QMARK ");
     write_hex16(a);
@@ -943,6 +998,15 @@ struct Arm64Hw {
 static_assert(HwDevice<Arm64Hw>, "Arm64Hw must satisfy quark::core::HwDevice");
 
 constinit Arm64Hw g_hw{};
+
+// K2: a kernel stack with a guard page below it for each secondary CPU.
+constexpr usize kCpuStackBytes = 0x2'0000u;
+struct alignas(4096) CpuStack {
+  u8 guard[4096];
+  u8 stack[kCpuStackBytes];
+};
+constinit CpuStack g_cpu_stacks[quark::arch::kSmpMaxCpus - 1u]{};
+static_assert(1u + quark::arch::kSmpMaxCpus - 1u <= kWxMaxGuardPages);
 
 KernelWxLayout make_arm64_wx_layout() noexcept {
   KernelWxLayout l{};
@@ -959,6 +1023,9 @@ KernelWxLayout make_arm64_wx_layout() noexcept {
   l.rw_end = reinterpret_cast<u64>(__rw_end);
   l.guard_pages[0] = reinterpret_cast<u64>(__stack_guard);
   l.guard_page_count = 1;
+  for (const CpuStack& c : g_cpu_stacks) {
+    l.guard_pages[l.guard_page_count++] = reinterpret_cast<u64>(c.guard);
+  }
   return l;
 }
 
@@ -1106,6 +1173,8 @@ bool run_kernel_wx_probes() noexcept {
 }  // namespace
 
 extern "C" {
+uint64_t arm64_secondary_sp[quark::arch::kSmpMaxCpus];
+void arm64_secondary_entry();
 __attribute__((section(".bss.ro_after_init"))) uint64_t arm64_kernel_ttbr0;
 WxProbeTrap* arm64_wx_probe_ptr = nullptr;
 #ifdef QUARK_INIT_ELF_EMBEDDED
@@ -1162,6 +1231,253 @@ void print_qbench_banner() noexcept {
 }
 
 }  // namespace
+
+namespace {
+
+constinit Kernel* g_kernel = nullptr;
+// What a CPU runs from while in user mode: the thread's own frame may be reused meanwhile.
+alignas(16) constinit Arm64TrapFrame g_cpu_frames[quark::arch::kSmpMaxCpus]{};
+
+// Every CPU's loop. Entered, and re-entering the core, with `g_smp.lock` held.
+[[noreturn]] void arm64_run(Kernel& k, u32 cpu, Exit cur_exit) noexcept {
+  const CpuId me = *CpuId::from_index(static_cast<u16>(cpu));
+  const u32 bit = 1u << cpu;
+  BareMetalConsole console{};
+  for (;;) {
+    if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
+      const bool invariants_ok = k.check_invariants().has_value();
+      u8 rc = 1;
+#if defined(QUARK_CUSTOM_USER_BLOB) || defined(QUARK_INIT_ELF_EMBEDDED)
+      // A custom user blob or K8 ELF root task: halt code and invariants are the verdict.
+      rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
+#else
+      // The built-in smoke program: it must also have hit every mark and both timer paths.
+      if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
+          g_hw.el0_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
+        console.console_write("QUARK-ARM64 EL0 OK\n");
+        rc = boot_smoke(console);
+      } else {
+        console.console_write("QUARK-ARM64 EL0 FAIL (halt code=");
+        write_hex64(halt->code);
+        console.console_write(")\nQBENCH FAIL smoke verdict\n");
+      }
+#endif
+      console.console_write("QBENCH EXIT ");
+      write_hex16(halt->code);
+      console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
+      console.poweroff(rc);  // the lock stays held: the other CPUs print nothing more
+      for (;;) {
+      }
+    }
+    if (cur_exit.holds<ExitIdle>()) {
+      if (!g_hw.timer_armed[cpu] && !g_hw.has_active_lines()) {
+        // Only an IPI can wake this CPU; if that is true of all of them, nothing ever will.
+        g_smp.idle_wait |= bit;
+        if (g_smp.all_asleep_for_good()) {
+          boot_fail("QUARK-ARM64 EL0 FAIL (idle no timer)\n", "idle with no timer armed", 1);
+        }
+      }
+      for (;;) {
+        g_smp.lock.unlock();
+        arm64_wfi();
+        const u32 iar = gic_ack();
+        const u32 intid = iar & 0x3FFu;
+        g_smp.lock.lock();
+        if (intid == kPpiVtimer) {
+          arm64_timer_disable();
+          g_hw.timer_armed[cpu] = false;
+          ++g_hw.idle_timer_irqs;
+          gic_eoi(iar);
+          g_smp.idle_wait &= ~bit;
+          cur_exit = k.entry(g_hw, me, EntryTimer{});
+          break;
+        }
+        if (intid == kSgiIpi) {
+          g_smp.ipi_pending &= ~bit;
+          gic_eoi(iar);
+          g_smp.idle_wait &= ~bit;
+          cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+          break;
+        }
+        if (auto lidx = g_hw.find_line_by_intid(intid)) {
+          ++g_hw.line_irqs;
+          g_smp.idle_wait &= ~bit;
+          cur_exit = k.entry(g_hw, me, EntryLine{*lidx});
+          gic_eoi(iar);
+          break;
+        }
+        if (intid < 1020u) gic_eoi(iar);
+      }
+      continue;
+    }
+
+    const auto* run = cur_exit.get_if<ExitRun>();
+    if (run == nullptr) {
+      boot_fail("QUARK-ARM64 EL0 FAIL (exit)\n", "unexpected exit", 1);
+    }
+
+    const GenId<ThreadTag> tid = run->thread;
+    const SlotIdx<ThreadTag> tidx = tid.idx;
+    const auto* trec = k.arenas().threads.get_idx(tidx);
+    if (trec == nullptr) {
+      boot_fail("QUARK-ARM64 EL0 FAIL (thread)\n", "no thread record", 1);
+    }
+    const SlotIdx<DomainTag> space = trec->domain.idx;
+    auto ttbr0 = g_hw.ttbr0_for(space);
+    if (!ttbr0) {
+      boot_fail("QUARK-ARM64 EL0 FAIL (no ttbr0)\n", "no ttbr0", 1);
+    }
+    Arm64TrapFrame& shared = g_hw.trap_frames[tidx.index()];
+
+    if (g_hw.completion_pending[tidx.index()]) {
+      if (auto comp = k.last_completion(tid)) {
+        shared.x[0] = static_cast<u64>(comp->status);
+        shared.x[1] = comp->r0;
+        shared.x[2] = comp->r1;
+        shared.x[3] = comp->r2;
+      }
+      g_hw.completion_pending[tidx.index()] = false;
+    }
+
+    if (arm64_kernel_ttbr0 == 0u) {
+      boot_fail("QUARK-ARM64 EL0 FAIL (kernel ttbr0 unset)\n", "kernel ttbr0 unset", 1);
+    }
+    Arm64TrapFrame& frame = g_cpu_frames[cpu];
+    frame = shared;
+    g_hw.tls_written[tidx.index()] = false;
+    __atomic_store_n(&g_smp.user_space[cpu], static_cast<u32>(space.index()) + 1u, __ATOMIC_RELEASE);
+    g_smp.lock.unlock();
+
+    Arm64TrapResult tr{};
+    arm64_enter_el0(&frame, *ttbr0, &tr);  // returns on the kernel's TTBR0
+
+    __atomic_store_n(&g_smp.user_space[cpu], 0u, __ATOMIC_RELEASE);
+    const u32 iar = tr.kind == 1u ? gic_ack() : 0u;
+    g_smp.lock.lock();
+
+    // A thread destroyed while it ran has no frame to return to; its slot may be another's.
+    const bool alive = k.arenas().threads.get(tid).has_value();
+    if (alive) {
+      Arm64TrapFrame& dst = g_hw.trap_frames[tidx.index()];
+      if (g_hw.tls_written[tidx.index()]) {
+        frame.tpidr_el0 = dst.tpidr_el0;
+        frame.tpidrro_el0 = dst.tpidrro_el0;
+      }
+      dst = frame;
+    }
+
+    if (tr.kind == 1u) {  // EL0 IRQ
+      const u32 intid = iar & 0x3FFu;
+      if (intid == kPpiVtimer) {
+        arm64_timer_disable();
+        g_hw.timer_armed[cpu] = false;
+        ++g_hw.el0_timer_irqs;
+        gic_eoi(iar);
+        cur_exit = k.entry(g_hw, me, EntryTimer{});
+      } else if (intid == kSgiIpi) {
+        g_smp.ipi_pending &= ~bit;
+        gic_eoi(iar);
+        cur_exit = k.entry(g_hw, me, EntryCrossCpu{});
+      } else if (auto lidx = g_hw.find_line_by_intid(intid)) {
+        ++g_hw.line_irqs;
+        cur_exit = k.entry(g_hw, me, EntryLine{*lidx});
+        gic_eoi(iar);
+      } else {
+        if (intid < 1020u) gic_eoi(iar);
+      }
+      continue;
+    }
+    if (tr.kind == 2u) {  // EL0 FIQ (masked in SPSR.F; unexpected)
+      arm64_el1_panic(tr.esr, frame.elr_el1, tr.far);
+    }
+
+    Entry ev = EntryTimer{};
+    if (tr.kind == 0u) {
+      const u64 ec = (tr.esr >> 26u) & 0x3Fu;
+      if (ec == quark::arch::kArm64EcSvc64) {  // SVC from AArch64 EL0 (ELR = next insn)
+        const auto sc = quark::arch::decode_arm64_svc(tr.esr, frame.x[16]);
+        if (sc.is_syscall) {  // svc #0x510, number in x16
+          ev = EntrySyscall{
+              sc.number,
+              {frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]},
+          };
+          if (alive) g_hw.completion_pending[tidx.index()] = true;
+        } else {  // Any other SVC immediate -> ForeignTrap (code = ESR, pc = the svc)
+          ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
+                                    frame.elr_el1 - quark::arch::kArm64SvcBytes, tr.esr}};
+        }
+      } else {
+        ev = EntryFault{decode_el0_sync_fault(tr.esr, tr.far, frame.elr_el1)};
+      }
+    } else {  // kind == 3: EL0 SError (asynchronous; attributed to interrupted thread for now)
+      ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u, frame.elr_el1, tr.esr}};
+    }
+    cur_exit = k.entry(g_hw, me, ev);
+  }
+}
+
+// PSCI CPU_ON (SMC64) over HVC, as SYSTEM_OFF is called. 0 is success.
+i64 psci_cpu_on(u64 mpidr, u64 entry, u64 context) noexcept {
+  register u64 x0 __asm__("x0") = 0xC400'0003ull;
+  register u64 x1 __asm__("x1") = mpidr;
+  register u64 x2 __asm__("x2") = entry;
+  register u64 x3 __asm__("x3") = context;
+  __asm__ volatile("hvc #0"
+                   : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                   :
+                   : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+                     "x16", "x17", "memory");
+  return static_cast<i64>(x0);
+}
+
+// Starts CPUs 1.. in turn until PSCI knows no more. QEMU virt numbers them in affinity 0; a real
+// board's MPIDRs would come from its device tree or MADT.
+void start_secondaries(BareMetalConsole& console) noexcept {
+  for (u32 cpu = 1; cpu < quark::arch::kSmpMaxCpus; ++cpu) {
+    arm64_secondary_sp[cpu] =
+        reinterpret_cast<u64>(g_cpu_stacks[cpu - 1u].stack) + kCpuStackBytes;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (psci_cpu_on(cpu, reinterpret_cast<u64>(arm64_secondary_entry), cpu) != 0) break;
+    const u64 deadline = arm64_cntvct_ns() + 1'000'000'000ull;
+    while (__atomic_load_n(&g_smp.checked_in, __ATOMIC_ACQUIRE) != cpu + 1u) {
+      if (arm64_cntvct_ns() > deadline) break;
+    }
+    if (__atomic_load_n(&g_smp.checked_in, __ATOMIC_ACQUIRE) != cpu + 1u) break;
+    g_smp.online = cpu + 1u;
+  }
+  if (g_smp.online > 1u) {
+    console.console_write("QUARK-ARM64 SMP CPUS ");
+    write_dec(g_smp.online);
+    console.console_write("\n");
+  }
+}
+
+}  // namespace
+
+// `arm64_secondary_entry` (boot.S) lands here with the MMU on the boot tables.
+extern "C" [[noreturn]] void kmain_secondary(u64 cpu) {
+  arm64_switch_kernel_ttbr0_and_wxn(arm64_kernel_ttbr0);
+  arm64_install_vectors();
+  arm64_timer_disable();
+  if (g_gic_v3) {
+    if (!gicv3_cpu_init(static_cast<u32>(cpu))) {
+      boot_fail("QUARK-ARM64 GIC INIT FAIL\n", "gic init", 2);
+    }
+  } else {
+    gicv2_cpu_init();
+  }
+  __atomic_add_fetch(&g_smp.checked_in, 1u, __ATOMIC_RELEASE);
+  while (__atomic_load_n(&g_smp.ready, __ATOMIC_ACQUIRE) == 0u) {
+    __asm__ volatile("yield");
+  }
+  if (cpu >= g_smp.online) {  // checked in after the primary stopped waiting
+    for (;;) arm64_wfi();
+  }
+  g_smp.lock.lock();
+  const CpuId me = *CpuId::from_index(static_cast<u16>(cpu));
+  const Exit first = g_kernel->entry(g_hw, me, EntryCrossCpu{});
+  arm64_run(*g_kernel, static_cast<u32>(cpu), first);
+}
 
 extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
   BareMetalConsole console{};
@@ -1292,7 +1608,8 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
     cfg.root_image_len = bootfs_img.size();
   }
 #endif
-  u8 rc = 1;
+  start_secondaries(console);
+  cfg.cpus = static_cast<u16>(g_smp.online);
   if (auto booted = Kernel::boot(g_hw, cfg, arenas_backing().init()); booted) {
     Kernel k = move(booted->kernel);
 
@@ -1306,139 +1623,11 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
       boot_fail("QUARK-ARM64 EL0 FAIL (init map)\n", "init map", 1);
     }
 
-    // Real EL0 execution loop with per-thread completion_pending tracking
-    Exit cur_exit = ExitRun{booted->handles.root_thread};
-    for (;;) {
-      if (const auto* halt = cur_exit.get_if<ExitHalt>()) {
-        const bool invariants_ok = k.check_invariants().has_value();
-#if defined(QUARK_CUSTOM_USER_BLOB) || defined(QUARK_INIT_ELF_EMBEDDED)
-        // A custom user blob or K8 ELF root task: halt code and invariants are the verdict.
-        rc = (halt->code == 0 && invariants_ok) ? 0 : 1;
-#else
-        // The built-in smoke program: it must also have hit every mark and both timer paths.
-        if (halt->code == 0 && g_hw.mark_mask == 0x1Fu &&
-            g_hw.el0_timer_irqs >= 1u && g_hw.idle_timer_irqs >= 1u && invariants_ok) {
-          console.console_write("QUARK-ARM64 EL0 OK\n");
-          rc = boot_smoke(console);
-        } else {
-          console.console_write("QUARK-ARM64 EL0 FAIL (halt code=");
-          write_hex64(halt->code);
-          console.console_write(")\nQBENCH FAIL smoke verdict\n");
-        }
-#endif
-        console.console_write("QBENCH EXIT ");
-        write_hex16(halt->code);
-        console.console_write(invariants_ok ? " INVARIANTS OK\n" : " INVARIANTS FAIL\n");
-        break;
-      }
-      if (cur_exit.holds<ExitIdle>()) {
-        if (!g_hw.timer_armed && !g_hw.has_active_lines()) {
-          boot_fail("QUARK-ARM64 EL0 FAIL (idle no timer)\n", "idle with no timer armed", 1);
-        }
-        for (;;) {
-          arm64_wfi();
-          const u32 iar = gic_ack();
-          const u32 intid = iar & 0x3FFu;
-          if (intid == kPpiVtimer) {
-            arm64_timer_disable();
-            g_hw.timer_armed = false;
-            ++g_hw.idle_timer_irqs;
-            gic_eoi(iar);
-            cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-            break;
-          }
-          if (auto lidx = g_hw.find_line_by_intid(intid)) {
-            ++g_hw.line_irqs;
-            cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
-            gic_eoi(iar);
-            break;
-          }
-          if (intid < 1020u) gic_eoi(iar);
-        }
-        continue;
-      }
-
-      const auto* run = cur_exit.get_if<ExitRun>();
-      if (run == nullptr) {
-        boot_fail("QUARK-ARM64 EL0 FAIL (exit)\n", "unexpected exit", 1);
-      }
-
-      const SlotIdx<ThreadTag> tidx = run->thread.idx;
-      const auto* trec = k.arenas().threads.get_idx(tidx);
-      if (trec == nullptr) {
-        boot_fail("QUARK-ARM64 EL0 FAIL (thread)\n", "no thread record", 1);
-      }
-      auto ttbr0 = g_hw.ttbr0_for(trec->domain.idx);
-      if (!ttbr0) {
-        boot_fail("QUARK-ARM64 EL0 FAIL (no ttbr0)\n", "no ttbr0", 1);
-      }
-      Arm64TrapFrame* tf = &g_hw.trap_frames[tidx.index()];
-
-      if (g_hw.completion_pending[tidx.index()]) {
-        if (auto comp = k.last_completion(run->thread)) {
-          tf->x[0] = static_cast<u64>(comp->status);
-          tf->x[1] = comp->r0;
-          tf->x[2] = comp->r1;
-          tf->x[3] = comp->r2;
-        }
-        g_hw.completion_pending[tidx.index()] = false;
-      }
-
-      if (arm64_kernel_ttbr0 == 0u) {
-        boot_fail("QUARK-ARM64 EL0 FAIL (kernel ttbr0 unset)\n", "kernel ttbr0 unset", 1);
-      }
-      Arm64TrapResult tr{};
-      arm64_enter_el0(tf, *ttbr0, &tr);
-
-      if (tr.kind == 1u) {  // EL0 IRQ
-        const u32 iar = gic_ack();
-        const u32 intid = iar & 0x3FFu;
-        if (intid == kPpiVtimer) {
-          arm64_timer_disable();
-          g_hw.timer_armed = false;
-          ++g_hw.el0_timer_irqs;
-          gic_eoi(iar);
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryTimer{});
-        } else if (auto lidx = g_hw.find_line_by_intid(intid)) {
-          ++g_hw.line_irqs;
-          cur_exit = k.entry(g_hw, CpuId::boot(), EntryLine{*lidx});
-          gic_eoi(iar);
-        } else {
-          if (intid < 1020u) gic_eoi(iar);
-        }
-        continue;
-      }
-      if (tr.kind == 2u) {  // EL0 FIQ (masked in SPSR.F; unexpected)
-        arm64_el1_panic(tr.esr, tf->elr_el1, tr.far);
-      }
-
-      Entry ev = EntryTimer{};
-      if (tr.kind == 0u) {
-        const u64 ec = (tr.esr >> 26u) & 0x3Fu;
-        if (ec == quark::arch::kArm64EcSvc64) {  // SVC from AArch64 EL0 (ELR = next insn)
-          const auto sc = quark::arch::decode_arm64_svc(tr.esr, tf->x[16]);
-          if (sc.is_syscall) {  // svc #0x510, number in x16
-            ev = EntrySyscall{
-                sc.number,
-                {tf->x[0], tf->x[1], tf->x[2], tf->x[3], tf->x[4], tf->x[5]},
-            };
-            g_hw.completion_pending[tidx.index()] = true;
-          } else {  // Any other SVC immediate -> ForeignTrap (code = ESR, pc = the svc)
-            ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u,
-                                      tf->elr_el1 - quark::arch::kArm64SvcBytes, tr.esr}};
-          }
-        } else {
-          ev = EntryFault{decode_el0_sync_fault(tr.esr, tr.far, tf->elr_el1)};
-        }
-      } else {  // kind == 3: EL0 SError (asynchronous; attributed to interrupted thread for now)
-        ev = EntryFault{FaultInfo{FaultClass::ForeignTrap, 0u, 0u, tf->elr_el1, tr.esr}};
-      }
-      cur_exit = k.entry(g_hw, CpuId::boot(), ev);
-    }
+    g_kernel = &k;
+    __atomic_store_n(&g_smp.ready, 1u, __ATOMIC_RELEASE);
+    g_smp.lock.lock();
+    arm64_run(k, 0u, ExitRun{booted->handles.root_thread});
   } else {
     boot_fail("QUARK-ARM64 EL0 FAIL (boot)\n", "kernel boot", 1);
-  }
-  console.poweroff(rc);
-  for (;;) {
   }
 }
