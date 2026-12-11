@@ -122,6 +122,7 @@ class Kernel : protected KernelInvariantsBase {
     advance_dying_domains(hw);
     tc_sweep();
     settle_stop(cpu, entry_tid);
+    park_unbound(cpu);
     settle_suspend_waiters();
     // After the settles (Swift 339fd33): a suspend waiter they just woke may be on a spent
     // budget, and must be throttled before schedule_cpu can pick it.

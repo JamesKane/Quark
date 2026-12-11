@@ -6686,4 +6686,31 @@ QTEST(a_suspend_that_fails_after_blocking_leaves_no_token) {
   QEXPECT(b.k->check_invariants().has_value());
 }
 
+// Destroying the context of a thread running elsewhere kicks that CPU, which parks the thread
+// itself: its state is saved there, and a syscall already on its way in is still served.
+QTEST(destroying_a_remote_running_threads_context_kicks_its_cpu) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 s = b.sys(syscall::kSchedCreate, {b.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0})->comp.r0;
+  (void)b.sys(syscall::kSchedConfigure, {s, 0u, 50u, 0, 0, 0});
+  (void)start_smp(b, CpuId::boot(), s, Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const auto victim = b.k->current_thread(CpuId{1});
+  QREQUIRE(victim.has_value());
+  b.hw.kicks.clear();
+
+  QEXPECT(status_of(b.sys(syscall::kCapDestroy, {s, 0, 0, 0, 0, 0})) == Status::Ok);
+  QEXPECT(kicks(b) == std::vector<u16>{1});
+  QEXPECT(b.k->current_thread(CpuId{1}) == victim);
+  QEXPECT(b.k->check_invariants().has_value());
+
+  const Exit e = sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kSignalCreate, {}});
+  QEXPECT(e.holds<ExitIdle>());
+  const auto c = b.k->last_completion(*victim);
+  QEXPECT(c.has_value() && c->status == Status::Ok && c->r0 != 0u);
+  QEXPECT(!b.k->current_thread(CpuId{1}).has_value());
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

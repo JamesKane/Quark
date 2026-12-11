@@ -1049,6 +1049,11 @@ class KernelStateBase {
     if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>(); act && act->stop.holds<StopStopping>()) {
       return true;
     }
+    // Its scheduling context was destroyed from another CPU.
+    if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>();
+        act && act->exec.holds<ExecRunning>() && !act->sched) {
+      return true;
+    }
     // Its budget was spent by another CPU sharing it: it must enter to be throttled (Swift 339fd33).
     if (const auto* act = (*t)->lifecycle.get_if<ThreadActive>();
         act && act->exec.holds<ExecRunning>() && chain_exhausted(act->sched)) {
@@ -1312,6 +1317,22 @@ class KernelStateBase {
     }
     KernelThreadStore ts{&arenas_};
     rq_sync_k(ts, tid.idx);
+  }
+
+  /// Parks the thread `cpu` is running if its scheduling context was destroyed: only this CPU
+  /// can take it off, as its register state is here. Its completion is delivered when it runs
+  /// again.
+  void park_unbound(CpuId cpu) noexcept {
+    const auto cur = current_[cpu.index()];
+    if (!cur) return;
+    auto t = arenas_.threads.get_mut(*cur);
+    if (!t) return;
+    auto* act = (*t)->lifecycle.get_if<ThreadActive>();
+    if (act == nullptr || act->sched || !act->exec.holds<ExecRunning>()) return;
+    current_[cpu.index()].reset();
+    act->exec = ExecReady{(*t)->prio.effective()};
+    KernelThreadStore ts{&arenas_};
+    rq_sync_k(ts, cur->idx);
   }
 
   /// A yield queues the thread strictly behind its peers (`max(arrival, now) + 1`); a preemption
