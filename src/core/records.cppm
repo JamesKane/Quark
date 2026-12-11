@@ -1253,6 +1253,7 @@ static_assert(sizeof(TraceEntry) == kTraceRecordSize);
 struct TraceRecord {
   TraceScope scope{TraceScope::Subtree};
   GenId<DomainTag> scope_domain;     // SUBTREE root; the root domain for GLOBAL
+  GenId<DomainTag> opener;           // the domain that opened it (counts against its session limit)
   u16 class_mask{0};
   bool started{false};
   bool overwrite{false};             // flight-recorder mode (§11.2 SET_MODE 1)

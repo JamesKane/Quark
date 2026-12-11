@@ -900,4 +900,22 @@ QTEST(a_time_constraint_thread_that_never_ran_records_a_deadline_miss) {
   QEXPECT(miss[0].subject == miss[0].a0);  // a kernel event: GLOBAL sessions only
 }
 
+QTEST(a_domain_may_hold_at_most_half_of_the_session_slots) {
+  Fx f;
+  const u64 child = f.make_child();
+  QREQUIRE(child != 0u);
+  QREQUIRE(f.run_thread_in(child) != 0u);  // the child's thread now runs; its SELF handle can open sessions
+  const u64 self = f.self;
+  QEXPECT(f.st(syscall::kTraceOpen, {self, 0u, 1u, 0, 0, 0}) == Status::Ok);
+  QEXPECT(f.st(syscall::kTraceOpen, {self, 0u, 1u, 0, 0, 0}) == Status::Ok);
+  QEXPECT(f.st(syscall::kTraceOpen, {self, 0u, 1u, 0, 0, 0}) == Status::BudgetExceeded);  // 4 slots: 2 each
+  (void)f.sys(syscall::kThreadExit, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(f.k.current_thread(CpuId::boot()) == f.h.root_thread);
+  // The root is exempt from the limit: it can take every slot that is free.
+  u32 opened = 0;
+  while (f.open(f.self, 0u, 1u) != 0u && opened < 8u) ++opened;
+  QEXPECT(opened >= 2u && opened <= 4u);
+  QEXPECT(f.st(syscall::kTraceOpen, {f.self, 0u, 1u, 0, 0, 0}) == Status::Busy);
+}
+
 QTEST_MAIN("trace")

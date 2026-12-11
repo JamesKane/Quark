@@ -1821,8 +1821,19 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (r.scope == TraceScope::Global && !(dres->id == root_domain_)) {
                 err(CapError::InsufficientRights); return;
               }
+              // A domain other than the root may hold at most half the slots (at least one), so it
+              // cannot starve the others of sessions.
+              if (dom != root_domain_) {
+                u32 held = 0;
+                for (usize i = 0; i < arenas_.traces.high_water(); ++i) {
+                  const auto* tr = arenas_.traces.get_idx(*SlotIdx<TraceTag>::from_raw(static_cast<u32>(i)));
+                  if (tr != nullptr && tr->opener == dom) ++held;
+                }
+                const u32 limit = arenas_.traces.capacity() / 2 > 0 ? static_cast<u32>(arenas_.traces.capacity() / 2) : 1u;
+                if (held >= limit) { err(ResourceError::BudgetExceeded); return; }
+              }
               auto sid = arenas_.traces.alloc(TraceRecord{
-                  .scope = r.scope, .scope_domain = dres->id, .class_mask = r.mask});
+                  .scope = r.scope, .scope_domain = dres->id, .opener = dom, .class_mask = r.mask});
               if (!sid || sid->idx.raw() >= 8) {
                 if (sid) arenas_.traces.release(sid->idx);
                 err(StateError::Busy); return;

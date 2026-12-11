@@ -324,20 +324,22 @@ struct TracedLease {
   u64 lease_mgr{0}, holder{0}, trace_h{0};
   SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
 
-  bool setup(u16 classes) {
+  bool setup(u16 classes, bool mint = true) {
     auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
     if (!booted.has_value()) return false;
     k = move(booted->kernel);
     h = booted->handles;
     install_scratch_pages(hw, root_dom);
-    LeaseSpecWire sw = make_child_lease_spec();
-    if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value()) return false;
-    auto lm = invoke_syscall(*k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
-    if (!lm || lm->comp.status != Status::Ok) return false;
-    lease_mgr = lm->comp.r0;
-    auto hold = grant_full_holder(*k, hw, lease_mgr);
-    if (!hold) return false;
-    holder = *hold;
+    if (mint) {
+      LeaseSpecWire sw = make_child_lease_spec();
+      if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value()) return false;
+      auto lm = invoke_syscall(*k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+      if (!lm || lm->comp.status != Status::Ok) return false;
+      lease_mgr = lm->comp.r0;
+      auto hold = grant_full_holder(*k, hw, lease_mgr);
+      if (!hold) return false;
+      holder = *hold;
+    }
     auto tr = invoke_syscall(*k, hw, syscall::kTraceOpen, {h.self_domain.raw(), 1u, classes, 0, 0, 0});
     if (!tr || tr->comp.status != Status::Ok) return false;
     trace_h = tr->comp.r0;
@@ -413,6 +415,83 @@ QTEST(trace_records_quarantine_once_when_an_io_sync_fails) {
   usize quarantines = 0;
   for (const u16 e : t.drain()) quarantines += e == trace_event::kLeaseQuarantine ? 1u : 0u;
   QEXPECT(quarantines == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Tracing: a lease that outlives its owner reports to GLOBAL sessions only, even when the
+// owner's slot now holds another domain
+// ---------------------------------------------------------------------------
+QTEST(trace_lease_events_after_the_owner_is_reaped_do_not_reach_the_slots_new_domain) {
+  TracedLease t;
+  QREQUIRE(t.setup(1u << 7, false));  // a GLOBAL session over LEASE events; no lease of the root's
+  Kernel& k = *t.k;
+  auto dc = invoke_syscall(k, t.hw, syscall::kDomainCreate, {8u, 32u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child_h = dc->comp.r0;
+  const auto child_idx = SlotIdx<DomainTag>::from_raw(1u).value();
+  // Move the boot lease's hold handle into the child, so the child owns what it mints.
+  Array<u8, CopyItem::kSize> tr{};
+  write_u16_le(Span<u8>(tr), 0x04, LeaseRights::all().bits);
+  write_u64_le(Span<u8>(tr), 0x08, t.h.lease_hold.raw());
+  QREQUIRE(t.hw.write_user(t.root_dom, UserPtr::from_raw(kScratchVa).value(), tr).has_value());
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kCapTransfer, {child_h, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  QREQUIRE(t.hw.read_user(t.root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(tr)).has_value());
+  const u64 child_hold = read_u64_le(Span<u8>(tr), 0x10);
+  // A priority-70 thread in the child runs at once.
+  auto sc = invoke_syscall(k, t.hw, syscall::kSchedCreate, {t.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kSchedConfigure, {sc->comp.r0, 0u, 70u, 0, 0, 0})->comp.status == Status::Ok);
+  const u64 pc = t.cfg.user.base.raw + 0x20000u, sp = t.cfg.user.base.raw + 0x30000u;
+  auto th = invoke_syscall(k, t.hw, syscall::kThreadCreate, {child_h, pc, sp, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kThreadStart, {th->comp.r0, sc->comp.r0, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(k.current_thread(CpuId::boot()) != Optional<GenId<ThreadTag>>{t.h.root_thread});
+  install_scratch_pages(t.hw, child_idx);
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(t.hw.write_user(child_idx, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, t.hw, syscall::kLeaseMint, {child_hold, kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  // The child streams memory to a device; a pending IO sync will stall the sever of its lease.
+  auto holder = grant_full_holder(k, t.hw, lm->comp.r0);
+  QREQUIRE(holder.has_value());
+  auto sm = invoke_syscall(k, t.hw, syscall::kHwMint, {*holder, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(k, t.hw, syscall::kMemCreate,
+                            {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kDmaAttach,
+                          {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+  t.hw.pending_io_sync = true;
+  t.hw.now_ns = 1000u;
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kLeaseEnd, {lm->comp.r0, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  (void)sim_entry(k, t.hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0, 0, 0, 0, 0, 0}});
+  QREQUIRE(k.current_thread(CpuId::boot()) == Optional<GenId<ThreadTag>>{t.h.root_thread});
+  (void)invoke_syscall(k, t.hw, syscall::kDomainKill, {child_h, 0, 0, 0, 0, 0});  // may already be dying: its last thread exited
+  for (int i = 0; i < 32; ++i) (void)invoke_syscall(k, t.hw, syscall::kTimeNow, {0, 0, 0, 0, 0, 0});
+  QREQUIRE(!k.arenas().domains.get_idx(child_idx));  // reaped, with the lease still ending
+  {  // the pending IO sync keeps the sever stalled although its owner is gone
+    const auto* l0 = k.arenas().leases.get_idx(*SlotIdx<LeaseTag>::from_raw(0u));
+    QREQUIRE(l0 != nullptr && l0->state == LeaseState::Severing);
+  }
+  (void)t.drain();  // what was recorded so far
+  // A new domain takes the slot; a SUBTREE session watches it.
+  auto dc2 = invoke_syscall(k, t.hw, syscall::kDomainCreate, {8u, 32u, 0u, 0, 0, 0});
+  QREQUIRE(dc2.has_value() && dc2->comp.status == Status::Ok);
+  QREQUIRE(k.arenas().domains.get_idx(child_idx) != nullptr);
+  auto sub = invoke_syscall(k, t.hw, syscall::kTraceOpen, {dc2->comp.r0, 0u, 1u << 7, 0, 0, 0});
+  QREQUIRE(sub.has_value() && sub->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kTraceCtl, {sub->comp.r0, 0u, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  t.hw.pending_io_sync = false;  // the sync completes: the sever finishes
+  t.hw.now_ns = 20'000u;
+  (void)sim_entry(k, t.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
+  usize global_phases = 0;
+  for (const u16 e : t.drain()) global_phases += e == trace_event::kLeasePhase ? 1u : 0u;
+  QEXPECT(global_phases >= 1u);  // the GLOBAL session saw the lease finish
+  auto rd = invoke_syscall(k, t.hw, syscall::kTraceRead, {sub->comp.r0, kScratchVa2, 8u, 0, 0, 0});
+  QREQUIRE(rd.has_value() && rd->comp.status == Status::Ok);
+  QEXPECT(rd->comp.r0 == 0u);  // the unrelated domain in the reused slot saw nothing
 }
 
 // ---------------------------------------------------------------------------
