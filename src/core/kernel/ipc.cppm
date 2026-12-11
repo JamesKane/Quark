@@ -486,6 +486,17 @@ class KernelIpcBase : protected KernelMemBase {
     ws->ready_tail = reg_idx;
   }
 
+  /// Puts a just-dequeued event back where it was, so its place in the order is kept.
+  void ws_requeue_front(SlotIdx<WaitSetTag> ws_idx, SlotIdx<RegTag> reg_idx, ReadyLink link) noexcept {
+    auto* r = arenas_.regs.get_idx_mut(reg_idx);
+    auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
+    if (r == nullptr || ws == nullptr) return;
+    link.next = ws->ready_head;
+    r->ready = link;
+    ws->ready_head = reg_idx;
+    if (!ws->ready_tail) ws->ready_tail = reg_idx;
+  }
+
   qstd::Optional<ReadyLink> ws_dequeue_ready(
       SlotIdx<WaitSetTag> ws_idx, SlotIdx<RegTag>& out_reg) noexcept {
     auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
@@ -584,7 +595,7 @@ class KernelIpcBase : protected KernelMemBase {
       // C++ deviation: an event that cannot be written stays queued, and those already written
       // are still cleaned up and reported.
       if (!dst_ptr || !hw.write_user(dom_idx, *dst_ptr, ev.to_bytes())) {
-        ws_enqueue_ready(ws_idx, reg_idx, rl->bits, rl->source_dead, rl->since);
+        ws_requeue_front(ws_idx, reg_idx, *rl);
         faulted = true;
         break;
       }

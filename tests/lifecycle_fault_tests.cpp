@@ -1905,9 +1905,16 @@ QTEST(waitset_wait_keeps_events_it_could_not_write) {
                             {ws->comp.r0, unmapped - EventRecord::kSize, 2u, kDeadlinePoll, 0, 0});
   QREQUIRE(one.has_value());
   QEXPECT(one->comp.status == Status::Ok && one->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> rec{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(unmapped - EventRecord::kSize).value(), rec).has_value());
+  QEXPECT(read_u64_le(Span<u8>(rec), 0x08) == 100u);  // oldest first
+  QEXPECT(read_u64_le(Span<u8>(rec), 0x10) == 1u);
   auto rest = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, kMsgVa2, 2u, kDeadlinePoll, 0, 0});
   QREQUIRE(rest.has_value());
   QEXPECT(rest->comp.status == Status::Ok && rest->comp.r0 == 1u);
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kMsgVa2).value(), rec).has_value());
+  QEXPECT(read_u64_le(Span<u8>(rec), 0x08) == 101u);
+  QEXPECT(read_u64_le(Span<u8>(rec), 0x10) == 1u);
 }
 
 QTEST_MAIN("lifecycle_fault")
