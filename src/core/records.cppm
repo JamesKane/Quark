@@ -197,6 +197,11 @@ enum class DeathCause : u8 {
   BadHandleKill = 7,
 };
 
+/// True for the causes that keep the fatal fault.
+constexpr bool death_has_fault(DeathCause c) noexcept {
+  return c == DeathCause::UnhandledFault || c == DeathCause::FaultHandlerDead;
+}
+
 /// The record of a death. Observability only: like the counters, two records that differ only
 /// here compare equal, so the model checker does not tell histories apart by their causes.
 struct DeathRecord {

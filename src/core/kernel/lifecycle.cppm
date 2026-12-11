@@ -436,7 +436,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             // cause, the rest were killed.
             const auto toid = arenas_.threads.gen_id(*t);
             DeathRecord td = d0->death;
-            if (!(toid && td.fault_thread == toid->object_id() && td.cause == DeathCause::UnhandledFault)) {
+            if (!(toid && td.fault_thread == toid->object_id() && death_has_fault(td.cause))) {
               td = make_death(DeathCause::Killed);
             }
             kill_and_reap_thread(hw, *t, td);
@@ -1319,7 +1319,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                 auto view = domain_death_view(*obj);
                 if (!view) { err(CapError::Revoked); return; }
                 const DeathRecord& dr = view->death;
-                const bool fatal_fault = dr.cause == DeathCause::UnhandledFault || dr.cause == DeathCause::FaultHandlerDead;
+                const bool fatal_fault = death_has_fault(dr.cause);
                 if (r.selector == 1u) {
                   ok(static_cast<u64>(view->phase), static_cast<u64>(dr.cause), dr.detail);
                 } else if (r.selector == 2u) {
@@ -1993,7 +1993,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                 if (arenas_.threads.get(h->id)) { ok(0u, 0u, 0u); return; }
                 const ObituaryRecord* o = obituary_find(h->id.object_id(), true);
                 if (o == nullptr) { err(CapError::Revoked); return; }
-                const bool fault_death = o->death.cause == DeathCause::UnhandledFault;
+                const bool fault_death = death_has_fault(o->death.cause);
                 ok(static_cast<u64>(o->death.cause), o->death.detail, fault_death ? o->death.fault.pc : 0u);
                 return;
               }

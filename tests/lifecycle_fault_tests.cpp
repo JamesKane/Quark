@@ -624,6 +624,10 @@ constexpr u64 kPhaseDying = 1u, kPhaseDead = 2u;
 QTEST(death_cause_exit_reports_the_exit_code) {
   PolicyChild c{};
   QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+  // An Alive domain reports phase 0 and no cause (asked as the running child, through SELF).
+  auto alive = invoke_syscall(*c.k, c.hw, syscall::kDomainInfo, {HandleId::self_handle().raw(), 1u, 0, 0, 0, 0});
+  QEXPECT(alive.has_value() && alive->comp.status == Status::Ok && alive->comp.r0 == 0u &&
+          alive->comp.r1 == 0u && alive->comp.r2 == 0u);
   c.child_syscall(syscall::kThreadExit, {42u, 0, 0, 0, 0, 0});
   // Through the live record while the domain is still being torn down...
   Death d = domain_death(c, 1u);
@@ -639,6 +643,46 @@ QTEST(death_cause_exit_reports_the_exit_code) {
   QEXPECT(f.st == Status::Ok && f.r0 == 0u && f.r1 == 0u && f.r2 == 0u);  // no fault
   QEXPECT(domain_death(c, 4u).st != Status::Ok);                            // bad selector
   QREQUIRE(c.k->check_invariants().has_value());
+}
+
+QTEST(death_cause_fault_handler_dead_keeps_the_fault) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  install_scratch_pages(hw, SlotIdx<DomainTag>::from_raw(0).value());
+  auto ep = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(ep.has_value() && dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 dom_h = dc->comp.r0;
+  auto sc = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {dom_h, pc, cfg.user.base.raw + 0x30000u, 0u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {dom_h, ep->comp.r0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {ct->comp.r0, *sc, 0u, 0, 0, 0})->comp.status == Status::Ok);
+  const FaultInfo finfo{FaultClass::MemoryAccess, 1u, 0x5000u, pc, 0x21u};
+  (void)sim_entry(k, hw, CpuId::boot(), EntryFault{finfo});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+  // The handler's endpoint dies while the fault is still queued: nobody can ever resolve it.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kCapDestroy, {ep->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  for (int i = 0; i < 64; ++i) (void)invoke_syscall(k, hw, syscall::kTimeNow);
+  auto di = [&](u64 sel) { return invoke_syscall(k, hw, syscall::kDomainInfo, {dom_h, sel, 0, 0, 0, 0}); };
+  auto d = di(1u);
+  QREQUIRE(d.has_value() && d->comp.status == Status::Ok);
+  QEXPECT(d->comp.r0 == kPhaseDead && d->comp.r1 == 4u && d->comp.r2 == static_cast<u64>(FaultClass::MemoryAccess));
+  auto f = di(2u);
+  QREQUIRE(f.has_value() && f->comp.status == Status::Ok);
+  QEXPECT((f->comp.r0 >> 32u) == static_cast<u64>(FaultClass::MemoryAccess) && f->comp.r1 == 0x5000u && f->comp.r2 == pc);
+  // The thread that raised the fault keeps it too (not KILLED).
+  auto t = invoke_syscall(k, hw, syscall::kThreadInfo, {ct->comp.r0, 4u, 0, 0, 0, 0});
+  QREQUIRE(t.has_value() && t->comp.status == Status::Ok);
+  QEXPECT(t->comp.r0 == 4u && t->comp.r1 == static_cast<u64>(FaultClass::MemoryAccess) && t->comp.r2 == pc);
+  QREQUIRE(k.check_invariants().has_value());
 }
 
 QTEST(death_cause_policy_kill_names_the_rule) {
