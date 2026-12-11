@@ -2,6 +2,7 @@
 #include "qtest.hpp"
 
 #include <cstdio>
+#include <vector>
 
 import quark.std;
 import quark.abi;
@@ -207,6 +208,211 @@ QTEST(lease_lifecycle_and_queries) {
               ->comp.status == Status::LeaseEnding);
   auto q_done = invoke_syscall(k, hw, syscall::kLeaseQuery, {child_lease, 0u, 0, 0, 0, 0});
   QEXPECT(q_done->comp.r0 == 6u && q_done->comp.r1 == 0u && q_done->comp.r2 == 0u);  // Ended
+}
+
+// ---------------------------------------------------------------------------
+// Tracing: LEASE.PHASE records every transition of the lease state machine, in order
+// ---------------------------------------------------------------------------
+QTEST(trace_records_each_lease_phase_in_a_contiguous_chain) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+
+  auto tr = invoke_syscall(k, hw, syscall::kTraceOpen, {h.self_domain.raw(), 1u, 1u << 7, 0, 0, 0});
+  QREQUIRE(tr.has_value() && tr->comp.status == Status::Ok);
+  const u64 trace_h = tr->comp.r0;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTraceCtl, {trace_h, 0u, 0u, 0, 0, 0})->comp.status == Status::Ok);
+
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  const u64 lease_h = lm->comp.r0;
+  auto hold = grant_full_holder(k, hw, lease_h);  // Minted -> Held
+  QREQUIRE(hold.has_value());
+  hw.now_ns = 1000u;
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseEnd, {lease_h, 5000u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kLeaseRelease, {*hold, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  hw.now_ns = 10'000u;
+  (void)sim_entry(k, hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTraceCtl, {trace_h, 1u, 0u, 0, 0, 0})->comp.status == Status::Ok);
+
+  auto rd = invoke_syscall(k, hw, syscall::kTraceRead, {trace_h, kScratchVa2, 16u, 0, 0, 0});
+  QREQUIRE(rd.has_value() && rd->comp.status == Status::Ok && rd->comp.r0 >= 3u);
+  Array<u8, 16 * kTraceRecordSize> raw{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kScratchVa2).value(),
+                        Span<u8>(raw.data(), rd->comp.r0 * kTraceRecordSize)).has_value());
+  u64 prev_to = 0;
+  u64 lease_id = 0;
+  usize phases = 0;
+  for (u64 i = 0; i < rd->comp.r0; ++i) {
+    const Span<u8> rec(raw.data() + i * kTraceRecordSize, kTraceRecordSize);
+    QEXPECT(read_u32_le(rec, 0x08) == static_cast<u32>(i));
+    QEXPECT(static_cast<u16>(rec[0x0C] | (rec[0x0D] << 8)) == trace_event::kLeasePhase);
+    const u64 from = read_u64_le(rec, 0x20), to = read_u64_le(rec, 0x28);
+    if (phases == 0) {
+      lease_id = read_u64_le(rec, 0x18);
+      QEXPECT(from == static_cast<u64>(LeaseState::Minted) && to == static_cast<u64>(LeaseState::Held));
+    } else {
+      QEXPECT(from == prev_to);  // each transition starts where the last one ended
+      QEXPECT(read_u64_le(rec, 0x18) == lease_id && read_u64_le(rec, 0x10) == lease_id);
+    }
+    prev_to = to;
+    ++phases;
+  }
+  QEXPECT(prev_to == static_cast<u64>(LeaseState::Ended));
+  QEXPECT(phases >= 3u);
+}
+
+// ---------------------------------------------------------------------------
+// Tracing: IRQ.LINE is recorded when a line fires, not when it fires again while pending
+// ---------------------------------------------------------------------------
+QTEST(trace_records_a_line_interrupt_once_until_it_is_acked) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  LeaseSpecWire sw = make_child_lease_spec();
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value());
+  auto lm = invoke_syscall(k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+  QREQUIRE(lm.has_value() && lm->comp.status == Status::Ok);
+  auto hold = grant_full_holder(k, hw, lm->comp.r0);
+  QREQUIRE(hold.has_value());
+  auto wire = invoke_syscall(k, hw, syscall::kHwMint, {*hold, 2u, 20u, 1u, 0, 0});
+  QREQUIRE(wire.has_value() && wire->comp.status == Status::Ok);
+  auto tr = invoke_syscall(k, hw, syscall::kTraceOpen, {h.self_domain.raw(), 1u, 1u << 4, 0, 0, 0});
+  QREQUIRE(tr.has_value() && tr->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kTraceCtl, {tr->comp.r0, 0u, 0u, 0, 0, 0})->comp.status == Status::Ok);
+
+  const auto line1 = *SlotIdx<LineTag>::from_raw(0u);  // the only line minted
+  const u64 line_oid = k.arenas().lines.gen_id(line1)->object_id();
+  (void)sim_entry(k, hw, CpuId::boot(), EntryLine{line1});
+  (void)sim_entry(k, hw, CpuId::boot(), EntryLine{line1});  // already pending: not a new event
+  QREQUIRE(k.check_invariants().has_value());
+  auto rd = invoke_syscall(k, hw, syscall::kTraceRead, {tr->comp.r0, kScratchVa2, 8u, 0, 0, 0});
+  QREQUIRE(rd.has_value() && rd->comp.status == Status::Ok);
+  QEXPECT(rd->comp.r0 == 1u);
+  Array<u8, kTraceRecordSize> rec{};
+  QREQUIRE(hw.read_user(root_dom, UserPtr::from_raw(kScratchVa2).value(), Span<u8>(rec)).has_value());
+  QEXPECT(static_cast<u16>(rec[0x0C] | (rec[0x0D] << 8)) == trace_event::kIrqLine);
+  QEXPECT(read_u64_le(Span<u8>(rec), 0x10) == line_oid && read_u64_le(Span<u8>(rec), 0x18) == line_oid);
+}
+
+// ---------------------------------------------------------------------------
+// Tracing: a sever that stalls on a failed TLB flush, and a stream quarantined by a failed IO sync
+// ---------------------------------------------------------------------------
+namespace {
+struct TracedLease {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  Optional<Kernel> k{};
+  BootHandles h{};
+  u64 lease_mgr{0}, holder{0}, trace_h{0};
+  SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+
+  bool setup(u16 classes) {
+    auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+    if (!booted.has_value()) return false;
+    k = move(booted->kernel);
+    h = booted->handles;
+    install_scratch_pages(hw, root_dom);
+    LeaseSpecWire sw = make_child_lease_spec();
+    if (!hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), sw.to_bytes()).has_value()) return false;
+    auto lm = invoke_syscall(*k, hw, syscall::kLeaseMint, {h.lease_hold.raw(), kScratchVa, 0, 0, 0, 0});
+    if (!lm || lm->comp.status != Status::Ok) return false;
+    lease_mgr = lm->comp.r0;
+    auto hold = grant_full_holder(*k, hw, lease_mgr);
+    if (!hold) return false;
+    holder = *hold;
+    auto tr = invoke_syscall(*k, hw, syscall::kTraceOpen, {h.self_domain.raw(), 1u, classes, 0, 0, 0});
+    if (!tr || tr->comp.status != Status::Ok) return false;
+    trace_h = tr->comp.r0;
+    auto st = invoke_syscall(*k, hw, syscall::kTraceCtl, {trace_h, 0u, 0u, 0, 0, 0});
+    return st && st->comp.status == Status::Ok;
+  }
+  // Drains the session; returns the events (low 16 bits of each record's event field).
+  std::vector<u16> drain(std::vector<u64>* a0s = nullptr) {
+    std::vector<u16> out;
+    auto rd = invoke_syscall(*k, hw, syscall::kTraceRead, {trace_h, kScratchVa2, 32u, 0, 0, 0});
+    if (!rd || rd->comp.status != Status::Ok) return out;
+    Array<u8, 32 * kTraceRecordSize> raw{};
+    (void)hw.read_user(root_dom, UserPtr::from_raw(kScratchVa2).value(),
+                       Span<u8>(raw.data(), rd->comp.r0 * kTraceRecordSize));
+    for (u64 i = 0; i < rd->comp.r0; ++i) {
+      const Span<u8> rec(raw.data() + i * kTraceRecordSize, kTraceRecordSize);
+      out.push_back(static_cast<u16>(rec[0x0C] | (rec[0x0D] << 8)));
+      if (a0s) a0s->push_back(read_u64_le(rec, 0x18));
+    }
+    return out;
+  }
+};
+}  // namespace
+
+QTEST(trace_records_flush_failed_when_a_sever_stalls_on_the_tlb) {
+  TracedLease t;
+  QREQUIRE(t.setup(1u << 7));
+  Kernel& k = *t.k;
+  // A mapped window makes the sever flush the TLB.
+  auto wm = invoke_syscall(k, t.hw, syscall::kHwMint, {t.holder, 0u, 0x1000'0000ull, 0x4000ull, 0, 0});
+  QREQUIRE(wm.has_value() && wm->comp.status == Status::Ok);
+  MapItem mi{};
+  mi.prot = static_cast<u8>(PageProt::ReadWrite);
+  mi.backing = wm->comp.r0;
+  mi.pages = 2u;
+  mi.va_page = 0xFFFF'FFFF'FFFF'FFFFull;
+  QREQUIRE(t.hw.write_user(t.root_dom, UserPtr::from_raw(kScratchVa).value(), mi.to_bytes()).has_value());
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kRegionMap, {t.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})
+               ->comp.r0 == 1u);
+  t.hw.fail_flushes = true;
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kLeaseEnd, {t.lease_mgr, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  (void)sim_entry(k, t.hw, CpuId::boot(), EntryTimer{});
+  t.hw.fail_flushes = false;
+  QREQUIRE(k.check_invariants().has_value());
+  const auto lease_oid = k.arenas().leases.gen_id(*SlotIdx<LeaseTag>::from_raw(1u));
+  std::vector<u64> a0;
+  const auto ev = t.drain(&a0);
+  usize failed = 0;
+  for (usize i = 0; i < ev.size(); ++i) {
+    if (ev[i] == trace_event::kLeaseFlushFailed) { ++failed; QEXPECT(lease_oid && a0[i] == lease_oid->object_id()); }
+  }
+  QEXPECT(failed == 1u);
+}
+
+QTEST(trace_records_quarantine_once_when_an_io_sync_fails) {
+  TracedLease t;
+  QREQUIRE(t.setup(1u << 7));
+  Kernel& k = *t.k;
+  auto sm = invoke_syscall(k, t.hw, syscall::kHwMint, {t.holder, 3u, 0x0104u, 0, 0, 0});
+  QREQUIRE(sm.has_value() && sm->comp.status == Status::Ok);
+  auto mem = invoke_syscall(k, t.hw, syscall::kMemCreate,
+                            {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kDmaAttach,
+                          {sm->comp.r0, mem->comp.r0, 0u, 0x10u, 1u, static_cast<u64>(DeviceAccess::ReadOnly)})
+               ->comp.status == Status::Ok);
+  t.hw.fail_io_sync = true;
+  QREQUIRE(close_handle(k, t.hw, sm->comp.r0));
+  QREQUIRE(close_handle(k, t.hw, mem->comp.r0));
+  QREQUIRE(invoke_syscall(k, t.hw, syscall::kLeaseEnd, {t.lease_mgr, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  (void)sim_entry(k, t.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(k.check_invariants().has_value());
+  usize quarantines = 0;
+  for (const u16 e : t.drain()) quarantines += e == trace_event::kLeaseQuarantine ? 1u : 0u;
+  QEXPECT(quarantines == 1u);
 }
 
 // ---------------------------------------------------------------------------

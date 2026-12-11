@@ -62,7 +62,12 @@ struct Fx {
     f.h = booted->handles;
     return move(booted->kernel);
   }
-  Fx() : k(boot_kernel(*this)) {
+  static BootConfig config_with(u32 cpus) {
+    BootConfig c{};
+    c.cpus = cpus;
+    return c;
+  }
+  explicit Fx(u32 cpus = 1) : cfg(config_with(cpus)), k(boot_kernel(*this)) {
     (void)hw.map(root_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite,
                  CoherenceClass::Cached);
     (void)hw.map(root_dom, Va{kMsgVa2}, PhysFrame{PhysAddr{0xF000'1000ull}}, PageProt::ReadWrite,
@@ -483,7 +488,8 @@ QTEST(waitset_gets_readable_at_the_watermark_and_overflow_on_first_drop) {
   QEXPECT((bits & wire_event::kTraceOverflow) != 0u);
   auto ov2 = poll();
   QEXPECT(ov2.has_value() && ov2->comp.status != Status::Ok);
-  // The session's death is not announced by a dead source: it outlives what it observes.
+  // A session outlives the domains it observes; only closing the session itself reports
+  // source-dead (see the next test).
   (void)f.read(t, 64);
 }
 
@@ -680,12 +686,218 @@ QTEST(alloc_fail_reports_the_arena_that_ran_out) {
   QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
   auto r = f.read(t, 8);
   auto fails = Fx::only(r, trace_event::kAllocFail);
-  // The failure may be the object quota (no arena involved) or the arena; when an arena ran out
-  // the event names it and the domain.
-  if (!fails.empty()) {
-    QEXPECT(fails[0].a0 == 9u);  // KSTATS arena id of `endpoints`
-    QEXPECT(fails[0].a1 == f.object_id(f.self));
+  // The root's quota is unlimited, so the failure is an arena that ran out: the record names it.
+  QREQUIRE(!fails.empty());
+  QEXPECT(fails[0].a1 == f.object_id(f.self));
+  QEXPECT(fails[0].a0 == 9u || fails[0].a0 == 7u || fails[0].a0 == 8u);  // endpoints, or the cap table behind a handle
+  QEXPECT(fails[0].subject == f.object_id(f.h.init_thread.raw()));
+}
+
+// ---------------------------------------------------------------------------
+// A watched session that is closed
+// ---------------------------------------------------------------------------
+QTEST(closing_a_watched_session_reports_source_dead_and_a_reused_slot_stays_silent) {
+  Fx f;
+  const u64 t = f.session(kMarkClass);
+  QREQUIRE(t != 0u);
+  auto ws = f.sys(syscall::kWaitSetCreate);
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  WatchItem wi{};
+  wi.source = t;
+  wi.key = 0x4242;
+  wi.mask = wire_event::kReadable | wire_event::kTraceOverflow;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), wi.to_bytes()).has_value());
+  QREQUIRE(f.sys(syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  CloseItem item{};
+  item.h = t;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+  QREQUIRE(f.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  // The registration reports the source gone, once.
+  auto w = f.sys(syscall::kWaitSetWait, {ws->comp.r0, kMsgVa2, 4u, 0u, 0, 0});
+  QREQUIRE(w.has_value() && w->comp.status == Status::Ok && w->comp.r0 == 1u);
+  Array<u8, EventRecord::kSize> raw{};
+  QREQUIRE(f.hw.read_user(f.root_dom, UserPtr::from_raw(kMsgVa2).value(), raw).has_value());
+  const auto ev = EventRecord::from_bytes(raw);
+  QEXPECT(ev.key == 0x4242u && (ev.flags & 0x0001u) != 0u);  // kEventFlagSourceDead
+  // The slot is reused by a new session; its records never reach the old registration.
+  const u64 t2 = f.session(kMarkClass);
+  QREQUIRE(t2 != 0u);
+  f.mark(1);
+  f.mark(2);
+  auto again = f.sys(syscall::kWaitSetWait, {ws->comp.r0, kMsgVa2, 4u, 0u, 0, 0});
+  QEXPECT(again.has_value() && again->comp.status != Status::Ok);
+  QEXPECT(f.read(t2, 8).n == 2u);
+}
+
+// ---------------------------------------------------------------------------
+// Fault resolution, escalation and copy-on-write
+// ---------------------------------------------------------------------------
+QTEST(a_domain_level_handler_sees_escalate_then_resolve_codes) {
+  Fx f;
+  const u64 t = f.session(1u << 2);
+  QREQUIRE(t != 0u);
+  const u64 child = f.make_child();
+  auto ep = f.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(child != 0u && ep.has_value() && ep->comp.status == Status::Ok);
+  QREQUIRE(f.st(syscall::kFaultBind, {child, ep->comp.r0, 0, 0, 0, 0}) == Status::Ok);
+  const u64 oid = f.run_thread_in(child);
+  QREQUIRE(oid != 0u);
+  const u64 pc = f.cfg.user.base.raw + 0x20000u;
+  // Fault 1: resumed (wire disposition 0). Fault 2: terminated (wire disposition 3).
+  for (const u64 disposition : {0u, 3u}) {
+    (void)sim_entry(f.k, f.hw, CpuId::boot(),
+                    EntryFault{FaultInfo{FaultClass::MemoryAccess, 1u, 0x1000'0000ull, pc, 0}});
+    QREQUIRE(f.k.current_thread(CpuId::boot()) == f.h.root_thread);
+    auto rx = f.sys(syscall::kIpcRecv, {ep->comp.r0, kMsgVa2, 0u, 0, 0, 0});
+    QREQUIRE(rx.has_value());
+    const auto tok = f.k.last_completion(f.h.root_thread);
+    QREQUIRE(tok.has_value() && tok->status == Status::Ok);
+    QREQUIRE(f.st(syscall::kFaultResolve, {tok->r0, disposition, 0, 0, 0, 0}) == Status::Ok);
+    if (disposition == 0u) {
+      QREQUIRE(f.k.current_thread(CpuId::boot()) != f.h.root_thread);  // the child runs again
+    }
   }
+  QREQUIRE(f.k.current_thread(CpuId::boot()) == f.h.root_thread);  // terminated: root runs
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 64);
+  auto esc = Fx::only(r, trace_event::kFaultEscalate);
+  auto res = Fx::only(r, trace_event::kFaultResolve);
+  QREQUIRE(esc.size() == 2u && res.size() == 2u);
+  QEXPECT(esc[0].subject == oid && esc[0].a0 == 0u && esc[0].a1 == 1u && esc[0].a2 == 0u);
+  QEXPECT(res[0].a0 == 0u && res[1].a0 == 3u);  // resume, terminate
+  QEXPECT(Fx::only(r, trace_event::kFaultRaise).size() == 2u);
+}
+
+QTEST(a_write_to_a_cow_page_records_resolve_and_cow_break) {
+  Fx f;
+  const u64 t = f.session((1u << 2) | (1u << 6));
+  QREQUIRE(t != 0u);
+  auto mem = f.sys(syscall::kMemCreate, {1u, static_cast<u64>(PageProt::ReadWrite),
+                                         static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(mem.has_value() && mem->comp.status == Status::Ok);
+  Array<u8, MapItem::kSize> mi{};
+  mi[0x04] = static_cast<u8>(PageProt::ReadWrite);
+  write_u64_le(Span<u8>(mi), 0x08, mem->comp.r0);
+  write_u32_le(Span<u8>(mi), 0x14, 1u);
+  write_u64_le(Span<u8>(mi), 0x18, 0xFFFF'FFFF'FFFF'FFFFull);
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), mi).has_value());
+  QREQUIRE(f.sys(syscall::kRegionMap, {f.h.root_region.raw(), kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  QREQUIRE(f.hw.read_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(mi)).has_value());
+  const u64 va = read_u64_le(Span<u8>(mi), 0x20);
+  QREQUIRE(f.sys(syscall::kMemCloneCow, {mem->comp.r0, 0xFFu, 0, 0, 0, 0})->comp.status == Status::Ok);
+  const u64 pc = f.cfg.user.base.raw + 0x20004u;
+  (void)sim_entry(f.k, f.hw, CpuId::boot(),
+                  EntryFault{FaultInfo{FaultClass::MemoryAccess, 2u, va + 8u, pc, 0}});
+  QREQUIRE(f.k.current_thread(CpuId::boot()) == f.h.root_thread);  // absorbed
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 64);
+  auto res = Fx::only(r, trace_event::kFaultResolve);
+  auto cow = Fx::only(r, trace_event::kMemoryCowBreak);
+  QREQUIRE(res.size() == 1u && cow.size() == 1u);
+  QEXPECT(res[0].a0 == 4u);  // broken in place by the kernel
+  QEXPECT(cow[0].a0 == va);  // the page, not the faulting address
+  QEXPECT(cow[0].seq < res[0].seq);
+  QEXPECT(Fx::only(r, trace_event::kFaultRaise)[0].a1 == va + 8u);
+}
+
+QTEST(a_call_that_times_out_while_the_server_holds_it_is_abandoned) {
+  Fx f;
+  const u64 t = f.session(1u << 3);
+  QREQUIRE(t != 0u);
+  auto ep = f.sys(syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  const u64 root_oid = f.object_id(f.h.init_thread.raw());
+  auto sc = f.make_sched(60u);
+  QREQUIRE(sc.has_value());
+  const u64 pc = f.cfg.user.base.raw + 0x20000u, sp = f.cfg.user.base.raw + 0x30000u;
+  auto th = f.sys(syscall::kThreadCreate, {f.self, pc, sp, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  QREQUIRE(f.st(syscall::kThreadStart, {th->comp.r0, *sc, 0u, 0, 0, 0}) == Status::Ok);
+  (void)f.sys(syscall::kIpcRecv, {ep->comp.r0, kMsgVa2, ~u64{0}, 0, 0, 0});  // server blocks; root runs
+  MsgBlock req{};
+  req.data_len = 1u;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), req.to_bytes()).has_value());
+  const u64 deadline = f.hw.now_ns + 50'000u;
+  (void)sim_entry(f.k, f.hw, CpuId::boot(),
+                  EntrySyscall{syscall::kIpcCall, {ep->comp.r0, kScratchVa, deadline, 0, 0, 0}});
+  QREQUIRE(f.k.current_thread(CpuId::boot()) != f.h.root_thread);  // the server received it
+  f.hw.now_ns = deadline;
+  (void)sim_entry(f.k, f.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(f.k.check_invariants().has_value());
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 16);
+  auto ab = Fx::only(r, trace_event::kIpcAbandon);
+  QREQUIRE(ab.size() == 1u);
+  QEXPECT(ab[0].subject == root_oid);  // the caller
+  QEXPECT(ab[0].a0 == Fx::only(r, trace_event::kIpcCall)[0].a0);  // on the endpoint it called
+}
+
+QTEST(starting_a_thread_while_another_cpu_idles_records_the_ipi) {
+  Fx f(2);
+  const u64 t = f.session(1u << 4);
+  QREQUIRE(t != 0u);
+  auto sc = f.make_sched(60u);
+  QREQUIRE(sc.has_value());
+  const u64 pc = f.cfg.user.base.raw + 0x20000u, sp = f.cfg.user.base.raw + 0x30000u;
+  auto th = f.sys(syscall::kThreadCreate, {f.self, pc, sp, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  QREQUIRE(f.st(syscall::kThreadStart, {th->comp.r0, *sc, 0u, 0, 0, 0}) == Status::Ok);
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 16);
+  auto ipi = Fx::only(r, trace_event::kIrqIpi);
+  QREQUIRE(!ipi.empty());
+  QEXPECT(ipi[0].a0 == 1u);        // the other CPU was kicked
+  QEXPECT(ipi[0].cpu == 0u);       // by the CPU that was in the kernel
+  QEXPECT(ipi[0].subject == 0u);   // a kernel-only event: only GLOBAL sessions see it
+}
+
+QTEST(a_spent_budget_records_a_throttle_naming_thread_and_sched) {
+  Fx f;
+  const u64 t = f.session(1u << 1);
+  QREQUIRE(t != 0u);
+  const u64 t0 = f.hw.now_ns;
+  auto sc = f.sys(syscall::kSchedCreate, {f.h.root_sched.raw(), 300u, 1000u, 0u, 0, 0});
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QREQUIRE(f.st(syscall::kSchedConfigure, {sc->comp.r0, 0u, 50u, 0, 0, 0}) == Status::Ok);
+  const u64 pc = f.cfg.user.base.raw + 0x20000u, sp = f.cfg.user.base.raw + 0x30000u;
+  auto th = f.sys(syscall::kThreadCreate, {f.self, pc, sp, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  const u64 worker = f.object_id(th->comp.r0);
+  QREQUIRE(f.st(syscall::kThreadStart, {th->comp.r0, sc->comp.r0, 0u, 0, 0, 0}) == Status::Ok);
+  f.hw.now_ns = t0 + 300u;  // the worker has run its whole budget
+  (void)sim_entry(f.k, f.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(f.k.check_invariants().has_value());
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 32);
+  auto thr = Fx::only(r, trace_event::kSchedThrottle);
+  QREQUIRE(thr.size() == 1u);
+  QEXPECT(thr[0].subject == worker && thr[0].a0 == f.object_id(sc->comp.r0));
+}
+
+QTEST(a_time_constraint_thread_that_never_ran_records_a_deadline_miss) {
+  Fx f(2);
+  const u64 t = f.session(1u << 1);
+  QREQUIRE(t != 0u);
+  const u64 t0 = f.hw.now_ns;
+  auto sc = f.sys(syscall::kSchedCreate, {f.h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QREQUIRE(f.st(syscall::kSchedConfigure, {sc->comp.r0, 2u, 200u, 400u, 2000u, 0}) == Status::Ok);
+  const u64 pc = f.cfg.user.base.raw + 0x20000u, sp = f.cfg.user.base.raw + 0x30000u;
+  auto th = f.sys(syscall::kThreadCreate, {f.self, pc, sp, 0u, 0, 0});
+  QREQUIRE(th.has_value() && th->comp.status == Status::Ok);
+  // Pinned to CPU 1, which never enters the kernel: the thread waits, ready, past its deadline.
+  QREQUIRE(f.st(syscall::kThreadStart, {th->comp.r0, sc->comp.r0, 2u, 0, 0, 0}) == Status::Ok);
+  f.hw.now_ns = t0 + 500u;
+  (void)sim_entry(f.k, f.hw, CpuId::boot(), EntryTimer{});
+  QREQUIRE(f.k.check_invariants().has_value());
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  auto r = f.read(t, 32);
+  auto miss = Fx::only(r, trace_event::kSchedDeadlineMiss);
+  QREQUIRE(miss.size() == 1u);
+  QEXPECT(miss[0].a0 == f.object_id(sc->comp.r0));
+  QEXPECT(miss[0].a1 == t0 + 400u);       // the deadline that passed
+  QEXPECT(miss[0].a2 == t0 + 500u);       // when it was noticed
+  QEXPECT(miss[0].subject == miss[0].a0);  // a kernel event: GLOBAL sessions only
 }
 
 QTEST_MAIN("trace")

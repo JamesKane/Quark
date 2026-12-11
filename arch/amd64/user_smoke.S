@@ -84,6 +84,67 @@ amd64_user_smoke_start:
     cmpq %r12, %rdi
     jb   .Lfail_step1
 
+    // Tracing (0x47-0x49): a GLOBAL session over class SYSCALL records, in order, START's EXIT,
+    // TimeNow's ENTER (number 0x38) and EXIT, and STOP's ENTER. The ring is the kernel's .bss.
+    movq 352(%rsp), %rax
+    movq 0x28(%rax), %rdi             // self_domain
+    movl $0x51000047, %eax
+    movl $1, %esi                     // GLOBAL
+    movl $1, %edx                     // class mask: SYSCALL
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    movq %rdi, 432(%rsp)              // trace handle
+    movl $0x51000048, %eax
+    movq 432(%rsp), %rdi
+    xorl %esi, %esi                   // START
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    movl $0x51000038, %eax            // TimeNow
+    xorl %edi, %edi
+    xorl %esi, %esi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    movl $0x51000048, %eax
+    movq 432(%rsp), %rdi
+    movl $1, %esi                     // STOP
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    movl $0x51000049, %eax
+    movq 432(%rsp), %rdi
+    movq %rsp, %rsi                   // buffer: the MsgBlock area (not yet in use)
+    movl $8, %edx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    syscall
+    testq %rax, %rax
+    jnz  .Lfail_step1
+    cmpq $4, %rdi
+    jne  .Lfail_step1
+    cmpw $0, 60(%rsp)                 // record 1: event (SYSCALL.ENTER = 0)
+    jne  .Lfail_step1
+    cmpq $0x38, 72(%rsp)              // record 1: arg0 = syscall number
+    jne  .Lfail_step1
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page=0x50)
     movl $0x51000018, %eax
     movl $1, %edi

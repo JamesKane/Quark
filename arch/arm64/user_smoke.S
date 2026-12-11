@@ -82,6 +82,62 @@ arm64_user_smoke_start:
     cmp  x1, x22
     b.lo .Lfail
 
+    // Tracing (0x47-0x49): a GLOBAL session over class SYSCALL records, in order, START's EXIT,
+    // TimeNow's ENTER (number 0x38) and EXIT, and STOP's ENTER. The ring is the kernel's .bss.
+    ldr  x0, [x19, #0x28]     // self_domain
+    mov  x16, #0x47
+    mov  x1, #1               // GLOBAL
+    mov  x2, #1               // class mask: SYSCALL
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    str  x1, [sp, #352]       // trace handle
+    mov  x16, #0x48
+    ldr  x0, [sp, #352]
+    mov  x1, #0               // START
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    mov  x16, #0x38           // TimeNow
+    mov  x0, #0
+    mov  x1, #0
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    mov  x16, #0x48
+    ldr  x0, [sp, #352]
+    mov  x1, #1               // STOP
+    mov  x2, #0
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    mov  x16, #0x49
+    ldr  x0, [sp, #352]
+    mov  x1, sp               // buffer: the MsgBlock area (not yet in use)
+    mov  x2, #8
+    mov  x3, #0
+    mov  x4, #0
+    mov  x5, #0
+    svc  #0x510
+    cbnz x0, .Lfail
+    cmp  x1, #4
+    b.ne .Lfail
+    ldrh w9, [sp, #60]        // record 1: event (SYSCALL.ENTER = 0)
+    cbnz w9, .Lfail
+    ldr  x9, [sp, #72]        // record 1: arg0 = syscall number
+    cmp  x9, #0x38
+    b.ne .Lfail
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
     mov  x16, #0x18
     mov  x0, #1

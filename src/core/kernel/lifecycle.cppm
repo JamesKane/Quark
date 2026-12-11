@@ -771,7 +771,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (info.fault_class == FaultClass::MemoryAccess && (info.access & 2u) != 0u) {
       if (const auto* t = arenas_.threads.get_idx(tid.idx); t != nullptr && arenas_.threads.names(tid)) {
         if (try_handle_cow_write_fault(hw, t->domain.idx, info.address)) {
-          trace_emit_thread(trace_event::kFaultResolve, tid, 3u);  // 3: copy-on-write broken in place
+          trace_emit_thread(trace_event::kFaultResolve, tid, 4u);  // 4: copy-on-write broken in place
           return;
         }
       }
@@ -1809,7 +1809,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               trace_emit_thread(trace_event::kFaultResolve, tid,
                                 r.disposition.holds<FaultResume>() ? 0u
                                 : r.disposition.holds<FaultEmulateReturn>() ? 1u
-                                : r.disposition.holds<FaultTryNext>() ? 2u : 4u);
+                                : r.disposition.holds<FaultTryNext>() ? 2u : 3u);
               apply_fault_disposition(hw, fres->id, r.disposition);
             },
 

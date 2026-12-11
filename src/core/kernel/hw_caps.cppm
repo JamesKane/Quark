@@ -498,7 +498,10 @@ class KernelHwBase : protected KernelIpcBase {
       l->step = SeverStep::HardwareStalled;
       l->stall_at = at;
       if (at == StallPoint::TlbFlush) {
-        trace_emit(trace_event::kLeaseFlushFailed, l->owner.idx, 0u, arenas_.leases.gen_id(idx) ? arenas_.leases.gen_id(idx)->object_id() : 0u);
+        const auto lid = arenas_.leases.gen_id(idx);
+        trace_emit(trace_event::kLeaseFlushFailed,
+                   arenas_.domains.names(l->owner) ? qstd::Optional<SlotIdx<DomainTag>>{l->owner.idx} : qstd::nullopt,
+                   lid ? lid->object_id() : 0u, lid ? lid->object_id() : 0u);
       }
     }
     if (auto lid = arenas_.leases.gen_id(idx)) {

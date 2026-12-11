@@ -165,6 +165,10 @@ SYSCALLS = [
 # Pinned enumerations: (enum name, [(value, member), ...]). Emitted as `enum` facts, so the hash
 # covers them. `TRACE_EVENT` values are `(class << 8) | n` (docs/05 §11.4).
 ENUMS = [
+    ("EVENT_BIT", [
+        (0x01, "READABLE"), (0x02, "PEER_DEAD"), (0x04, "LEASE_QUIESCING"), (0x08, "LEASE_CLEAR"),
+        (0x10, "LINE"), (0x20, "REVOKED"), (0x40, "STREAM_FAULT"), (0x80, "TRACE_OVERFLOW"),
+    ]),
     ("TRACE_EVENT", [
         (0x0000, "SYSCALL_ENTER"), (0x0001, "SYSCALL_EXIT"),
         (0x0100, "SCHED_SWITCH"), (0x0101, "SCHED_WAKE"), (0x0102, "SCHED_THROTTLE"),

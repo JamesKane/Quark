@@ -558,7 +558,11 @@ class KernelStateBase {
     l.state = to;
     if (trace_started_ == 0 || from == to) return;
     const auto gid = arenas_.leases.gen_id(idx);
-    trace_emit(trace_event::kLeasePhase, l.owner.idx, gid ? gid->object_id() : 0u,
+    // A lease can outlive its owner, whose slot may then hold another domain: only a live owner
+    // decides who observes the event.
+    trace_emit(trace_event::kLeasePhase,
+               arenas_.domains.names(l.owner) ? qstd::Optional<SlotIdx<DomainTag>>{l.owner.idx} : qstd::nullopt,
+               gid ? gid->object_id() : 0u,
                gid ? gid->object_id() : 0u, static_cast<u64>(from), static_cast<u64>(to));
   }
 

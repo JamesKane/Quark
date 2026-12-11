@@ -73,6 +73,62 @@ rv64_user_smoke_start:
     beqz a1, .Lfail_step1
     bltu a1, s3, .Lfail_step1
 
+    // Tracing (0x47-0x49): a GLOBAL session over class SYSCALL records, in order, START's EXIT,
+    // TimeNow's ENTER (number 0x38) and EXIT, and STOP's ENTER. The ring is the kernel's .bss.
+    ld   a0, 0x28(s0)         // self_domain
+    li   a7, 0x51000047
+    li   a1, 1                // GLOBAL
+    li   a2, 1                // class mask: SYSCALL
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    sd   a1, 352(sp)          // trace handle
+    li   a7, 0x51000048
+    ld   a0, 352(sp)
+    li   a1, 0                // START
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    li   a7, 0x51000038       // TimeNow
+    li   a0, 0
+    li   a1, 0
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    li   a7, 0x51000048
+    ld   a0, 352(sp)
+    li   a1, 1                // STOP
+    li   a2, 0
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    li   a7, 0x51000049
+    ld   a0, 352(sp)
+    mv   a1, sp               // buffer: the MsgBlock area (not yet in use)
+    li   a2, 8
+    li   a3, 0
+    li   a4, 0
+    li   a5, 0
+    ecall
+    bnez a0, .Lfail_step1
+    li   t0, 4
+    bne  a1, t0, .Lfail_step1
+    lhu  t1, 60(sp)           // record 1: event (SYSCALL.ENTER = 0)
+    bnez t1, .Lfail_step1
+    ld   t1, 72(sp)           // record 1: arg0 = syscall number
+    li   t0, 0x38
+    bne  t1, t0, .Lfail_step1
+
     // MemCreate (0x18): 1 RW page for root private VA 0x0001_0005_0000 (va_page = 0x50)
     li   a7, 0x51000018
     li   a0, 1
