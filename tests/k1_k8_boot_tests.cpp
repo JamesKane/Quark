@@ -23,6 +23,7 @@ void arch_console_write(const char*) {}
 #include "fdt_window.hpp"
 #include "uefi_handoff.hpp"
 #include "pci_ecam.hpp"
+#include "riscv_iommu.hpp"
 #include "smmuv3.hpp"
 #include "vtd.hpp"
 
@@ -577,6 +578,84 @@ void test_k4_smmuv3_and_vtd_drivers() {
   CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 0ull);
   CHECK(vtd.sync_status(vtd.io_block(dctx0)) == SyncStatus::Failed);
   delete vtd_backing;
+
+  // RISC-V IOMMU v1.0 driver test (Extended 64B DC, Sv39 I/O PT, CMDQ, FQ)
+  struct MockRiscvIommuMmio {
+    u32 cqh{0};
+    u32 cqt{0};
+    u32 fqh{0};
+    u32 fqt{0};
+    u32 cqcsr{0};
+    u32 fqcsr{0};
+    u64 ddtp{0};
+    bool* stuck{nullptr};
+
+    u32 read32(u32 off) const noexcept {
+      using namespace quark::arch::riscv_iommu;
+      if (off == kRegCqh) return cqh;
+      if (off == kRegCqt) return cqt;
+      if (off == kRegFqh) return fqh;
+      if (off == kRegFqt) return fqt;
+      if (off == kRegCqcsr) return cqcsr;
+      if (off == kRegFqcsr) return fqcsr;
+      return 0u;
+    }
+    u64 read64(u32 off) const noexcept {
+      using namespace quark::arch::riscv_iommu;
+      if (off == kRegCaps) return 0x10ull | kCapSv39 | kCapMsiFlat;
+      if (off == kRegDdtp) return ddtp;
+      return 0ull;
+    }
+    void write32(u32 off, u32 val) noexcept {
+      using namespace quark::arch::riscv_iommu;
+      if (off == kRegCqt) {
+        cqt = val;
+        if (stuck == nullptr || !*stuck) cqh = val;
+      } else if (off == kRegFqh) {
+        fqh = val;
+      } else if (off == kRegCqcsr) {
+        cqcsr = ((val & kQcsrEn) != 0u) ? (kQcsrEn | kQcsrOn) : 0u;
+      } else if (off == kRegFqcsr) {
+        fqcsr = ((val & kQcsrEn) != 0u) ? (kQcsrEn | kQcsrOn) : 0u;
+      }
+    }
+    void write64(u32 off, u64 val) noexcept {
+      using namespace quark::arch::riscv_iommu;
+      if (off == kRegDdtp) ddtp = val;
+    }
+    void barrier() noexcept {}
+  };
+
+  auto* rv_backing = new quark::arch::riscv_iommu::RiscvIommuBacking<8u, 32u>{};
+  bool rv_stuck = false;
+  MockRiscvIommuMmio rv_mmio{};
+  rv_mmio.stuck = &rv_stuck;
+  quark::arch::riscv_iommu::RiscvIommuDriver<8u, 32u, MockRiscvIommuMmio> rviommu{};
+  CHECK(rviommu.init(rv_mmio, rv_backing));
+  CHECK(rviommu.active() && rviommu.extended_dc());
+  CHECK(rviommu.io_caps().confines && rviommu.io_caps().iova_bits == 39u);
+
+  CHECK(rviommu.io_bind(dctx0, Rid{0x18u}).has_value());
+  CHECK((rv_backing->ddt_leaves[0][0x18u * 8u] & 1ull) == 1ull);
+  CHECK(rviommu.io_map(dctx0, IoPage{0x200u}, 0x8300'0000ull, DeviceAccess::ReadWrite).has_value());
+  const u64 rvpte = rviommu.debug_read_pte(0u, 0x0020'0000ull);
+  CHECK(quark::arch::riscv_iommu::pte_to_pa(rvpte) == 0x8300'0000ull);
+  CHECK((rvpte & (quark::arch::riscv_iommu::kPteV | quark::arch::riscv_iommu::kPteR |
+                  quark::arch::riscv_iommu::kPteW | quark::arch::riscv_iommu::kPteU)) ==
+        (quark::arch::riscv_iommu::kPteV | quark::arch::riscv_iommu::kPteR |
+         quark::arch::riscv_iommu::kPteW | quark::arch::riscv_iommu::kPteU));
+  const IoPage rvwraps{(1ull << 52u) + 0x200u};
+  CHECK(!rviommu.io_map(dctx0, rvwraps, 0x8300'0000ull, DeviceAccess::ReadOnly).has_value());
+  rviommu.io_unmap(dctx0, IoPage{0x200u});
+  CHECK(rviommu.debug_read_pte(0u, 0x0020'0000ull) == 0ull);
+  CHECK(!rviommu.io_bind(vdctx1, Rid{0x18u}).has_value());
+  CHECK(rviommu.sync_status(rviommu.io_invalidate(dctx0)) == SyncStatus::Done);
+  CHECK(rviommu.sync_status(rviommu.io_block(dctx0)) == SyncStatus::Done);
+  CHECK((rv_backing->ddt_leaves[0][0x18u * 8u] & 1ull) == 0ull);
+  rv_stuck = true;
+  CHECK(!rviommu.io_bind(dctx0, Rid{0x18u}).has_value());
+  CHECK(rviommu.sync_status(rviommu.io_invalidate(dctx0)) == SyncStatus::Failed);
+  delete rv_backing;
 }
 
 }  // namespace
