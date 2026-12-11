@@ -1052,8 +1052,11 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::CapDestroy& r) noexcept {
               auto cap = cap_lookup(dom.idx, r.h);
               if (!cap) { err(cap.error()); return; }
+              // C++ deviation: the handle's object generation is checked, so a handle to a destroyed
+              // object cannot destroy whatever reuses its slot.
               if (const auto* mc = cap->get_if<MemoryCap>()) {
                 if (!mc->rights.contains(MemoryRight::Destroy)) { err(CapError::InsufficientRights); return; }
+                if (!arenas_.memories.get(mc->id)) { err(CapError::Revoked); return; }
                 (void)cap_take(dom.idx, r.h);
                 destroy_memory(hw, mc->id.idx);
                 ok();
@@ -1061,25 +1064,30 @@ class KernelLifecycleBase : protected KernelHwBase {
                 if (!rc->rights.contains(RegionRight::Destroy)) { err(CapError::InsufficientRights); return; }
                 // The handle is consumed even if the destroy is refused (Swift order).
                 (void)cap_take(dom.idx, r.h);
+                if (!arenas_.regions.get(rc->id)) { err(CapError::Revoked); return; }
                 if (auto dr = destroy_region_tree(hw, rc->id.idx); !dr) { err(dr.error()); return; }
                 ok();
               } else if (const auto* ec = cap->get_if<EndpointCap>()) {
                 if (!ec->rights.contains(EndpointRight::Destroy)) { err(CapError::InsufficientRights); return; }
+                if (!arenas_.endpoints.get(ec->id)) { err(CapError::Revoked); return; }
                 (void)cap_take(dom.idx, r.h);
                 destroy_endpoint(hw, ec->id.idx);
                 ok();
               } else if (const auto* sc = cap->get_if<SignalCap>()) {
                 if (!sc->rights.contains(SignalRight::Destroy)) { err(CapError::InsufficientRights); return; }
+                if (!arenas_.signals.get(sc->id)) { err(CapError::Revoked); return; }
                 (void)cap_take(dom.idx, r.h);
                 destroy_signal(hw, sc->id.idx);
                 ok();
               } else if (const auto* wc = cap->get_if<WaitSetCap>()) {
                 if (!wc->rights.contains(WaitSetRight::Destroy)) { err(CapError::InsufficientRights); return; }
+                if (!arenas_.waitsets.get(wc->id)) { err(CapError::Revoked); return; }
                 (void)cap_take(dom.idx, r.h);
                 destroy_waitset(hw, wc->id.idx);
                 ok();
               } else if (const auto* scc = cap->get_if<SchedCap>()) {
                 if (!scc->rights.contains(SchedRight::Destroy)) { err(CapError::InsufficientRights); return; }
+                if (!arenas_.scheds.get(scc->id)) { err(CapError::Revoked); return; }
                 (void)cap_take(dom.idx, r.h);
                 destroy_sched(scc->id.idx);
                 ok();

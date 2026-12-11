@@ -1671,4 +1671,35 @@ QTEST(multi_domain_two_cpu_fuzz) {
   QEXPECT(total_handle_copies >= 32u);
 }
 
+// A stale handle must not destroy whatever now occupies its object's slot.
+QTEST(cap_destroy_through_a_stale_handle_is_refused) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  const auto check = [&](u32 create, Array<u64, 6> args, u16 all_rights) {
+    auto a = invoke_syscall(k, hw, create, args);
+    QREQUIRE(a.has_value() && a->comp.status == Status::Ok);
+    auto dup = dup_attenuated(k, hw, root_dom, a->comp.r0, all_rights);
+    QREQUIRE(dup.has_value());
+    QREQUIRE(invoke_syscall(k, hw, syscall::kCapDestroy, {a->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+    auto b = invoke_syscall(k, hw, create, args);  // reuses the slot
+    QREQUIRE(b.has_value() && b->comp.status == Status::Ok);
+    QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {*dup, 0, 0, 0, 0, 0})->comp.status == Status::Revoked);
+    // The new object is untouched: its own handle still destroys it.
+    QEXPECT(invoke_syscall(k, hw, syscall::kCapDestroy, {b->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  };
+  check(syscall::kSignalCreate, {0, 0, 0, 0, 0, 0}, SignalRights::all().bits);
+  check(syscall::kEndpointCreate, {0, 0, 0, 0, 0, 0}, EndpointRights::all().bits);
+  check(syscall::kWaitSetCreate, {0, 0, 0, 0, 0, 0}, WaitSetRights::all().bits);
+  check(syscall::kMemCreate,
+        {1u, static_cast<u64>(PageProt::ReadWrite), static_cast<u64>(CoherenceClass::Cached), 0, 0, 0},
+        MemoryRights::all().bits);
+}
+
 QTEST_MAIN("lifecycle_fault")
