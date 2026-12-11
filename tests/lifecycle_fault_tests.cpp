@@ -1810,4 +1810,31 @@ QTEST(one_domain_cannot_drain_the_capability_pool) {
   }
 }
 
+// A charging child made fixed and unlimited (through TimeConstraint) still spends its parent's
+// budget, so it may not derive a context that escapes it.
+QTEST(sched_create_cannot_escape_an_ancestors_budget) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const u64 root = booted->handles.root_sched.raw();
+
+  auto p = invoke_syscall(k, hw, syscall::kSchedCreate, {root, 300u, 1000u, 0u, 0, 0});
+  QREQUIRE(p.has_value() && p->comp.status == Status::Ok);
+  auto c = invoke_syscall(k, hw, syscall::kSchedCreate, {p->comp.r0, 100u, 1000u, 1u, 0, 0});
+  QREQUIRE(c.has_value() && c->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {c->comp.r0, 2u, 10u, 20u, 1000u, 0})->comp.status ==
+           Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kSchedConfigure, {c->comp.r0, 0u, 50u, 0, 0, 0})->comp.status ==
+           Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kSchedCreate, {c->comp.r0, 0u, 0u, 2u, 0, 0})->comp.status ==
+          Status::PolicyDenied);  // unlimited and uncharged
+  QEXPECT(invoke_syscall(k, hw, syscall::kSchedCreate, {c->comp.r0, 100u, 1000u, 0u, 0, 0})->comp.status ==
+          Status::PolicyDenied);  // budgeted but uncharged
+  QEXPECT(invoke_syscall(k, hw, syscall::kSchedCreate, {c->comp.r0, 100u, 1000u, 1u, 0, 0})->comp.status ==
+          Status::Ok);
+}
+
 QTEST_MAIN("lifecycle_fault")

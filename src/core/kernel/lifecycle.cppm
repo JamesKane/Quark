@@ -1282,8 +1282,16 @@ class KernelLifecycleBase : protected KernelHwBase {
               if (!parent_rec) { err(CapError::Revoked); return; }
               const SchedCeiling parent_ceil = (*parent_rec)->ceiling;
               // Under a budgeted parent a child must charge it and have a budget (Swift).
-              if (!(*parent_rec)->unlimited() &&
-                  (!r.charge_parent || r.budget.holds<BudgetUnlimited>())) {
+              // C++ deviation: so too under a budgeted context the parent charges, since a trip
+              // through TimeConstraint leaves a charging context itself unlimited.
+              bool budgeted = !(*parent_rec)->unlimited();
+              for (auto next = (*parent_rec)->charge_parent; next && !budgeted;) {
+                const auto* anc = arenas_.scheds.get_idx(*next);
+                if (anc == nullptr) break;
+                budgeted = !anc->unlimited();
+                next = anc->charge_parent;
+              }
+              if (budgeted && (!r.charge_parent || r.budget.holds<BudgetUnlimited>())) {
                 err(PolicyError::Denied);
                 return;
               }
