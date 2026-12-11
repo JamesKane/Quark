@@ -1865,4 +1865,49 @@ QTEST(mem_clone_needs_read_on_the_source) {
   QEXPECT(ok.has_value() && ok->comp.status == Status::Ok);
 }
 
+// A bad event buffer loses no events: those already written count, the rest stay queued.
+QTEST(waitset_wait_keeps_events_it_could_not_write) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto ws = invoke_syscall(k, hw, syscall::kWaitSetCreate);
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  u64 sigs[2]{};
+  for (u32 i = 0; i < 2u; ++i) {
+    auto s = invoke_syscall(k, hw, syscall::kSignalCreate);
+    QREQUIRE(s.has_value() && s->comp.status == Status::Ok);
+    sigs[i] = s->comp.r0;
+    Array<u8, WatchItem::kSize> wi{};
+    write_u64_le(Span<u8>(wi), 0x08, sigs[i]);
+    write_u64_le(Span<u8>(wi), 0x10, 100u + i);
+    write_u64_le(Span<u8>(wi), 0x18, 1u);
+    QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), wi).has_value());
+    QREQUIRE(invoke_syscall(k, hw, syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+    Array<u8, RaiseItem::kSize> ri{};
+    write_u64_le(Span<u8>(ri), 0x08, sigs[i]);
+    write_u64_le(Span<u8>(ri), 0x10, 1u);
+    QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), ri).has_value());
+    QREQUIRE(invoke_syscall(k, hw, syscall::kSignalRaise, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  }
+
+  const u64 unmapped = kMsgVa2 + 0x1000u;
+  auto none = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, unmapped, 2u, kDeadlinePoll, 0, 0});
+  QREQUIRE(none.has_value());
+  QEXPECT(none->comp.status == Status::Invalid);
+  // Room for one record before the unmapped page.
+  auto one = invoke_syscall(k, hw, syscall::kWaitSetWait,
+                            {ws->comp.r0, unmapped - EventRecord::kSize, 2u, kDeadlinePoll, 0, 0});
+  QREQUIRE(one.has_value());
+  QEXPECT(one->comp.status == Status::Ok && one->comp.r0 == 1u);
+  auto rest = invoke_syscall(k, hw, syscall::kWaitSetWait, {ws->comp.r0, kMsgVa2, 2u, kDeadlinePoll, 0, 0});
+  QREQUIRE(rest.has_value());
+  QEXPECT(rest->comp.status == Status::Ok && rest->comp.r0 == 1u);
+}
+
 QTEST_MAIN("lifecycle_fault")

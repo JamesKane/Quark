@@ -563,6 +563,7 @@ class KernelIpcBase : protected KernelMemBase {
     u64 count = 0;
     qstd::Array<qstd::Optional<SlotIdx<RegTag>>, kMaxWaitSetEvents> requeue_reg{};
     usize requeue_len = 0;
+    bool faulted = false;
 
     while (count < max.raw()) {
       SlotIdx<RegTag> reg_idx = *SlotIdx<RegTag>::from_raw(0);
@@ -580,10 +581,12 @@ class KernelIpcBase : protected KernelMemBase {
           .timestamp_ns = rl->since.ns,
       };
       auto dst_ptr = buf.checked_add(count * EventRecord::kSize);
-      if (!dst_ptr) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
-      const auto ev_bytes = ev.to_bytes();
-      if (!hw.write_user(dom_idx, *dst_ptr, ev_bytes)) {
-        return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
+      // C++ deviation: an event that cannot be written stays queued, and those already written
+      // are still cleaned up and reported.
+      if (!dst_ptr || !hw.write_user(dom_idx, *dst_ptr, ev.to_bytes())) {
+        ws_enqueue_ready(ws_idx, reg_idx, rl->bits, rl->source_dead, rl->since);
+        faulted = true;
+        break;
       }
       ++count;
 
@@ -602,6 +605,7 @@ class KernelIpcBase : protected KernelMemBase {
         ws_enqueue_ready(ws_idx, *requeue_reg[i], EventBits::readable(), false, now_);
       }
     }
+    if (faulted && count == 0) return qstd::Unexpected{SyscallError{ValidationError::InvalidRange}};
     return count;
   }
 
