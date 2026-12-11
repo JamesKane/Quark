@@ -6666,4 +6666,24 @@ QTEST(a_dying_domains_running_thread_gets_swifts_answers) {
   }
 }
 
+// A THREAD_SUSPEND that fails after blocking never told its caller the token, so none remains.
+QTEST(a_suspend_that_fails_after_blocking_leaves_no_token) {
+  Booted b = smp2();
+  QREQUIRE(b.k.has_value());
+  map_scratch(b);
+  const u64 root = b.h.root_sched.raw();
+  const u64 bh = start_smp(b, CpuId::boot(), root, Optional<u16>{1u});
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntryCrossCpu{});
+  const auto init = *b.k->current_thread(CpuId::boot());
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntrySyscall{syscall::kThreadSuspend, {bh, 0, 0, 0, 0, 0}});
+  // The target exits before it can stop.
+  (void)sim_entry(*b.k, b.hw, CpuId{1}, EntrySyscall{syscall::kThreadExit, {}});
+  (void)sim_entry(*b.k, b.hw, CpuId::boot(), EntryCrossCpu{});
+  const auto c = b.k->last_completion(init);
+  QREQUIRE(c.has_value());
+  QEXPECT(c->status == Status::PeerDead || c->status == Status::Revoked);
+  QEXPECT(b.k->arenas().suspends.live_count() == 0u);
+  QEXPECT(b.k->check_invariants().has_value());
+}
+
 QTEST_MAIN("swift_parity")

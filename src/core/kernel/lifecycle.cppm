@@ -165,6 +165,17 @@ class KernelLifecycleBase : protected KernelHwBase {
 
 
 
+  /// Takes a suspend token out of `dom`'s table and releases it, as CAP_CLOSE would.
+  void drop_suspend_token(SlotIdx<DomainTag> dom, HandleId h) noexcept {
+    auto cap = cap_lookup(dom, h);
+    if (!cap) return;
+    const auto* sc = cap->template get_if<SuspendCap>();
+    if (sc == nullptr) return;
+    const GenId<SuspendTag> token = sc->id;
+    (void)cap_take(dom, h);
+    close_suspend_token(token);
+  }
+
   /// Completes THREAD_SUSPEND callers whose target has now stopped (Swift
   /// `settleSuspendWaiters`): OK with the token once stopped, REVOKED if it is no longer
   /// stopping (resumed or dying), PEER_DEAD if it is gone.
@@ -192,6 +203,8 @@ class KernelLifecycleBase : protected KernelHwBase {
                    : Completion{Status::Revoked, 0, 0, 0};
       }
       sw_unlink(tidx);
+      // C++ deviation: a failed suspend never reports its token, so close it here.
+      if (comp.status != Status::Ok) drop_suspend_token(t->domain.idx, sw->token);
       wake_thread_with_completion(*waiter, comp);
     }
   }
