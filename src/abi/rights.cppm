@@ -78,8 +78,9 @@ enum class DomainRight : u16 {
   Watch = 1u << 5,
   Policy = 1u << 6,
   Install = 1u << 7,
+  Debug = 1u << 8,
 };
-using DomainRights = RightsSet<DomainRight, 0x00FF>;
+using DomainRights = RightsSet<DomainRight, 0x01FF>;
 
 enum class ThreadRight : u16 {
   Copy = 1u << 0,

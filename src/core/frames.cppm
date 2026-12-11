@@ -64,7 +64,9 @@ class FrameTable {
         free_head_(qstd::exchange(other.free_head_, qstd::nullopt)),
         free_count_(qstd::exchange(other.free_count_, 0u)),
         draining_count_(qstd::exchange(other.draining_count_, 0u)),
-        granule_(other.granule_) {}
+        granule_(other.granule_),
+        peak_used_(qstd::exchange(other.peak_used_, 0u)),
+        alloc_failures_(qstd::exchange(other.alloc_failures_, u64{0})) {}
 
   constexpr FrameTable& operator=(FrameTable&& other) noexcept {
     if (this != &other) {
@@ -73,6 +75,8 @@ class FrameTable {
       free_count_ = qstd::exchange(other.free_count_, 0u);
       draining_count_ = qstd::exchange(other.draining_count_, 0u);
       granule_ = other.granule_;
+      peak_used_ = qstd::exchange(other.peak_used_, 0u);
+      alloc_failures_ = qstd::exchange(other.alloc_failures_, u64{0});
     }
     return *this;
   }
@@ -123,20 +127,52 @@ class FrameTable {
     return PhysFrame{PhysAddr{(static_cast<u64>(idx.raw()) + 1ull) * granule_bytes(granule_)}};
   }
 
+  /// Observability (KSTATS): never part of equality or clone state.
+  struct Census {
+    u32 total{0}, free{0}, allocated{0}, reserved{0}, shared{0}, dma_pinned{0};
+  };
+  /// O(capacity) census by frame state. `allocated` counts draining frames too (not yet free).
+  constexpr Census census() const noexcept {
+    Census c{};
+    c.total = static_cast<u32>(frames_.size());
+    for (usize i = 0; i < frames_.size(); ++i) {
+      if (frames_[i].holds<FrameFree>()) ++c.free;
+      else if (frames_[i].holds<FrameReserved>()) ++c.reserved;
+      else if (frames_[i].holds<FrameDraining>()) ++c.allocated;
+      else if (const auto* a = frames_[i].get_if<FrameAllocated>()) {
+        ++c.allocated;
+        if (a->sharers > 1) ++c.shared;
+        if (a->dma_loans > 0) ++c.dma_pinned;
+      }
+    }
+    return c;
+  }
+  /// Most frames ever in use at once (allocated or draining), sampled at each allocation.
+  constexpr u32 peak_used() const noexcept { return peak_used_; }
+  constexpr u64 alloc_failures() const noexcept { return alloc_failures_; }
+
   constexpr qstd::Optional<SlotIdx<FrameTag>> alloc() noexcept {
     if (!free_head_) {
+      ++alloc_failures_;
       return qstd::nullopt;
     }
     const SlotIdx<FrameTag> idx = *free_head_;
     const usize i = idx.index();
     const auto* f = frames_[i].get_if<FrameFree>();
     if (f == nullptr) {
+      ++alloc_failures_;
       return qstd::nullopt;
     }
     const auto next_free = f->next_free;
     frames_[i] = FrameAllocated{0u, 0u, 1u, qstd::nullopt};
     free_head_ = next_free;
     --free_count_;
+    {
+      // Reserved frames never enter the free list, so used = capacity - free - reserved; the
+      // reserved count is not tracked here, so the peak is of (capacity - free).
+      const u32 out = static_cast<u32>(frames_.size()) - free_count_;
+      if (out > peak_used_) peak_used_ = out;
+    }
     return idx;
   }
 
@@ -330,6 +366,8 @@ class FrameTable {
   u32 free_count_{0};
   u32 draining_count_{0};
   Granule granule_{Granule::K4};
+  u32 peak_used_{0};
+  u64 alloc_failures_{0};
 };
 
 }  // namespace quark::core

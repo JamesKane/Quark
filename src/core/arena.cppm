@@ -96,7 +96,9 @@ class Arena {
       : slots_(qstd::exchange(other.slots_, qstd::Span<Slot<T, Tag>>{})),
         free_head_(qstd::exchange(other.free_head_, qstd::nullopt)),
         live_(qstd::exchange(other.live_, 0u)),
-        high_water_(qstd::exchange(other.high_water_, 0u)) {}
+        high_water_(qstd::exchange(other.high_water_, 0u)),
+        peak_live_(qstd::exchange(other.peak_live_, 0u)),
+        alloc_failures_(qstd::exchange(other.alloc_failures_, qstd::u64{0})) {}
 
   constexpr Arena& operator=(Arena&& other) noexcept {
     if (this != &other) {
@@ -104,6 +106,8 @@ class Arena {
       free_head_ = qstd::exchange(other.free_head_, qstd::nullopt);
       live_ = qstd::exchange(other.live_, 0u);
       high_water_ = qstd::exchange(other.high_water_, 0u);
+      peak_live_ = qstd::exchange(other.peak_live_, 0u);
+      alloc_failures_ = qstd::exchange(other.alloc_failures_, qstd::u64{0});
     }
     return *this;
   }
@@ -135,6 +139,21 @@ class Arena {
   constexpr usize capacity() const noexcept { return slots_.size(); }
   constexpr u32 live_count() const noexcept { return live_; }
   constexpr u32 high_water() const noexcept { return high_water_; }
+  /// Observability (KSTATS): never part of equality or clone state.
+  constexpr u32 peak_live() const noexcept { return peak_live_; }
+  constexpr qstd::u64 alloc_failures() const noexcept { return alloc_failures_; }
+
+  /// O(capacity) census by slot state, for KSTATS.
+  struct Census { u32 occupied{0}; u32 unnamed{0}; u32 retired{0}; };
+  constexpr Census census() const noexcept {
+    Census c{};
+    for (usize i = 0; i < slots_.size(); ++i) {
+      if (slots_[i].state.template holds<SlotOccupied<Tag>>()) ++c.occupied;
+      else if (slots_[i].state.template holds<SlotUnnamed<Tag>>()) ++c.unnamed;
+      else if (slots_[i].state.template holds<SlotRetired>()) ++c.retired;
+    }
+    return c;
+  }
   constexpr qstd::Optional<SlotIdx<Tag>> free_head() const noexcept { return free_head_; }
   constexpr qstd::Span<const Slot<T, Tag>> slots() const noexcept { return slots_; }
 
@@ -150,12 +169,14 @@ class Arena {
   /// O(1) allocation from the intrusive free list.
   constexpr qstd::Expected<GenId<Tag>, ResourceError> alloc(T value) noexcept {
     if (!free_head_) {
+      ++alloc_failures_;
       return qstd::Unexpected{ResourceError::ArenaExhausted};
     }
     const SlotIdx<Tag> idx = *free_head_;
     const usize i = idx.index();
     const auto* f = slots_[i].state.template get_if<SlotFree<Tag>>();
     if (f == nullptr) {
+      ++alloc_failures_;
       return qstd::Unexpected{ResourceError::ArenaExhausted};
     }
     const Gen<Tag> gen = f->next_gen;
@@ -163,6 +184,7 @@ class Arena {
     slots_[i] = Slot<T, Tag>{SlotOccupied<Tag>{gen}, qstd::move(value)};
     free_head_ = next_free;
     ++live_;
+    if (live_ > peak_live_) peak_live_ = live_;
     const u32 hw = idx.raw() + 1u;
     if (hw > high_water_) {
       high_water_ = hw;
@@ -297,6 +319,8 @@ class Arena {
   qstd::Optional<SlotIdx<Tag>> free_head_{};
   u32 live_{0};
   u32 high_water_{0};
+  u32 peak_live_{0};
+  qstd::u64 alloc_failures_{0};
 };
 
 }  // namespace quark::core

@@ -99,6 +99,7 @@ inline constexpr u32 kTrapQuery = 0x3E;
 inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
+inline constexpr u32 kKstats = 0x46;
 }  // namespace syscall
 
 // ---------------------------------------------------------------------------
@@ -122,6 +123,12 @@ constexpr void write_u16_le(qstd::Span<u8> buf, usize off, u16 v) noexcept {
   buf[off] = static_cast<u8>(v & 0xFFu);
   buf[off + 1] = static_cast<u8>((v >> 8u) & 0xFFu);
 }
+
+// KSTATS (docs/05 §9) struct sizes and arena count. Arena ids follow `KernelArenas` order.
+inline constexpr usize kKStatArenaSize = 32;
+inline constexpr usize kKStatFramesSize = 48;
+inline constexpr usize kKStatMax = 48;
+inline constexpr u32 kKStatArenaCount = 24;
 
 constexpr void write_u32_le(qstd::Span<u8> buf, usize off, u32 v) noexcept {
   buf[off] = static_cast<u8>(v & 0xFFu);

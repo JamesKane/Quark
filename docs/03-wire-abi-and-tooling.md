@@ -45,7 +45,7 @@ A handler emulates the foreign call with `FAULT_RESOLVE(EmulateReturn)`, which w
 
 ## 2. Syscall Boundary & Batched Calls (`quark.abi`, `src/abi/`)
 
-`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 66 syscalls (`0x00`–`0x41`; `0x41` `LEASE_ADD_RANGE` is a C++ extension) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles all 66.
+`quark::abi::decode(uint32_t number, qstd::Array<uint64_t, 6> args)` validates all 67 syscalls (`0x00`–`0x40`; `0x41` `LEASE_ADD_RANGE` and `0x46` `KSTATS` are C++ extensions) into a total algebraic `qstd::Expected<Request, Status>` before `quark.core` touches any arena. Unknown numbers return `UNSUPPORTED`. `quark.core` handles all 67.
 - **Capability ops (`0x00`–`0x05`):** `cap_close`*, `cap_destroy`, `cap_attenuate`, `cap_copy`*, `cap_transfer`*, `cap_info`.
 - **Domains (`0x06`–`0x09`, `0x3B`):** `domain_create`, `domain_kill`, `domain_set_policy`, `domain_info`, `domain_root_region`.
 - **Threads & Faults (`0x0A`–`0x13`, `0x3A`):** `thread_create`, `thread_start`, `thread_exit`, `thread_yield`, `thread_suspend`, `thread_read_state`, `thread_write_state`, `thread_set_tls`, `fault_bind`, `fault_resolve`, `thread_interrupt`.
@@ -70,7 +70,7 @@ Batch results:
 
 Running `python3 tools/gen-abi.py` generates four synchronized artifacts from one definition. `python3 tools/gen-abi.py --check` regenerates them in memory and fails on any difference; host builds run it as the `abi_manifest_check` CTest.
 
-1. `abi/v1.abi` — Canonical flat-fact manifest (version, status codes, kinds, rights bitmasks, 66 syscalls, and all 16 struct layouts/offsets).
+1. `abi/v1.abi` — Canonical flat-fact manifest (version, status codes, kinds, rights bitmasks, 67 syscalls, and all 16 struct layouts/offsets).
 2. `include/quark/abi.h` — C23/C++26 constants, wire structs, and `static_assert` / `_Static_assert` checks on every `sizeof`, `alignof`, and `offsetof`.
 3. `include/quark/syscall.h` — Syscall numbers and inline `quark_syscall6(...)` wrappers for AMD64, ARM64, and RV64.
 4. `src/abi/manifest.cppm` — C++26 module partition exporting `constexpr` `AbiManifest::sha256` printed at kernel boot:

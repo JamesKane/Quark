@@ -1954,4 +1954,133 @@ QTEST(subregion_handle_cannot_exceed_its_parents_map_rights) {
   QEXPECT((static_cast<u16>(ni->comp.r1) & (map_bits | RegionRights(RegionRight::Copy).bits)) == 0u);
 }
 
+// ---------------------------------------------------------------------------
+// KSTATS (docs/05 §9): arena and frame statistics, root-object Debug authority
+// ---------------------------------------------------------------------------
+QTEST(kstats_arena_and_frames_sets) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  const u64 self = HandleId::self_handle().raw();
+  Array<u8, 64> raw{};
+  Span<u8> buf(raw);
+
+  // A zero-length probe with no buffer reports the index count and writes nothing.
+  auto probe = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, 0u, 0u, 0u});
+  QREQUIRE(probe.has_value() && probe->comp.status == Status::Ok);
+  QEXPECT(probe->comp.r0 == 0u && probe->comp.r1 == kKStatArenaCount);
+
+  // A too-small buffer is also a probe.
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, Span<const u8>(buf.data(), 32)).has_value());
+  auto small = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 1u, kScratchVa, 16u, 0u});
+  QREQUIRE(small.has_value() && small->comp.status == Status::Ok);
+  QEXPECT(small->comp.r0 == 0u && small->comp.r1 == kKStatArenaCount);
+
+  // Every arena reports its capacity, and the threads arena has the boot thread live.
+  for (u64 idx = 0; idx < kKStatArenaCount; ++idx) {
+    auto r = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, idx, kScratchVa, 32u, 0u});
+    QREQUIRE(r.has_value() && r->comp.status == Status::Ok);
+    QEXPECT(r->comp.r0 == kKStatArenaSize && r->comp.r1 == kKStatArenaCount);
+    QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(buf.data(), 32)).has_value());
+    const u32 capacity = read_u32_le(buf, 0x00);
+    const u32 live = read_u32_le(buf, 0x04);
+    const u32 unnamed = read_u32_le(buf, 0x08);
+    const u32 retired = read_u32_le(buf, 0x0C);
+    const u32 peak = read_u32_le(buf, 0x10);
+    QEXPECT(capacity > 0u);
+    QEXPECT(live + unnamed + retired <= capacity);
+    QEXPECT(peak >= live);
+    QEXPECT(read_u64_le(buf, 0x18) == 0u);
+    if (idx == 1u) QEXPECT(live >= 1u);
+  }
+  // The domains arena matches the kernel's own count.
+  auto dom_stat = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 32u, 0u});
+  QREQUIRE(dom_stat.has_value() && dom_stat->comp.status == Status::Ok);
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(buf.data(), 32)).has_value());
+  QEXPECT(read_u32_le(buf, 0x04) == k.arenas().domains.live_count());
+
+  // Creating a domain raises live and the peak.
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 12u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  auto dom_stat2 = invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 32u, 0u});
+  QREQUIRE(dom_stat2.has_value() && dom_stat2->comp.status == Status::Ok);
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(buf.data(), 32)).has_value());
+  QEXPECT(read_u32_le(buf, 0x04) == k.arenas().domains.live_count());
+  QEXPECT(read_u32_le(buf, 0x10) >= read_u32_le(buf, 0x04));
+
+  // Frames.
+  auto fr = invoke_syscall(k, hw, syscall::kKstats, {self, 1u, 0u, kScratchVa, 48u, 0u});
+  QREQUIRE(fr.has_value() && fr->comp.status == Status::Ok);
+  QEXPECT(fr->comp.r0 == kKStatFramesSize && fr->comp.r1 == 1u);
+  QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(buf.data(), 48)).has_value());
+  const u32 total = read_u32_le(buf, 0x00);
+  const u32 free_f = read_u32_le(buf, 0x04);
+  const u32 allocated = read_u32_le(buf, 0x08);
+  const u32 reserved = read_u32_le(buf, 0x0C);
+  QEXPECT(total == k.arenas().frames.capacity());
+  QEXPECT(free_f == k.arenas().frames.free_count());
+  QEXPECT(free_f + allocated + reserved == total);
+  QEXPECT(read_u32_le(buf, 0x18) >= allocated);
+  QEXPECT(read_u64_le(buf, 0x28) == 0u);
+
+  // Bad requests.
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, kKStatArenaCount, kScratchVa, 32u, 0u})
+              ->comp.status == Status::OutOfRange);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 1u, 1u, kScratchVa, 48u, 0u})
+              ->comp.status == Status::OutOfRange);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 4u, 0u, kScratchVa, 48u, 0u})
+              ->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa + 4u, 32u, 0u})
+              ->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, 0u, 32u, 0u})
+              ->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 32u, 1u})
+              ->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 2u, 0u, kScratchVa, 112u, 0u})
+              ->comp.status == Status::Unsupported);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 3u, 0u, kScratchVa, 48u, 0u})
+              ->comp.status == Status::Unsupported);
+}
+
+QTEST(kstats_needs_debug_on_the_root_domain_object) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+
+  // A handle that names a child domain has Debug, but the object is not the root.
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 12u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {dc->comp.r0, 0u, 0u, kScratchVa, 32u, 0u})
+              ->comp.status == Status::NoRights);
+
+  // The root's own handle without Debug is refused too.
+  auto nodbg = dup_attenuated(k, hw, root_dom, self, 0x00FFu);
+  QREQUIRE(nodbg.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {*nodbg, 0u, 0u, kScratchVa, 32u, 0u})
+              ->comp.status == Status::NoRights);
+
+  // Debug is attenuable and copyable: a Debug-only copy of the root's handle works.
+  auto dbg = dup_attenuated(k, hw, root_dom, self,
+                            DomainRights(DomainRight::Debug).bits | DomainRights(DomainRight::Copy).bits);
+  QREQUIRE(dbg.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {*dbg, 0u, 0u, kScratchVa, 32u, 0u})
+              ->comp.status == Status::Ok);
+
+  // A non-domain handle is a kind mismatch.
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {booted->handles.root_region.raw(), 0u, 0u, 0u, 0u, 0u})
+              ->comp.status != Status::Ok);
+}
+
 QTEST_MAIN("lifecycle_fault")

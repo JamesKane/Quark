@@ -38,7 +38,7 @@ This document specifies the debugging and observability surface of Quark. It app
 
 All additions are **additive to ABI v1**:
 
-1. The new syscall numbers `0x41`–`0x49` currently decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm). Existing binaries never issue them.
+1. The new syscall numbers `0x42`–`0x49` currently decode to `Status::UNSUPPORTED` (`src/abi/request.cppm`, `default:` arm), except `0x46` `KSTATS`, which is implemented. Existing binaries never issue them. **Numbering conflict:** `0x41` is already taken by the C++ extension `LEASE_ADD_RANGE`, so `THREAD_INFO` cannot use it. It needs another number before it is implemented; the manifest sketch below still shows the old assignment.
 2. The new `DomainPolicy.debug` byte occupies offset `0x4`, which was `reserved` and MBZ. `0` decodes to `PolicyRule::Allow`, so existing policy images keep their current meaning.
 3. The new rights bits (`DOMAIN 0x0100`, `THREAD 0x0080`) were outside the previous rights masks (`0x00FF`, `0x007F`), so no existing handle carries them. Handles minted with `DomainRights::all()` or `ThreadRights::all()` gain them automatically once the masks grow. That covers every domain's `SELF` (`lifecycle.cppm:1007`), the parent's handle from `domain_create` (`:1012`) and `thread_create` results (`:1191`).
 4. The `quark_event_record_t.reserved` field at offset `0x4` becomes `detail`. It is zero for every event that existed before.
@@ -395,6 +395,8 @@ This makes software breakpoints possible under strict `W^X` without giving the d
 ---
 
 ## 9. Kernel Statistics — `KSTATS` (`0x46`)
+
+> **Implemented (partial):** the `ARENA` (`0`) and `FRAMES` (`1`) sets, with `DomainRight::Debug` (`0x0100`) and the root-object check of §3.1. The `CPU` (`2`) and `DOMAIN` (`3`) sets decode but return `UNSUPPORTED`, because the per-CPU counters, `DomainPolicy.debug` and the per-domain quota counters do not exist yet. Arena ids 24–26 (`debug_states`, `traces`, `obituaries`) are not present, so the `ARENA` index count is 24. Differences from the text below: `high_water` is the peak of `live` (occupied slots) sampled at each allocation, not of `live + unnamed`; `frames.allocated` includes draining frames; `pt_pages_used` and `pt_pages_capacity` are `0`, because page tables belong to the HAL; and a bad `set` or a misaligned or missing buffer fails in the decoder (`INVALID_OPCODE` or `INVALID_RANGE`). The census of unnamed and retired slots scans the arena, so each call costs O(capacity). Tests: `kstats_arena_and_frames_sets`, `kstats_needs_debug_on_the_root_domain_object`.
 
 ```
 KSTATS(dom_h, set, index, buf_ptr, buf_len) -> (r0 = bytes written, r1 = index count in set, r2 = 0)

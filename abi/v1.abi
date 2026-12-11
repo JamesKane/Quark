@@ -48,6 +48,7 @@ right DOMAIN 4 FAULT_BIND 0x0010
 right DOMAIN 5 WATCH 0x0020
 right DOMAIN 6 POLICY 0x0040
 right DOMAIN 7 INSTALL 0x0080
+right DOMAIN 8 DEBUG 0x0100
 right THREAD 0 COPY 0x0001
 right THREAD 1 START 0x0002
 right THREAD 2 SUSPEND 0x0004
@@ -185,6 +186,7 @@ syscall 0x3E TRAP_QUERY
 syscall 0x3F PART_REVOKE
 syscall 0x40 LINE_ACK
 syscall 0x41 LEASE_ADD_RANGE
+syscall 0x46 KSTATS
 struct quark_msg_block_t size=304 align=8
 field quark_msg_block_t.tag offset=0x0
 field quark_msg_block_t.data_len offset=0x8

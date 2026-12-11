@@ -1777,6 +1777,89 @@ class KernelLifecycleBase : protected KernelHwBase {
               apply_fault_disposition(hw, fres->id, r.disposition);
             },
 
+            // KSTATS (docs/05 §9). The kernel-global sets need a `Debug` capability whose object is
+            // the root domain; the check is on the object, never on the caller. `Cpu` and `Domain`
+            // are not implemented yet and return UNSUPPORTED.
+            [&](const req::KStats& r) noexcept {
+              auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+              if (!dres) { err(dres.error()); return; }
+              if (r.set == KStatSet::Cpu || r.set == KStatSet::Domain) {
+                err(ValidationError::Unsupported); return;
+              }
+              if (!(dres->id == root_domain_)) { err(CapError::InsufficientRights); return; }
+              qstd::Array<u8, kKStatMax> img{};
+              usize size = 0;
+              u64 count = 0;
+              if (r.set == KStatSet::Arena) {
+                count = kKStatArenaCount;
+                if (r.index >= kKStatArenaCount) { err(ValidationError::OutOfRange); return; }
+                size = kKStatArenaSize;
+                const auto fill = [&](const auto& arena) noexcept {
+                  const auto c = arena.census();
+                  qstd::Span<u8> o(img.data(), size);
+                  write_u32_le(o, 0x00, static_cast<u32>(arena.capacity()));
+                  write_u32_le(o, 0x04, c.occupied);
+                  write_u32_le(o, 0x08, c.unnamed);
+                  write_u32_le(o, 0x0C, c.retired);
+                  write_u32_le(o, 0x10, arena.peak_live());
+                  write_u32_le(o, 0x14, 0);
+                  write_u64_le(o, 0x18, arena.alloc_failures());
+                };
+                switch (r.index) {
+                  case 0: fill(arenas_.domains); break;
+                  case 1: fill(arenas_.threads); break;
+                  case 2: fill(arenas_.scheds); break;
+                  case 3: fill(arenas_.memories); break;
+                  case 4: fill(arenas_.page_chunks); break;
+                  case 5: fill(arenas_.regions); break;
+                  case 6: fill(arenas_.mappings); break;
+                  case 7: fill(arenas_.cap_chunks); break;
+                  case 8: fill(arenas_.cap_dirs); break;
+                  case 9: fill(arenas_.endpoints); break;
+                  case 10: fill(arenas_.calls); break;
+                  case 11: fill(arenas_.signals); break;
+                  case 12: fill(arenas_.waitsets); break;
+                  case 13: fill(arenas_.regs); break;
+                  case 14: fill(arenas_.addr_recs); break;
+                  case 15: fill(arenas_.suspends); break;
+                  case 16: fill(arenas_.faults); break;
+                  case 17: fill(arenas_.leases); break;
+                  case 18: fill(arenas_.windows); break;
+                  case 19: fill(arenas_.lines); break;
+                  case 20: fill(arenas_.streams); break;
+                  case 21: fill(arenas_.loans); break;
+                  case 22: fill(arenas_.traps); break;
+                  default: fill(arenas_.parts); break;
+                }
+              } else {
+                count = 1;
+                if (r.index != 0) { err(ValidationError::OutOfRange); return; }
+                size = kKStatFramesSize;
+                const auto c = arenas_.frames.census();
+                // Reserved frames are counted out of `allocated`; the peak also includes them.
+                const u32 peak = arenas_.frames.peak_used() > c.reserved
+                                     ? arenas_.frames.peak_used() - c.reserved : 0u;
+                qstd::Span<u8> o(img.data(), size);
+                write_u32_le(o, 0x00, c.total);
+                write_u32_le(o, 0x04, c.free);
+                write_u32_le(o, 0x08, c.allocated);
+                write_u32_le(o, 0x0C, c.reserved);
+                write_u32_le(o, 0x10, c.shared);
+                write_u32_le(o, 0x14, c.dma_pinned);
+                write_u32_le(o, 0x18, peak > c.allocated ? peak : c.allocated);
+                write_u32_le(o, 0x1C, 0);  // pt_pages_used: page tables are the HAL's, not counted
+                write_u32_le(o, 0x20, 0);  // pt_pages_capacity
+                write_u32_le(o, 0x24, 0);
+                write_u64_le(o, 0x28, arenas_.frames.alloc_failures());
+              }
+              // A buffer too small for the struct is a probe: OK, nothing written, count in r1.
+              if (static_cast<usize>(r.len) < size || !r.buf) { ok(0, count, 0); return; }
+              if (!hw.write_user(dom.idx, *r.buf, qstd::Span<const u8>(img.data(), size))) {
+                err(ValidationError::InvalidRange); return;
+              }
+              ok(static_cast<u64>(size), count, 0);
+            },
+
             [&](const auto&) noexcept { handled = false; },
         },
         decoded);
