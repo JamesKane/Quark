@@ -1078,8 +1078,9 @@ struct BootConfig {
   /// TimeConstraint admission: summed density (budget / constraint, ppm) of all TimeConstraint
   /// contexts may not exceed this times `cpus` (Swift `tcDensityPpm`).
   u32 tc_density_ppm{700'000};
-  /// Optional K4 root PCI MMIO0 window & wire IRQ range overrides (defaults preserve Swift tests).
+  /// Optional K4 root PCI MMIO0/MMIO1 windows & wire IRQ range overrides (defaults preserve Swift tests).
   qstd::Optional<PhysRange> pci_mmio0{};
+  qstd::Optional<PhysRange> pci_mmio1{};
   qstd::Optional<WireRange> pci_wire_range{};
   /// Optional K8 board hardware lease MMIO windows (e.g. early UART in mmio0, read-only FDT in mmio1).
   qstd::Optional<PhysRange> board_mmio0{};

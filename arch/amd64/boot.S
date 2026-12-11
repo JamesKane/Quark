@@ -8,6 +8,15 @@
     .balign 4
     .long _start
 
+    .section .note.QuarkUefi, "a", @note
+    .balign 4
+    .long 10
+    .long 8
+    .long 0x51554546
+    .asciz "QUARKUEFI"
+    .balign 4
+    .quad _start_uefi
+
     .section .text.boot, "ax"
     .code32
     .global _start
@@ -106,6 +115,107 @@ _start:
     .code64
     .type _start64, %function
 _start64:
+    xorq %r12, %r12
+    jmp  _start64_common
+    .size _start64, . - _start64
+
+    // 64-bit Long Mode entry for UEFI bootloader (athboot.efi): rdi = AthanorUefiHandoff PA.
+    .global _start_uefi
+    .type _start_uefi, %function
+_start_uefi:
+    cli
+    cld
+    movq %rdi, %r12
+
+    // Initialize COM1 (0x3F8) 115200 8N1
+    movw $0x3F9, %dx
+    xorl %eax, %eax
+    outb %al, %dx
+    movw $0x3FB, %dx
+    movb $0x80, %al
+    outb %al, %dx
+    movw $0x3F8, %dx
+    movb $0x01, %al
+    outb %al, %dx
+    movw $0x3F9, %dx
+    xorl %eax, %eax
+    outb %al, %dx
+    movw $0x3FB, %dx
+    movb $0x03, %al
+    outb %al, %dx
+    movw $0x3FC, %dx
+    movb $0x0B, %al
+    outb %al, %dx
+
+    // Zero boot_pml4, boot_pdpt, boot_pd, boot_pd_mmio (4 pages = 16 KiB)
+    leaq boot_pml4(%rip), %rdi
+    xorq %rax, %rax
+    movq $(4096 * 4 / 8), %rcx
+    rep stosq
+
+    // boot_pml4[0] -> boot_pdpt (P | W, U=0)
+    leaq boot_pdpt(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pml4(%rip)
+
+    // boot_pdpt[0] -> boot_pd (0..1 GiB kernel RAM identity map, P | W, U=0)
+    leaq boot_pd(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt(%rip)
+
+    // boot_pdpt[3] -> boot_pd_mmio (3..4 GiB MMIO, maps IOAPIC & Local APIC, U=0)
+    leaq boot_pd_mmio(%rip), %rax
+    orq  $0x03, %rax
+    movq %rax, boot_pdpt+24(%rip)
+
+    // Fill boot_pd[0..511]: 2 MiB global kernel pages (P|W|PS|G = 0x183, U=0)
+    leaq boot_pd(%rip), %rdi
+    movq $0x00000183, %rax
+    movl $512, %ecx
+1:
+    movq %rax, (%rdi)
+    addq $0x00200000, %rax
+    addq $8, %rdi
+    decl %ecx
+    jnz  1b
+
+    // Map IOAPIC (0xFEC0_0000, slot 502) and Local APIC (0xFEE0_0000, slot 503): P|W|PWT|PCD|PS|G|NX
+    leaq boot_pd_mmio(%rip), %rdi
+    movq $0x80000000FEC0019B, %rax
+    movq %rax, (502 * 8)(%rdi)
+    movq $0x80000000FEE0019B, %rax
+    movq %rax, (503 * 8)(%rdi)
+
+    // Ensure EFER.SCE|LME|NXE, CR4.PAE|PGE|OSFXSR|OSXMMEXCPT, CR0.PE|MP|ET|NE|WP|PG
+    movl $0xC0000080, %ecx
+    rdmsr
+    orl  $((1 << 0) | (1 << 8) | (1 << 11)), %eax
+    wrmsr
+
+    movq %cr4, %rax
+    orq  $((1 << 5) | (1 << 7) | (1 << 9) | (1 << 10)), %rax
+    movq %rax, %cr4
+
+    movq %cr0, %rax
+    movl $((1 << 0) | (1 << 1) | (1 << 4) | (1 << 5) | (1 << 16) | (1 << 31)), %ecx
+    orq  %rcx, %rax
+    andq $(~((1 << 2) | (1 << 3))), %rax
+    movq %rax, %cr0
+
+    // Switch to Quark's identity page tables, kernel stack, and boot GDT
+    leaq boot_pml4(%rip), %rax
+    movq %rax, %cr3
+    leaq __stack_top(%rip), %rsp
+    andq $-16, %rsp
+    lgdt boot_gdt_ptr(%rip)
+    pushq $0x08
+    leaq _start64_common(%rip), %rax
+    pushq %rax
+    lretq
+    .size _start_uefi, . - _start_uefi
+
+    .type _start64_common, %function
+_start64_common:
     movw $0x10, %ax
     movw %ax, %ds
     movw %ax, %es
@@ -149,13 +259,14 @@ _start64:
     movq $__stack_top, %rsp
     andq $-16, %rsp
     xorq %rbp, %rbp
+    movq %r12, %rdi
     call kmain
 
 2:
     cli
     hlt
     jmp  2b
-    .size _start64, . - _start64
+    .size _start64_common, . - _start64_common
 
     .section .rodata.boot_gdt, "a"
     .balign 16

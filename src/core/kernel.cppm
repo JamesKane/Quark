@@ -352,6 +352,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
   };
   root_lease_rec.mmio_ranges[0] =
       config.pci_mmio0.value_or(*PhysRange::create(PhysAddr{0x1000'0000ull}, 0x0100'0000ull));
+  if (config.pci_mmio1) root_lease_rec.mmio_ranges[1] = *config.pci_mmio1;
   root_lease_rec.rid_range = RidRange{0u, 0xFFFFu};
   root_lease_rec.bus_range = BusRange{0u, 0xFFu};
   root_lease_rec.port_ranges[0] = PortRange{0x0100u, 0x03FFu};

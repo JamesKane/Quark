@@ -15,6 +15,7 @@ import quark.core;
 #include "pci_ecam.hpp"
 #include "smmuv3.hpp"
 #include "syscall_abi.hpp"
+#include "uefi_handoff.hpp"
 
 namespace {
 
@@ -1154,9 +1155,21 @@ void print_qbench_banner() noexcept {
 
 }  // namespace
 
-extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
-  (void)dtb_pa;
+extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
   BareMetalConsole console{};
+  uint64_t dtb_pa = boot_arg;
+  if (const auto* uefi =
+          try_parse_uefi_handoff(boot_arg, kArm64RamBase, kArm64RamBase + kWxDefaultRamBytes)) {
+    console.console_write("QUARK-ARM64 UEFI HANDOFF OK dtb=");
+    write_hex64(uefi->dtb_pa);
+    console.console_write(" acpi=");
+    write_hex64(uefi->acpi_rsdp_pa);
+    console.console_write(" mmap=");
+    write_dec(uefi->mmap_entries);
+    console.console_write("\n");
+    dtb_pa = uefi->dtb_pa;
+  }
+  (void)dtb_pa;
   arm64_install_vectors();
   if (!init_and_verify_kernel_wx()) {
     boot_fail("QUARK-ARM64 KERNEL W^X FAIL\n", "kernel w^x", 2);
