@@ -83,6 +83,13 @@ cmake --preset rv64 && cmake --build --preset rv64 && ctest --preset rv64 --outp
 ```
 Release presets (`arm64-release`, `amd64-release`, `rv64-release`) are also defined in [CMakePresets.json](CMakePresets.json).
 
+### 3. Multi-CPU Test
+```sh
+# tests/smp/run.sh <arm64|amd64|rv64> [cpus, default 4] [boots, default 1]
+tests/smp/run.sh arm64 8 10
+```
+It boots [tests/smp/smp_probe.c](tests/smp/smp_probe.c) as the root task and is not part of `ctest`.
+
 ---
 
 ## Architecture Documentation
