@@ -243,7 +243,7 @@ struct EventRecord {
 
   u16 source_kind{0};
   u16 flags{0};
-  u32 reserved{0};
+  u32 detail{0};   // the death cause when `flags` has SOURCE_DEAD and the source is a domain, else 0
   u64 key{0};
   u64 bits{0};
   u64 timestamp_ns{0};
@@ -252,7 +252,7 @@ struct EventRecord {
     return EventRecord{
         .source_kind = read_u16_le(buf, 0x00),
         .flags = read_u16_le(buf, 0x02),
-        .reserved = read_u32_le(buf, 0x04),
+        .detail = read_u32_le(buf, 0x04),
         .key = read_u64_le(buf, 0x08),
         .bits = read_u64_le(buf, 0x10),
         .timestamp_ns = read_u64_le(buf, 0x18),
@@ -262,7 +262,7 @@ struct EventRecord {
   constexpr void write_bytes(qstd::Span<u8> buf) const noexcept {
     write_u16_le(buf, 0x00, source_kind);
     write_u16_le(buf, 0x02, flags);
-    write_u32_le(buf, 0x04, reserved);
+    write_u32_le(buf, 0x04, detail);
     write_u64_le(buf, 0x08, key);
     write_u64_le(buf, 0x10, bits);
     write_u64_le(buf, 0x18, timestamp_ns);

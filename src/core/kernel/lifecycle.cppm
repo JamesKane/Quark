@@ -101,7 +101,7 @@ class KernelLifecycleBase : protected KernelHwBase {
         release_call(cidx);
       }
       if (const auto* kf = origin.get_if<CallOriginKernelFault>()) {
-        apply_fault_disposition(hw, kf->fault, FaultTryNext{});
+        apply_fault_disposition(hw, kf->fault, FaultTryNext{}, /*handler_dead=*/true);
       } else {
         for (usize k = 0; k < kMaxMsgCaps; ++k) {
           if (caps[k]) {
@@ -264,7 +264,7 @@ class KernelLifecycleBase : protected KernelHwBase {
   }
 
   template <HwDevice H>
-  void kill_and_reap_thread(H& hw, SlotIdx<ThreadTag> tidx) noexcept {
+  void kill_and_reap_thread(H& hw, SlotIdx<ThreadTag> tidx, const DeathRecord& death) noexcept {
     auto tid = arenas_.threads.gen_id(tidx);
     const auto* t = arenas_.threads.get_idx(tidx);
     if (!tid || t == nullptr) return;
@@ -337,6 +337,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     unlink_owned(arenas_.threads, &OwnedHeads::threads, owner_idx, tidx);
     sw_unlink(tidx);
     rv_unlink(tidx);
+    obituary_push(tid->object_id(), true, death);
     arenas_.threads.release(tidx);
     refund_objects(owner_idx, kThreadObjects);
   }
@@ -344,18 +345,20 @@ class KernelLifecycleBase : protected KernelHwBase {
   static constexpr u32 kTeardownK = 8u;  // Swift `teardownK`: units per dying domain per entry
 
   template <HwDevice H>
-  void begin_domain_teardown(H& hw, SlotIdx<DomainTag> dom_idx) noexcept {
+  void begin_domain_teardown(H& hw, SlotIdx<DomainTag> dom_idx, const DeathRecord& death) noexcept {
     auto* d_ptr = arenas_.domains.get_idx_mut(dom_idx);
     if (d_ptr == nullptr || d_ptr->phase != DomainPhase::Alive) return;
     d_ptr->phase = DomainPhase::Dying;
+    d_ptr->death = death;  // the first cause wins: only an Alive domain gets here
     if (const auto gid = arenas_.domains.gen_id(dom_idx)) {
-      trace_emit(trace_event::kDomainKill, dom_idx, gid->object_id(), gid->object_id(), 0u);
+      trace_emit(trace_event::kDomainKill, dom_idx, gid->object_id(), gid->object_id(),
+                 static_cast<u64>(death.cause), 0u);
     }
     d_ptr->teardown = TeardownStep{};
     ++dying_domains_;
     dy_push(dom_idx);
     if (auto did = arenas_.domains.gen_id(dom_idx)) {
-      notify_source_dead(hw, WaitSource{WaitSourceDomain{*did}});
+      notify_source_dead(hw, WaitSource{WaitSourceDomain{*did}}, static_cast<u32>(death.cause));
     }
     arenas_.domains.revoke_handles(dom_idx);
   }
@@ -429,7 +432,14 @@ class KernelLifecycleBase : protected KernelHwBase {
       switch (step.kind) {
         case TeardownStepKind::StopThreads:
           if (auto t = owned().threads) {
-            kill_and_reap_thread(hw, *t);
+            // A thread that dies with its domain: the one that raised the fatal fault keeps that
+            // cause, the rest were killed.
+            const auto toid = arenas_.threads.gen_id(*t);
+            DeathRecord td = d0->death;
+            if (!(toid && td.fault_thread == toid->object_id() && td.cause == DeathCause::UnhandledFault)) {
+              td = make_death(DeathCause::Killed);
+            }
+            kill_and_reap_thread(hw, *t, td);
             --budget;
           } else {
             step = TeardownStep{TeardownStepKind::CloseEndpoints};
@@ -551,7 +561,8 @@ class KernelLifecycleBase : protected KernelHwBase {
           if (auto* d = arenas_.domains.get_idx_mut(dom_idx)) {
             d->phase = DomainPhase::Dead;
             if (const u64 oid = arenas_.domains.object_id_any(dom_idx); oid != 0u) {
-              trace_emit(trace_event::kDomainDead, dom_idx, oid, oid, 0u, 0u);
+              trace_emit(trace_event::kDomainDead, dom_idx, oid, oid,
+                         static_cast<u64>(d->death.cause), d->death.detail);
             }
             d->teardown = step;
             if (dying_domains_ > 0) --dying_domains_;
@@ -602,7 +613,8 @@ class KernelLifecycleBase : protected KernelHwBase {
   }
 
   template <HwDevice H>
-  void apply_fault_disposition(H& hw, GenId<FaultTag> fid, FaultDisposition disp) noexcept {
+  void apply_fault_disposition(H& hw, GenId<FaultTag> fid, FaultDisposition disp,
+                               bool handler_dead = false) noexcept {
     auto rec_res = arenas_.faults.get(fid);
     if (!rec_res) return;
     const FaultRecord rec = **rec_res;
@@ -635,22 +647,26 @@ class KernelLifecycleBase : protected KernelHwBase {
       if (rec.stage == FaultStage::Thread) {
         deliver_fault_stage(hw, rec.thread, rec.info, FaultStage::Domain);
       } else {
-        begin_domain_teardown(hw, (*t_res)->domain.idx);
+        begin_domain_teardown(
+            hw, (*t_res)->domain.idx,
+            make_fault_death(handler_dead ? DeathCause::FaultHandlerDead : DeathCause::UnhandledFault,
+                             rec.info, rec.thread.object_id()));
       }
     } else if (disp.holds<FaultTerminateThread>()) {
       const auto owner = (*t_res)->domain.idx;
-      kill_and_reap_thread(hw, rec.thread.idx);
-      teardown_if_no_live_threads(hw, owner);
+      const DeathRecord td = make_fault_death(DeathCause::UnhandledFault, rec.info, rec.thread.object_id());
+      kill_and_reap_thread(hw, rec.thread.idx, td);
+      teardown_if_no_live_threads(hw, owner, td);
     }
   }
 
   /// A domain whose last live thread has exited (THREAD_EXIT or the TerminateThread fault
   /// disposition) is torn down (Swift `sysThreadExit`, `applyFaultDisposition`).
   template <HwDevice H>
-  void teardown_if_no_live_threads(H& hw, SlotIdx<DomainTag> dom_idx) noexcept {
+  void teardown_if_no_live_threads(H& hw, SlotIdx<DomainTag> dom_idx, const DeathRecord& last) noexcept {
     const auto* d = arenas_.domains.get_idx(dom_idx);
     if (d != nullptr && d->phase == DomainPhase::Alive && d->live_threads == 0) {
-      begin_domain_teardown(hw, dom_idx);
+      begin_domain_teardown(hw, dom_idx, last);  // the domain dies as its last thread did
     }
   }
 
@@ -678,8 +694,9 @@ class KernelLifecycleBase : protected KernelHwBase {
       if (dom_bind) { chosen = FaultStage::Domain; binding = dom_bind; }
     }
 
+    const DeathRecord unhandled = make_fault_death(DeathCause::UnhandledFault, info, tid.object_id());
     if (!binding) {
-      begin_domain_teardown(hw, owner.idx);
+      begin_domain_teardown(hw, owner.idx, unhandled);
       return;
     }
     if (!arenas_.endpoints.get(binding->endpoint)) {
@@ -687,7 +704,8 @@ class KernelLifecycleBase : protected KernelHwBase {
         trace_emit_thread(trace_event::kFaultEscalate, tid, 0u, 1u);
         deliver_fault_stage(hw, tid, info, FaultStage::Domain);
       } else {
-        begin_domain_teardown(hw, owner.idx);
+        begin_domain_teardown(hw, owner.idx,
+                              make_fault_death(DeathCause::FaultHandlerDead, info, tid.object_id()));
       }
       return;
     }
@@ -696,7 +714,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     // back off the LIFO free list under a new generation (Swift `deliverFaultStage`).
     const auto* tslots = arenas_.threads.get_idx(tid.idx);
     if (tslots == nullptr || !tslots->fault_slot || !tslots->fault_call_slot) {
-      begin_domain_teardown(hw, owner.idx);
+      begin_domain_teardown(hw, owner.idx, unhandled);
       return;
     }
     const SlotIdx<FaultTag> fault_slot = *tslots->fault_slot;
@@ -711,7 +729,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     });
     if (!fid) {
       if (auto* tm = arenas_.threads.get_idx_mut(tid.idx)) tm->fault_slot.reset();
-      begin_domain_teardown(hw, owner.idx);
+      begin_domain_teardown(hw, owner.idx, unhandled);
       return;
     }
     release_call(call_slot);
@@ -738,7 +756,7 @@ class KernelLifecycleBase : protected KernelHwBase {
         tm->fault_slot = fid->idx;
         tm->fault_call_slot.reset();
       }
-      begin_domain_teardown(hw, owner.idx);
+      begin_domain_teardown(hw, owner.idx, unhandled);
       return;
     }
 
@@ -907,7 +925,7 @@ class KernelLifecycleBase : protected KernelHwBase {
 
 
   template <HwDevice H>
-  void terminate_running_thread(H& hw, CpuId cpu, GenId<ThreadTag> tid, u8) noexcept {
+  void terminate_running_thread(H& hw, CpuId cpu, GenId<ThreadTag> tid, u8 code) noexcept {
     clear_thread_addr_ownership(tid);
     KernelThreadStore ts{&arenas_};
     rq_unlink(rq_, ts, tid.idx);
@@ -923,6 +941,7 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (owner_idx) unlink_owned(arenas_.threads, &OwnedHeads::threads, *owner_idx, tid.idx);
     sw_unlink(tid.idx);
     rv_unlink(tid.idx);
+    obituary_push(tid.object_id(), true, make_death(DeathCause::Exited, code));
     arenas_.threads.release(tid.idx);
     if (owner_idx) {
       refund_objects(*owner_idx, kThreadObjects);
@@ -1139,7 +1158,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::DomainCreate& r) noexcept {
               const auto* parent = arenas_.domains.get_idx(dom.idx);
               if (parent == nullptr) { err(StateError::PeerDead); return; }
-              if (policy_denies(dom.idx, parent->policy.spawn_domain)) {
+              if (policy_denies(dom.idx, parent->policy.spawn_domain, 1u)) {
                 err(PolicyError::Denied); return;
               }
               DomainPolicy child_pol = parent->policy;
@@ -1264,7 +1283,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Kill));
               if (!dres) { err(dres.error()); return; }
               ok();
-              begin_domain_teardown(hw, dres->id.idx);
+              begin_domain_teardown(hw, dres->id.idx, make_death(DeathCause::Killed, dom.object_id()));
             },
 
             [&](const req::DomainSetPolicy& r) noexcept {
@@ -1293,6 +1312,25 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             [&](const req::DomainInfo& r) noexcept {
+              if (r.selector != 0u) {
+                // Death queries (docs/05 §12.2): the handle only has to be valid.
+                auto obj = domain_handle_object(dom.idx, r.dom);
+                if (!obj) { err(obj.error()); return; }
+                auto view = domain_death_view(*obj);
+                if (!view) { err(CapError::Revoked); return; }
+                const DeathRecord& dr = view->death;
+                const bool fatal_fault = dr.cause == DeathCause::UnhandledFault || dr.cause == DeathCause::FaultHandlerDead;
+                if (r.selector == 1u) {
+                  ok(static_cast<u64>(view->phase), static_cast<u64>(dr.cause), dr.detail);
+                } else if (r.selector == 2u) {
+                  if (fatal_fault) ok((static_cast<u64>(dr.fault.fault_class) << 32u) | dr.fault.access, dr.fault.address, dr.fault.pc);
+                  else ok(0u, 0u, 0u);
+                } else {
+                  if (fatal_fault) ok(dr.fault_thread, dr.fault.code, 0u);
+                  else ok(0u, 0u, 0u);
+                }
+                return;
+              }
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights::empty());
               if (!dres) { err(dres.error()); return; }
               auto d = arenas_.domains.get(dres->id);
@@ -1590,7 +1628,7 @@ class KernelLifecycleBase : protected KernelHwBase {
             [&](const req::ThreadExit& r) noexcept {
               ok();
               terminate_running_thread(hw, cpu, tid, r.code);
-              teardown_if_no_live_threads(hw, dom.idx);
+              teardown_if_no_live_threads(hw, dom.idx, make_death(DeathCause::Exited, r.code));
             },
 
             [&](const req::ThreadSetTls& r) noexcept {
@@ -1947,6 +1985,18 @@ class KernelLifecycleBase : protected KernelHwBase {
             // THREAD_INFO (docs/05 §7.1): read-only queries on one thread. `Exit` needs the death
             // records of §12, which do not exist yet, so it is UNSUPPORTED.
             [&](const req::ThreadInfo& r) noexcept {
+              if (r.query == ThreadQuery::Exit) {
+                // Why the thread died, from the live record (still running: all zero) or the
+                // obituary ring (§12.1). Only the handle and its StateRead right are needed.
+                auto h = thread_handle_object(dom.idx, r.thread, ThreadRights(ThreadRight::StateRead));
+                if (!h) { err(h.error()); return; }
+                if (arenas_.threads.get(h->id)) { ok(0u, 0u, 0u); return; }
+                const ObituaryRecord* o = obituary_find(h->id.object_id(), true);
+                if (o == nullptr) { err(CapError::Revoked); return; }
+                const bool fault_death = o->death.cause == DeathCause::UnhandledFault;
+                ok(static_cast<u64>(o->death.cause), o->death.detail, fault_death ? o->death.fault.pc : 0u);
+                return;
+              }
               auto tres = resolve_thread(dom.idx, r.thread, ThreadRights(ThreadRight::StateRead));
               if (!tres) { err(tres.error()); return; }
               const auto* t = arenas_.threads.get_idx(tres->id.idx);
@@ -2004,8 +2054,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   break;
                 }
                 case ThreadQuery::Exit:
-                  err(ValidationError::Unsupported);
-                  break;
+                  break;  // handled above, before the thread has to be alive
               }
             },
 

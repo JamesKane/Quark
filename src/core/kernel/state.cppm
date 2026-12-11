@@ -257,6 +257,7 @@ class KernelStateBase {
     kick_ = o.kick_;
     dying_domains_ = o.dying_domains_;
     policy_kill_ = o.policy_kill_;
+    policy_kill_byte_ = o.policy_kill_byte_;
     bad_handle_seen_ = o.bad_handle_seen_;
     unreachable_check_ = o.unreachable_check_;
     part_seq_ = o.part_seq_;
@@ -723,6 +724,41 @@ class KernelStateBase {
     auto d = arenas_.domains.get(c->id);
     if (!d || (*d)->phase != DomainPhase::Alive) return qstd::Unexpected{SyscallError{CapError::Revoked}};
     return ResolvedCap<DomainTag, DomainRights>{c->id, c->rights};
+  }
+
+  /// The object a Domain or Thread handle names, whether or not it is still alive (§12.2: death
+  /// queries work on a handle whose object is gone). Only the handle itself must be valid.
+  qstd::Expected<GenId<DomainTag>, SyscallError> domain_handle_object(
+      SlotIdx<DomainTag> dom_idx, HandleId h) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<DomainCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    return c->id;
+  }
+  qstd::Expected<ResolvedCap<ThreadTag, ThreadRights>, SyscallError> thread_handle_object(
+      SlotIdx<DomainTag> dom_idx, HandleId h, ThreadRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<ThreadCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    return ResolvedCap<ThreadTag, ThreadRights>{c->id, c->rights};
+  }
+
+  struct DeathView {
+    DomainPhase phase{DomainPhase::Alive};
+    DeathRecord death{};
+  };
+  /// A domain's phase and death record by object id: from the live record while it exists (alive,
+  /// dying, or dead and not yet reaped), else from the obituary ring.
+  qstd::Optional<DeathView> domain_death_view(GenId<DomainTag> id) const noexcept {
+    const u64 oid = id.object_id();
+    if (arenas_.domains.object_id_any(id.idx) == oid) {
+      if (const auto* d = arenas_.domains.get_idx(id.idx)) return DeathView{d->phase, d->death};
+    }
+    if (const auto* o = obituary_find(oid, false)) return DeathView{DomainPhase::Dead, o->death};
+    return qstd::nullopt;
   }
 
   qstd::Expected<ResolvedCap<RegionTag, RegionRights>, SyscallError> resolve_region(
@@ -1369,13 +1405,44 @@ class KernelStateBase {
     return n;
   }
 
+  // --- Death records (docs/05 §12.1) ---------------------------------------
+  DeathRecord make_death(DeathCause cause, u64 detail = 0) const noexcept {
+    DeathRecord d{};
+    d.cause = cause;
+    d.detail = detail;
+    d.time_ns = now_.ns;
+    return d;
+  }
+  DeathRecord make_fault_death(DeathCause cause, const FaultInfo& info, u64 fault_thread) const noexcept {
+    DeathRecord d = make_death(cause, static_cast<u64>(info.fault_class));
+    d.fault = info;
+    d.fault_thread = fault_thread;
+    return d;
+  }
+  void obituary_push(u64 object_id, bool is_thread, const DeathRecord& death) noexcept {
+    if (object_id == 0) return;
+    arenas_.obituaries[static_cast<usize>(arenas_.obituary_count % kObituaries)] =
+        ObituaryRecord{object_id, is_thread, death};
+    ++arenas_.obituary_count;
+  }
+  /// The newest obituary for `object_id`, if the ring still holds one.
+  const ObituaryRecord* obituary_find(u64 object_id, bool is_thread) const noexcept {
+    const u64 n = arenas_.obituary_count < kObituaries ? arenas_.obituary_count : kObituaries;
+    for (u64 k = 0; k < n; ++k) {
+      const auto& o = arenas_.obituaries[static_cast<usize>((arenas_.obituary_count - 1u - k) % kObituaries)];
+      if (o.object_id == object_id && o.is_thread == is_thread) return &o;
+    }
+    return nullptr;
+  }
+
   /// Evaluates a `DomainPolicy` rule of the caller's own domain. Returns true when the operation
   /// is denied. `DenyAndKill` also schedules that domain for teardown once the syscall completes
   /// (the caller still observes `POLICY_DENIED`). Every call site passes the *caller's* domain,
   /// so a rule can never be used to kill a different domain.
-  bool policy_denies(SlotIdx<DomainTag> caller, PolicyRule rule) noexcept {
+  /// `byte` is the rule's offset in the policy image, recorded as the death detail (§12.1).
+  bool policy_denies(SlotIdx<DomainTag> caller, PolicyRule rule, u8 byte) noexcept {
     if (rule == PolicyRule::Allow) return false;
-    if (rule == PolicyRule::DenyAndKill) policy_kill_ = caller;
+    if (rule == PolicyRule::DenyAndKill) { policy_kill_ = caller; policy_kill_byte_ = byte; }
     return true;
   }
 
@@ -1547,6 +1614,7 @@ class KernelStateBase {
     const u32 obj_refund = (objs_lim == 0xFFFF'FFFFu) ? 0xFFFF'FFFFu : (objs_lim + 1u);
 
     dy_unlink(dom_idx);
+    obituary_push(arenas_.domains.object_id_any(dom_idx), false, d->death);
     arenas_.domains.release(dom_idx);
     if (parent_opt) {
       if (auto* p = arenas_.domains.get_idx_mut(*parent_opt)) {
@@ -1686,6 +1754,7 @@ class KernelStateBase {
   u32 dying_domains_{0};
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
   qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};
+  u8 policy_kill_byte_{0};
   bool bad_handle_seen_{false};
   // Set when an endpoint, signal or WaitSet may have lost its last reference this entry (a
   // handle closed, or a queued call carrying a copy discarded); `reap_unreachable_waitables`

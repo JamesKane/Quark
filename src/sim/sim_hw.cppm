@@ -179,6 +179,8 @@ class HostKernelBacking {
     one(streams_, src.streams, a.streams); one(loans_, src.loans, a.loans);
     one(traps_, src.traps, a.traps); one(parts_, src.parts, a.parts);
     one(traces_, src.traces, a.traces);
+    a.obituaries = src.obituaries;
+    a.obituary_count = src.obituary_count;
     for (usize i = 0; i < src.trace_ring.size(); ++i) trace_ring_[i] = src.trace_ring[i];
     a.trace_ring = qstd::Span<TraceEntry>(trace_ring_.data(), trace_ring_.size());
     const auto ff = src.frames.frames();

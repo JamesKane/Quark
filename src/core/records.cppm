@@ -185,6 +185,38 @@ struct DomainStats {
   constexpr bool operator==(const DomainStats&) const noexcept { return true; }
 };
 
+/// Why a domain or thread died (docs/05 §12.1). Numbered as the wire reports it.
+enum class DeathCause : u8 {
+  None = 0,
+  Exited = 1,
+  Killed = 2,
+  UnhandledFault = 3,
+  FaultHandlerDead = 4,
+  ParentDied = 5,
+  PolicyKill = 6,
+  BadHandleKill = 7,
+};
+
+/// The record of a death. Observability only: like the counters, two records that differ only
+/// here compare equal, so the model checker does not tell histories apart by their causes.
+struct DeathRecord {
+  DeathCause cause{DeathCause::None};
+  u64 detail{0};
+  FaultInfo fault{};         // the fatal fault, for UnhandledFault / FaultHandlerDead
+  u64 fault_thread{0};       // object id of the thread that raised it
+  u64 time_ns{0};
+  constexpr bool operator==(const DeathRecord&) const noexcept { return true; }
+};
+
+/// A reaped object's death, kept in the obituary ring (docs/05 §12.1).
+struct ObituaryRecord {
+  u64 object_id{0};          // (gen << 32) | idx of the handle's object; 0 marks an empty entry
+  bool is_thread{false};
+  DeathRecord death{};
+  constexpr bool operator==(const ObituaryRecord&) const noexcept { return true; }
+};
+inline constexpr usize kObituaries = 16;
+
 struct DomainRecord {
   qstd::Optional<SlotIdx<DomainTag>> parent{};
   u32 children{0};
@@ -202,6 +234,7 @@ struct DomainRecord {
   OwnerLink<DomainTag> dy_link{};
   DomainStats stats{};           // observability only
   u8 trace_observers{0};         // session slots whose SUBTREE scope covers this domain (§11.4)
+  DeathRecord death{};           // set when teardown begins (§12.1)
 
   constexpr bool operator==(const DomainRecord&) const noexcept = default;
 };
@@ -676,6 +709,7 @@ constexpr Kind wait_source_kind(const WaitSource& s) noexcept {
 struct ReadyLink {
   EventBits bits{EventBits::none()};
   bool source_dead{false};
+  u32 detail{0};  // death cause of a domain source (§12.3)
   Instant since{Instant::zero()};
   qstd::Optional<SlotIdx<RegTag>> next{};
   constexpr bool operator==(const ReadyLink&) const noexcept = default;
@@ -1192,6 +1226,7 @@ enum class InvariantError : u8 {
   DanglingBlockReason = 28,
   TraceObserversMismatch = 29,
   TraceMalformed = 30,
+  DeathMismatch = 31,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -1226,6 +1261,7 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::DanglingBlockReason: return "DanglingBlockReason";
     case InvariantError::TraceObserversMismatch: return "TraceObserversMismatch";
     case InvariantError::TraceMalformed: return "TraceMalformed";
+    case InvariantError::DeathMismatch: return "DeathMismatch";
   }
   return "Unknown";
 }
@@ -1296,6 +1332,9 @@ struct KernelArenas {
   Arena<TraceRecord, TraceTag> traces{};
   // Backing for every session's ring: `traces.capacity()` slices of `size() / capacity()` entries.
   qstd::Span<TraceEntry> trace_ring{};
+  /// The obituary ring (§12.1): the oldest entry is overwritten. Observability only.
+  qstd::Array<ObituaryRecord, kObituaries> obituaries{};
+  u64 obituary_count{0};
   FrameTable frames{};
 
   KernelArenas() noexcept = default;

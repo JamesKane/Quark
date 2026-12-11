@@ -191,7 +191,7 @@ STRUCT_LAYOUTS = [
         ("badge", 0x0C), ("caps", 0x10), ("rights", 0x28), ("pad", 0x2E), ("data", 0x30),
     ]),
     ("quark_event_record_t", 32, 8, [
-        ("source_kind", 0x00), ("flags", 0x02), ("reserved", 0x04),
+        ("source_kind", 0x00), ("flags", 0x02), ("detail", 0x04),
         ("key", 0x08), ("bits", 0x10), ("timestamp_ns", 0x18),
     ]),
     ("quark_lease_spec_t", 96, 8, [
@@ -334,7 +334,7 @@ typedef struct {
 typedef struct {
   uint16_t source_kind;
   uint16_t flags;
-  uint32_t reserved;
+  uint32_t detail;
   uint64_t key;
   uint64_t bits;
   uint64_t timestamp_ns;

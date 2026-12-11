@@ -235,10 +235,10 @@ class Kernel : protected KernelInvariantsBase {
       if (auto* d = arenas_.domains.get_idx_mut(*caller)) ++d->stats.bad_handle_events;
     }
     if (caller && bad_handle_seen_ && kill_on_bad_handle) {
-      begin_domain_teardown(hw, *caller);
+      begin_domain_teardown(hw, *caller, make_death(DeathCause::BadHandleKill));
     }
     if (policy_kill_) {
-      begin_domain_teardown(hw, *policy_kill_);
+      begin_domain_teardown(hw, *policy_kill_, make_death(DeathCause::PolicyKill, policy_kill_byte_));
     }
     policy_kill_.reset();
     bad_handle_seen_ = false;

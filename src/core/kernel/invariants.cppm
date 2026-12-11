@@ -734,6 +734,10 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           }
         }
         if (expected != dm->trace_observers) return qstd::Unexpected{InvariantError::TraceObserversMismatch};
+        // A domain has a death cause exactly when it has begun to die (docs/05 §12.1).
+        if ((dm->phase == DomainPhase::Alive) != (dm->death.cause == DeathCause::None)) {
+          return qstd::Unexpected{InvariantError::DeathMismatch};
+        }
       }
     }
     // Verify LeaseRecord tree, range containment & handle counts. The owner may be gone: a

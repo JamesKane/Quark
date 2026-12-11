@@ -177,6 +177,7 @@ QTEST(domain_kill_and_policy_narrowing) {
   QEXPECT(ev.source_kind == static_cast<u16>(Kind::Domain));
   QEXPECT(ev.key == 55u);
   QEXPECT((ev.flags & kEventFlagSourceDead) != 0u);
+  QEXPECT(ev.detail == 2u);  // the death cause rides in the event (docs/05 §12.3): KILLED
 }
 
 // ---------------------------------------------------------------------------
@@ -524,6 +525,7 @@ struct PolicyChild {
   SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
   Optional<SlotIdx<DomainTag>> child{};
   u64 child_dom_h{0};
+  u64 thread_h{0};  // the root's handle to the child's thread
 
   // Boots, creates a child domain with `pol`, and leaves a high-priority child thread running.
   bool start(DomainPolicyWire pol) {
@@ -542,6 +544,7 @@ struct PolicyChild {
     const u64 sp = cfg.user.base.raw + 0x30000u;
     auto tc = invoke_syscall(*k, hw, syscall::kThreadCreate, {child_dom_h, pc, sp, 0u, 0, 0});
     if (!tc || tc->comp.status != Status::Ok) return false;
+    thread_h = tc->comp.r0;
     auto ts = invoke_syscall(*k, hw, syscall::kThreadStart, {tc->comp.r0, *sc, 0u, 0, 0, 0});
     if (!ts || ts->comp.status != Status::Ok) return false;
     auto cur = k->current_thread(CpuId::boot());
@@ -590,6 +593,127 @@ QTEST(policy_deny_and_kill_tears_down_caller) {
   // Teardown completes and the root keeps running
   QREQUIRE(invoke_syscall(*c.k, c.hw, syscall::kTimeNow).has_value());
   QEXPECT(c.k->current_thread(CpuId::boot()) == c.h.root_thread);
+}
+
+// ---------------------------------------------------------------------------
+// Death causes (docs/05 §12): DOMAIN_INFO selectors, THREAD_INFO(EXIT), the obituary ring and the
+// event detail field.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct Death { Status st; u64 r0, r1, r2; };
+
+Death domain_death(PolicyChild& c, u64 sel) {
+  auto r = invoke_syscall(*c.k, c.hw, syscall::kDomainInfo, {c.child_dom_h, sel, 0, 0, 0, 0});
+  if (!r) return {Status::Invalid, 0, 0, 0};
+  return {r->comp.status, r->comp.r0, r->comp.r1, r->comp.r2};
+}
+Death thread_death(PolicyChild& c) {
+  auto r = invoke_syscall(*c.k, c.hw, syscall::kThreadInfo, {c.thread_h, 4u, 0, 0, 0, 0});
+  if (!r) return {Status::Invalid, 0, 0, 0};
+  return {r->comp.status, r->comp.r0, r->comp.r1, r->comp.r2};
+}
+// Lets the dying child finish teardown and be reaped (one step per entry).
+void reap(PolicyChild& c) {
+  for (int i = 0; i < 64; ++i) (void)invoke_syscall(*c.k, c.hw, syscall::kTimeNow);
+}
+constexpr u64 kPhaseDying = 1u, kPhaseDead = 2u;
+
+}  // namespace
+
+QTEST(death_cause_exit_reports_the_exit_code) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+  c.child_syscall(syscall::kThreadExit, {42u, 0, 0, 0, 0, 0});
+  // Through the live record while the domain is still being torn down...
+  Death d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && (d.r0 == kPhaseDying || d.r0 == kPhaseDead) && d.r1 == 1u && d.r2 == 42u);
+  reap(c);
+  // ...and through the obituary ring once the slot is gone (USAGE is REVOKED by then).
+  d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r0 == kPhaseDead && d.r1 == 1u && d.r2 == 42u);
+  QEXPECT(domain_death(c, 0u).st == Status::Revoked);
+  Death t = thread_death(c);
+  QEXPECT(t.st == Status::Ok && t.r0 == 1u && t.r1 == 42u && t.r2 == 0u);
+  Death f = domain_death(c, 2u);
+  QEXPECT(f.st == Status::Ok && f.r0 == 0u && f.r1 == 0u && f.r2 == 0u);  // no fault
+  QEXPECT(domain_death(c, 4u).st != Status::Ok);                            // bad selector
+  QREQUIRE(c.k->check_invariants().has_value());
+}
+
+QTEST(death_cause_policy_kill_names_the_rule) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::DenyAndKill, BadHandleAction::ReturnError)));
+  c.child_syscall(syscall::kDomainCreate, {1u, 1u, 0u, 0, 0, 0});
+  Death d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r1 == 6u && d.r2 == 1u);  // POLICY_KILL, spawn_domain is byte 1
+  reap(c);
+  d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r0 == kPhaseDead && d.r1 == 6u && d.r2 == 1u);
+  Death t = thread_death(c);
+  QEXPECT(t.st == Status::Ok && t.r0 == 2u);  // the thread was killed with its domain
+}
+
+QTEST(death_cause_bad_handle_kill) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::Kill)));
+  c.child_syscall(syscall::kCapInfo, {kForgedHandle, 0, 0, 0, 0, 0});
+  Death d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r1 == 7u);
+  reap(c);
+  QEXPECT(domain_death(c, 1u).r1 == 7u);
+}
+
+QTEST(death_cause_domain_kill_names_the_domain_that_issued_it) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+  // The child (the running thread) kills itself through its self handle: the killer is the child.
+  const u64 self = HandleId::self_handle().raw();
+  auto oid = invoke_syscall(*c.k, c.hw, syscall::kCapInfo, {self, 0, 0, 0, 0, 0});
+  QREQUIRE(oid.has_value() && oid->comp.status == Status::Ok);
+  c.child_syscall(syscall::kDomainKill, {self, 0, 0, 0, 0, 0});
+  QREQUIRE(!c.child_alive());
+  reap(c);
+  Death d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r0 == kPhaseDead && d.r1 == 2u && d.r2 == oid->comp.r2);
+  QEXPECT(thread_death(c).r0 == 2u);
+}
+
+QTEST(death_cause_unhandled_fault_keeps_the_fault) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+  const u64 pc = c.cfg.user.base.raw + 0x20000u;
+  const FaultInfo finfo{FaultClass::MemoryAccess, 2u, 0xDEAD'BEEFull, pc, 0x14u};
+  (void)sim_entry(*c.k, c.hw, CpuId::boot(), EntryFault{finfo});
+  reap(c);
+  Death d = domain_death(c, 1u);
+  QEXPECT(d.st == Status::Ok && d.r0 == kPhaseDead && d.r1 == 3u && d.r2 == static_cast<u64>(FaultClass::MemoryAccess));
+  Death f = domain_death(c, 2u);
+  QEXPECT(f.st == Status::Ok && (f.r0 >> 32u) == static_cast<u64>(FaultClass::MemoryAccess) &&
+          (f.r0 & 0xFFFF'FFFFu) == 2u && f.r1 == 0xDEAD'BEEFull && f.r2 == pc);
+  Death ft = domain_death(c, 3u);
+  QEXPECT(ft.st == Status::Ok && ft.r0 != 0u && ft.r1 == 0x14u);
+  Death t = thread_death(c);
+  QEXPECT(t.st == Status::Ok && t.r0 == 3u && t.r1 == static_cast<u64>(FaultClass::MemoryAccess) && t.r2 == pc);
+}
+
+QTEST(death_obituaries_keep_the_newest_sixteen) {
+  PolicyChild c{};
+  QREQUIRE(c.start(policy_with(PolicyRule::Allow, BadHandleAction::ReturnError)));
+  c.child_syscall(syscall::kThreadExit, {7u, 0, 0, 0, 0, 0});
+  reap(c);
+  QREQUIRE(domain_death(c, 1u).r1 == 1u);
+  // Push the ring past its capacity with unrelated deaths: the child's entry is overwritten.
+  const auto pol = DomainPolicyWire{}.to_bytes();
+  QREQUIRE(c.hw.write_user(c.root_dom, UserPtr::from_raw(kScratchVa).value(), pol).has_value());
+  for (usize i = 0; i < kObituaries; ++i) {
+    auto dc = invoke_syscall(*c.k, c.hw, syscall::kDomainCreate, {1u, 1u, kScratchVa, 0, 0, 0});
+    QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+    QREQUIRE(invoke_syscall(*c.k, c.hw, syscall::kDomainKill, {dc->comp.r0, 0, 0, 0, 0, 0})->comp.status == Status::Ok);
+    reap(c);
+  }
+  QEXPECT(domain_death(c, 1u).st == Status::Revoked);
+  QREQUIRE(c.k->check_invariants().has_value());
 }
 
 QTEST(policy_deny_only_returns_policy_denied) {
@@ -2075,8 +2199,8 @@ QTEST(thread_info_queries) {
   QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {thr, ep->comp.r0, 0, 0, 0, 0})->comp.status == Status::Ok);
   QEXPECT(info(thr, 3)->comp.r2 == object_id(ep->comp.r0));
 
-  // EXIT needs death records (not implemented); bad queries and nonzero tail arguments fail.
-  QEXPECT(info(thr, 4)->comp.status == Status::Unsupported);
+  // EXIT on a live thread reports no cause; bad queries and nonzero tail arguments fail.
+  QEXPECT(info(thr, 4)->comp.status == Status::Ok && info(thr, 4)->comp.r0 == 0u);
   QEXPECT(info(thr, 5)->comp.status != Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kThreadInfo, {thr, 0u, 1u, 0, 0, 0})->comp.status != Status::Ok);
 

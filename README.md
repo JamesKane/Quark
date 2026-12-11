@@ -13,7 +13,7 @@
 > - **SMP (K2):** secondary CPUs on all three ISAs (PSCI, INIT-SIPI-SIPI, IPI-released harts) behind one ticket lock. It is checked by `tests/smp/run.sh`, which is outside `ctest`.
 >
 > **Planned / not yet here:**
-> - Most of the debugging and observability surface ([docs/05](docs/05-debug-and-observability.md)). Only `KSTATS` (all four sets), `THREAD_INFO` (except `EXIT`), kernel event tracing (`TRACE_OPEN`/`CTL`/`READ`), `DomainRight::Debug`, `DomainPolicy.debug` and `SCHED_INFO` exist; `DOMAIN_ENUM`, `DEBUG_ATTACH`, `DEBUG_PEEK`/`POKE`, single-step and breakpoints and death records do not.
+> - Most of the debugging and observability surface ([docs/05](docs/05-debug-and-observability.md)). Only `KSTATS` (all four sets), `THREAD_INFO`, death causes (`DOMAIN_INFO` selectors, the obituary ring and the event `detail` field), kernel event tracing (`TRACE_OPEN`/`CTL`/`READ`), `DomainRight::Debug`, `DomainPolicy.debug` and `SCHED_INFO` exist; `DOMAIN_ENUM`, `DEBUG_ATTACH`, `DEBUG_PEEK`/`POKE`, and single-step and breakpoints do not.
 > - Hardening knobs that change kernel behavior (`QUARK_BENCH_NO_*` only report today), and their guard on amd64/rv64; `quark_bench` has five benchmarks so far ([docs/03 §4](docs/03-wire-abi-and-tooling.md)).
 > - K-bounded step machines on the syscall path (CoW clone/break and bulk region map/unmap/protect still finish within one entry).
 > - Firmware traps (no C++ trap class), and DMA offsets for bus masters with no IOMMU.

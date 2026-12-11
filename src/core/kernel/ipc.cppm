@@ -473,7 +473,8 @@ class KernelIpcBase : protected KernelMemBase {
       SlotIdx<RegTag> reg_idx,
       EventBits bits,
       bool source_dead,
-      Instant when) noexcept {
+      Instant when,
+      u32 detail = 0u) noexcept {
     auto* r = arenas_.regs.get_idx_mut(reg_idx);
     if (r == nullptr) return;
     if (r->ready) {
@@ -484,11 +485,12 @@ class KernelIpcBase : protected KernelMemBase {
       if (source_dead) {
         // The final event is stamped with the time of the source's death.
         r->ready->source_dead = true;
+        r->ready->detail = detail;
         r->ready->since = when;
       }
       return;
     }
-    r->ready = ReadyLink{bits, source_dead, when, qstd::nullopt};
+    r->ready = ReadyLink{bits, source_dead, detail, when, qstd::nullopt};
     auto* ws = arenas_.waitsets.get_idx_mut(ws_idx);
     if (ws == nullptr) return;
     if (ws->ready_tail) {
@@ -601,7 +603,7 @@ class KernelIpcBase : protected KernelMemBase {
       const EventRecord ev{
           .source_kind = static_cast<u16>(wait_source_kind(reg->source)),
           .flags = rl->source_dead ? kEventFlagSourceDead : u16{0},
-          .reserved = 0u,
+          .detail = rl->detail,
           .key = reg->key.raw,
           .bits = rl->bits.raw,
           .timestamp_ns = rl->since.ns,
@@ -704,13 +706,13 @@ class KernelIpcBase : protected KernelMemBase {
   }
 
   template <HwDevice H>
-  void notify_source_dead(H& hw, const WaitSource& source) noexcept {
+  void notify_source_dead(H& hw, const WaitSource& source, u32 detail = 0u) noexcept {
     for (usize i = 0; i < arenas_.regs.high_water(); ++i) {
       auto ridx = *SlotIdx<RegTag>::from_raw(static_cast<u32>(i));
       const auto* reg = arenas_.regs.get_idx(ridx);
       if (reg == nullptr || !(reg->source == source)) continue;
       const SlotIdx<WaitSetTag> ws_idx = reg->waitset;
-      ws_enqueue_ready(ws_idx, ridx, EventBits::none(), true, now_);
+      ws_enqueue_ready(ws_idx, ridx, EventBits::none(), true, now_, detail);
       if (auto ws_id = arenas_.waitsets.gen_id(ws_idx)) {
         try_wake_waitset_waiters(hw, *ws_id);
       }

@@ -225,7 +225,7 @@ struct CapInfo { HandleId h; constexpr bool operator==(const CapInfo&) const noe
 struct DomainCreate { FrameCount frames; ObjectCount objects; qstd::Optional<UserPtr> policy; constexpr bool operator==(const DomainCreate&) const noexcept = default; };
 struct DomainKill { HandleId dom; constexpr bool operator==(const DomainKill&) const noexcept = default; };
 struct DomainSetPolicy { HandleId dom; UserPtr policy; constexpr bool operator==(const DomainSetPolicy&) const noexcept = default; };
-struct DomainInfo { HandleId dom; constexpr bool operator==(const DomainInfo&) const noexcept = default; };
+struct DomainInfo { HandleId dom; u8 selector; constexpr bool operator==(const DomainInfo&) const noexcept = default; };
 struct ThreadCreate { HandleId dom; UserPtr pc; UserPtr sp; u64 arg; constexpr bool operator==(const ThreadCreate&) const noexcept = default; };
 struct ThreadStart { HandleId thread; HandleId sched; StartCpu cpu; constexpr bool operator==(const ThreadStart&) const noexcept = default; };
 struct ThreadExit { u8 code; constexpr bool operator==(const ThreadExit&) const noexcept = default; };
@@ -502,10 +502,11 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       return Request{req::DomainSetPolicy{*d, *p}};
     }
     case syscall::kDomainInfo: {
-      if (auto r = mbz(a, 1); !r) return fail(r.error());
+      if (auto r = mbz(a, 2); !r) return fail(r.error());
+      if (a[1] > 3u) return fail(ValidationError::InvalidOpcode);  // 0 USAGE, 1 PHASE, 2 FAULT, 3 FAULT_THREAD
       auto d = req_handle(a[0]);
       if (!d) return fail(d.error());
-      return Request{req::DomainInfo{*d}};
+      return Request{req::DomainInfo{*d, static_cast<u8>(a[1])}};
     }
     case syscall::kThreadCreate: {
       if (auto r = mbz(a, 4); !r) return fail(r.error());

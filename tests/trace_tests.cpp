@@ -638,7 +638,9 @@ QTEST(domain_kill_syscall_records_kill_then_dead) {
   auto dead = Fx::only(r, trace_event::kDomainDead);
   QREQUIRE(kill.size() == 1u && dead.size() == 1u);
   QEXPECT(kill[0].a0 == child_oid && dead[0].a0 == child_oid && kill[0].seq < dead[0].seq);
-  QEXPECT(kill[0].a1 == 0u && dead[0].a1 == 0u);  // cause records are not implemented (docs/05 §12)
+  // docs/05 §12.1: KILLED, and the detail names the domain whose handle issued the kill (the root).
+  QEXPECT(kill[0].a1 == 2u && dead[0].a1 == 2u && kill[0].a2 == 0u);
+  QEXPECT(dead[0].a2 == f.object_id(f.h.self_domain.raw()));
 }
 
 QTEST(memory_and_irq_events) {

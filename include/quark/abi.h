@@ -15,7 +15,7 @@
 #endif
 
 #define QUARK_ABI_VERSION 1u
-#define QUARK_ABI_SHA256 "34fc2702bfa360ce64977cafc663af550914fb28499710965d39759d296255d9"
+#define QUARK_ABI_SHA256 "211cec384cf9e5899319701162089be86fb547a62c6711c9b4ad8c8659419a3a"
 #define QUARK_BOOT_MAGIC UINT64_C(0x515541524B424F4F)
 #define QUARK_HANDLE_SELF (UINT64_C(1) << 32)
 #define QUARK_MAX_BATCH 64u
@@ -221,7 +221,7 @@ typedef struct {
 typedef struct {
   uint16_t source_kind;
   uint16_t flags;
-  uint32_t reserved;
+  uint32_t detail;
   uint64_t key;
   uint64_t bits;
   uint64_t timestamp_ns;
@@ -330,7 +330,7 @@ QUARK_STATIC_ASSERT(sizeof(quark_event_record_t) == 32, "quark_event_record_t si
 QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_event_record_t) == 8, "quark_event_record_t align");
 QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, source_kind) == 0x0, "quark_event_record_t.source_kind offset");
 QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, flags) == 0x2, "quark_event_record_t.flags offset");
-QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, reserved) == 0x4, "quark_event_record_t.reserved offset");
+QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, detail) == 0x4, "quark_event_record_t.detail offset");
 QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, key) == 0x8, "quark_event_record_t.key offset");
 QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, bits) == 0x10, "quark_event_record_t.bits offset");
 QUARK_STATIC_ASSERT(offsetof(quark_event_record_t, timestamp_ns) == 0x18, "quark_event_record_t.timestamp_ns offset");

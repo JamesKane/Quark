@@ -79,7 +79,7 @@ struct XorShift64 {
 QTEST(abi_manifest_sha256_is_canonical) {
   QEXPECT(AbiManifest::kVersion == 1u);
   QEXPECT(std::strcmp(AbiManifest::kSha256,
-                      "34fc2702bfa360ce64977cafc663af550914fb28499710965d39759d296255d9") == 0);
+                      "211cec384cf9e5899319701162089be86fb547a62c6711c9b4ad8c8659419a3a") == 0);
 }
 
 QTEST(swift_golden_vectors_match_100_percent) {
@@ -117,7 +117,7 @@ QTEST(must_be_zero_table_all_66_syscalls) {
       3,  // 0x06 domain_create
       1,  // 0x07 domain_kill
       2,  // 0x08 domain_set_policy
-      1,  // 0x09 domain_info
+      2,  // 0x09 domain_info (handle, selector)
       4,  // 0x0A thread_create
       3,  // 0x0B thread_start
       1,  // 0x0C thread_exit

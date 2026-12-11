@@ -245,7 +245,7 @@ field quark_msg_block_t.data offset=0x30
 struct quark_event_record_t size=32 align=8
 field quark_event_record_t.source_kind offset=0x0
 field quark_event_record_t.flags offset=0x2
-field quark_event_record_t.reserved offset=0x4
+field quark_event_record_t.detail offset=0x4
 field quark_event_record_t.key offset=0x8
 field quark_event_record_t.bits offset=0x10
 field quark_event_record_t.timestamp_ns offset=0x18

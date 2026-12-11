@@ -311,7 +311,7 @@ class KernelMemBase : protected KernelStateBase {
     // W^X exec minting also requires DomainPolicy::exec_mint == Allow
     if (out_prot == PageProt::ReadExec && src.max_prot != PageProt::ReadExec) {
       const auto* d = arenas_.domains.get_idx(dom.idx);
-      if (d == nullptr || policy_denies(dom.idx, d->policy.exec_mint)) {
+      if (d == nullptr || policy_denies(dom.idx, d->policy.exec_mint, 0u)) {
         return qstd::Unexpected{SyscallError{PolicyError::Denied}};
       }
     }

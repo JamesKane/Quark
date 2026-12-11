@@ -909,7 +909,7 @@ class KernelHwBase : protected KernelIpcBase {
         qstd::Overloaded{
             [&](const req::LeaseMint& r) noexcept {
               const auto* d = arenas_.domains.get_idx(dom.idx);
-              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease)) {
+              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease, 2u)) {
                 err(PolicyError::Denied); return;
               }
               auto pres = resolve_lease(dom.idx, r.parent, LeaseRights(LeaseRight::MintChild));
@@ -1036,7 +1036,7 @@ class KernelHwBase : protected KernelIpcBase {
             // takes the authority that minted it, and only before LEASE_GRANT.
             [&](const req::LeaseAddRange& r) noexcept {
               const auto* d = arenas_.domains.get_idx(dom.idx);
-              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease)) {
+              if (d == nullptr || policy_denies(dom.idx, d->policy.hardware_lease, 2u)) {
                 err(PolicyError::Denied); return;
               }
               auto pres = resolve_lease(dom.idx, r.parent, LeaseRights(LeaseRight::MintChild));
@@ -1210,7 +1210,7 @@ class KernelHwBase : protected KernelIpcBase {
               // Swift `sysPartMint`: MintPart on a Held lease whose RID range holds `rid`
               // (`INVALID`), one object of the lease's quota. No MSI or duplicate-RID check.
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
-              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease, 2u)) {
                 err(PolicyError::Denied); return;
               }
               auto lres = resolve_lease(dom.idx, r.lease, LeaseRights(LeaseRight::MintPart));
@@ -1253,7 +1253,7 @@ class KernelHwBase : protected KernelIpcBase {
               // part's RID, its MSI lines as budget, quota 8), held by the caller. The part handle
               // is consumed and the function set to `Decode`.
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
-              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease, 2u)) {
                 err(PolicyError::Denied); return;
               }
               auto pres = resolve_part(dom.idx, r.part, PartRights(PartRight::Claim));
@@ -1333,7 +1333,7 @@ class KernelHwBase : protected KernelIpcBase {
 
             [&](const req::HwMintReq& r) noexcept {
               const auto* dom_rec = arenas_.domains.get_idx(dom.idx);
-              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease)) {
+              if (dom_rec == nullptr || policy_denies(dom.idx, dom_rec->policy.hardware_lease, 2u)) {
                 err(PolicyError::Denied); return;
               }
               const u64 gran = granule_bytes(config_.granule);
