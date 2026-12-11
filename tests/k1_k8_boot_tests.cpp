@@ -19,6 +19,7 @@ void arch_console_write(const char*) {}
 [[noreturn]] void arch_poweroff(uint8_t) { __builtin_trap(); }
 }
 
+#include "acpi_bundle.hpp"
 #include "bare_metal_runtime.hpp"
 #include "fdt_window.hpp"
 #include "uefi_handoff.hpp"
@@ -679,8 +680,77 @@ void test_k8_fdt_placement() {
   CHECK(buf[110] == 0u && buf[10u + 4095u] == 0u && buf[10u + 4096u] == 0xAAu);
 }
 
+void test_acpi_bundle_packing() {
+  using namespace quark::arch;
+  // Build synthetic ACPI 2.0 RAM image with RSDP v2 -> XSDT -> {MCFG, APIC, DMAR}
+  std::vector<u8> ram(16384u, 0u);
+  auto put32 = [&](usize off, u32 v) {
+    for (usize i = 0; i < 4; ++i) ram[off + i] = static_cast<u8>((v >> (i * 8u)) & 0xFFu);
+  };
+  auto put64 = [&](usize off, u64 v) {
+    for (usize i = 0; i < 8; ++i) ram[off + i] = static_cast<u8>((v >> (i * 8u)) & 0xFFu);
+  };
+  auto fix_csum = [&](usize off, usize len, usize csum_off) {
+    ram[off + csum_off] = 0u;
+    u8 s = 0u;
+    for (usize i = 0; i < len; ++i) s = static_cast<u8>(s + ram[off + i]);
+    ram[off + csum_off] = static_cast<u8>(0u - s);
+  };
+  auto make_sdt = [&](usize off, const char sig[4], u32 len) {
+    for (usize i = 0; i < 4; ++i) ram[off + i] = static_cast<u8>(sig[i]);
+    put32(off + 4u, len);
+    ram[off + 8u] = 1u;
+    std::memcpy(&ram[off + 10u], "ATHNOR", 6u);
+    fix_csum(off, len, 9u);
+  };
+
+  constexpr u64 kBase = 0x0010'0000ull;
+  make_sdt(0x1000u, "MCFG", 60u);
+  make_sdt(0x1200u, "APIC", 56u);
+  make_sdt(0x1400u, "DMAR", 64u);
+
+  // XSDT at 0x0800 pointing to MCFG, APIC, DMAR
+  constexpr u32 kXsdtLen = 36u + 3u * 8u;
+  std::memcpy(&ram[0x0800u], "XSDT", 4u);
+  put32(0x0800u + 4u, kXsdtLen);
+  ram[0x0800u + 8u] = 1u;
+  put64(0x0800u + 36u, kBase + 0x1000u);
+  put64(0x0800u + 44u, kBase + 0x1200u);
+  put64(0x0800u + 52u, kBase + 0x1400u);
+  fix_csum(0x0800u, kXsdtLen, 9u);
+
+  // RSDP v2 at 0x0100
+  std::memcpy(&ram[0x0100u], "RSD PTR ", 8u);
+  std::memcpy(&ram[0x0109u], "QUARK!", 6u);
+  ram[0x010Fu] = 2u;
+  put32(0x0114u, 36u);
+  put64(0x0118u, kBase + 0x0800u);
+  fix_csum(0x0100u, 20u, 8u);
+  fix_csum(0x0100u, 36u, 32u);
+
+  auto reader = [&](u64 pa, usize len) noexcept -> const u8* {
+    if (pa < kBase || pa - kBase + len > ram.size()) return nullptr;
+    return ram.data() + (pa - kBase);
+  };
+  std::vector<u8> bundle(kAcpiBundleMaxBytes, 0xCCu);
+  const usize packed = pack_acpi_bundle_with(reader, kBase + 0x0100u, bundle.data(), bundle.size());
+  CHECK(packed == 4096u);
+  AcpiBundleHeader hdr{};
+  std::memcpy(&hdr, bundle.data(), sizeof(hdr));
+  CHECK(hdr.magic == kAcpiBundleMagic);
+  CHECK(hdr.version == kAcpiBundleVersion);
+  CHECK(hdr.table_count == 3u);
+  CHECK(hdr.rsdp_rev == 2u);
+  CHECK(std::memcmp(hdr.rsdp_oem, "QUARK!", 6u) == 0);
+
+  // Corrupt RSDP checksum must be rejected
+  ram[0x0100u + 8u] ^= 0x55u;
+  CHECK(pack_acpi_bundle_with(reader, kBase + 0x0100u, bundle.data(), bundle.size()) == 0u);
+}
+
 int main() {
   test_k8_fdt_placement();
+  test_acpi_bundle_packing();
   test_k8_board_lease_and_root_image();
   test_k4_pci_ecam_and_boot_config();
   test_uefi_handoff_address_check();

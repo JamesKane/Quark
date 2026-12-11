@@ -115,7 +115,7 @@ _start:
     .code64
     .type _start64, %function
 _start64:
-    xorq %r12, %r12
+    movl %ebx, %r12d                  // Preserve PVH hvm_start_info* (zero-extended into r12)
     xorl %r13d, %r13d                 // not a UEFI entry
     jmp  _start64_common
     .size _start64, . - _start64

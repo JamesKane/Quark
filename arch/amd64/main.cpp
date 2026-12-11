@@ -8,6 +8,7 @@ import quark.std;
 import quark.abi;
 import quark.core;
 
+#include "acpi_bundle.hpp"
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "kernel_wx.hpp"
@@ -269,6 +270,10 @@ using Amd64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxDomains, kMaxThreads, kMaxMemories, kMaxPageChunks, kMaxRegions, kMaxMappings,
     kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
     kMaxHwObjects, kMaxWaitSets>;
+
+// Dedicated window for the read-only ACPI bundle copy (both profiles leave this RAM unused).
+constexpr u64 kAcpiCopyPa = 0x0560'0000ull;
+static_assert(kAcpiCopyPa + quark::arch::kAcpiBundleMaxBytes <= kWxDefaultRamBytes);
 
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
@@ -1193,19 +1198,34 @@ extern "C" [[noreturn]] void amd64_ring0_panic(
 
 extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   BareMetalConsole console{};
-  if (const auto* uefi = try_parse_uefi_handoff(boot_arg, 0x0010'0000ull, kWxDefaultRamBytes)) {
-    console.console_write("QUARK-AMD64 UEFI HANDOFF OK acpi=");
-    write_hex64(uefi->acpi_rsdp_pa);
-    console.console_write(" fb=");
-    write_hex64(uefi->fb_pa);
-    console.console_write(" mmap=");
-    write_dec(uefi->mmap_entries);
-    console.console_write("\n");
-  } else if (via_uefi != 0u) {
-    console.console_write("QUARK-AMD64 UEFI HANDOFF REJECTED (bad, or above 128 MiB) at ");
-    write_hex64(boot_arg);
-    console.console_write("\n");
+  u64 acpi_rsdp_pa = 0u;
+  if (via_uefi != 0u) {
+    if (const auto* uefi = try_parse_uefi_handoff(boot_arg, 0x0010'0000ull, kWxDefaultRamBytes)) {
+      console.console_write("QUARK-AMD64 UEFI HANDOFF OK acpi=");
+      write_hex64(uefi->acpi_rsdp_pa);
+      console.console_write(" fb=");
+      write_hex64(uefi->fb_pa);
+      console.console_write(" mmap=");
+      write_dec(uefi->mmap_entries);
+      console.console_write("\n");
+      acpi_rsdp_pa = uefi->acpi_rsdp_pa;
+    } else {
+      console.console_write("QUARK-AMD64 UEFI HANDOFF REJECTED (bad, or above 128 MiB) at ");
+      write_hex64(boot_arg);
+      console.console_write("\n");
+    }
+  } else {
+    // PVH hvm_start_info RSDP (if present), else legacy BIOS 0xE0000..0xFFFFF scan.
+    acpi_rsdp_pa = extract_pvh_rsdp(boot_arg, 0x0000'1000ull, 0x4000'0000ull);
+    if (acpi_rsdp_pa == 0u) acpi_rsdp_pa = find_bios_rsdp();
   }
+  // Pack verified ACPI tables into kAcpiCopyPa BEFORE kernel W^X narrows RAM to 128 MiB!
+  usize acpi_bundle_bytes = 0u;
+  if (acpi_rsdp_pa != 0u) {
+    acpi_bundle_bytes = pack_acpi_bundle(acpi_rsdp_pa, reinterpret_cast<u8*>(kAcpiCopyPa),
+                                         kAcpiBundleMaxBytes, 0x0000'1000ull, 0x4000'0000ull);
+  }
+  (void)acpi_bundle_bytes;
   amd64_init_cpu_tables();
   if (!init_and_verify_kernel_wx()) {
     console.console_write("QUARK-AMD64 KERNEL W^X FAIL\n");
@@ -1253,6 +1273,10 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg, uint64_t via_uefi) {
   }
   cfg.init_pc = *UserPtr::from_raw(*entry_pc);
   cfg.init_sp = *UserPtr::from_raw(0x0001'7EF1'0000ull);  // 64 KiB Ring 3 stack below child stacks
+  if (acpi_bundle_bytes >= 4096u) {
+    cfg.board_mmio1 = PhysRange::create(PhysAddr{kAcpiCopyPa}, acpi_bundle_bytes);
+    cfg.board_mmio1_read_only = true;
+  }
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kAmd64PciMmioBase}, kAmd64PciMmioSize);
   // Above 4 GiB, lease only what firmware gave PCI: a fixed range there would take in RAM.
   {

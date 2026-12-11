@@ -8,6 +8,7 @@ import quark.std;
 import quark.abi;
 import quark.core;
 
+#include "acpi_bundle.hpp"
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
 #include "fdt_window.hpp"
@@ -1158,6 +1159,7 @@ void print_qbench_banner() noexcept {
 extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
   BareMetalConsole console{};
   uint64_t dtb_pa = boot_arg;
+  uint64_t acpi_rsdp_pa = 0u;
   [[maybe_unused]] bool from_uefi = false;
   if (const auto* uefi =
           try_parse_uefi_handoff(boot_arg, kArm64RamBase, kArm64RamBase + kWxDefaultRamBytes)) {
@@ -1171,8 +1173,17 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
     // After a handoff the firmware's word is final: no FDT means none, not a leftover in RAM.
     from_uefi = true;
     dtb_pa = (uefi->flags & kUefiFlagHasDtb) != 0u ? uefi->dtb_pa : 0u;
+    acpi_rsdp_pa = (uefi->flags & kUefiFlagHasAcpi) != 0u ? uefi->acpi_rsdp_pa : 0u;
+  }
+  // If UEFI passed ACPI without an FDT, pack verified ACPI tables into kFdtCopyPa BEFORE W^X narrows RAM.
+  usize acpi_bundle_bytes = 0u;
+  if (from_uefi && dtb_pa == 0u && acpi_rsdp_pa != 0u) {
+    acpi_bundle_bytes = pack_acpi_bundle(acpi_rsdp_pa, reinterpret_cast<u8*>(kFdtCopyPa),
+                                         kAcpiBundleMaxBytes, kArm64RamBase,
+                                         kArm64RamBase + 0x4000'0000ull);
   }
   (void)dtb_pa;
+  (void)acpi_bundle_bytes;
   arm64_install_vectors();
   if (!init_and_verify_kernel_wx()) {
     boot_fail("QUARK-ARM64 KERNEL W^X FAIL\n", "kernel w^x", 2);
@@ -1274,6 +1285,9 @@ extern "C" [[noreturn]] void kmain(uint64_t boot_arg) {
       const u64 aligned = (static_cast<u64>(found_tsz) + 4095ull) & ~4095ull;
       copy_fdt(reinterpret_cast<u8*>(kFdtCopyPa), reinterpret_cast<const u8*>(found_pa), found_tsz);
       cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, aligned);
+      cfg.board_mmio1_read_only = true;
+    } else if (acpi_bundle_bytes >= 4096u) {
+      cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, acpi_bundle_bytes);
       cfg.board_mmio1_read_only = true;
     }
   }
