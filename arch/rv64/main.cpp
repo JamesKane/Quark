@@ -13,6 +13,7 @@ import quark.core;
 #include "fdt_window.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
+#include "riscv_iommu.hpp"
 #include "syscall_abi.hpp"
 #include "rv64_state_check.hpp"
 
@@ -186,13 +187,18 @@ static_assert(kFdtCopyPa + quark::arch::kFdtWindowBytes <= kRv64RamBase + kWxDef
 constexpr u64 kM0ArenasPa = kRv64RamBase + 0x0080'0000ull;    // 8 MiB arena backing
 constexpr u64 kM0PtPoolPa = kRv64RamBase + 0x0100'0000ull;    // 4 MiB page-table pool
 constexpr u64 kM0PhysPoolPa = kRv64RamBase + 0x0140'0000ull;  // 64 MiB user physical frames
+constexpr u64 kM0IommuPa = kRv64RamBase + 0x0560'0000ull;     // 2 MiB RISC-V IOMMU v1.0 tables
+using Rv64IommuBacking = quark::arch::riscv_iommu::RiscvIommuBacking<kMaxHwObjects, 256u>;
+using Rv64IommuDriver = quark::arch::riscv_iommu::RiscvIommuDriver<kMaxHwObjects, 256u>;
 static_assert(sizeof(Rv64ArenaBacking) <= 0x0080'0000ull, "m0 arenas exceed 8 MiB window");
 static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 MiB window");
-static_assert(kM0PhysPoolPa + kMaxFrames * kPageSize <= kRv64RamBase + kWxDefaultRamBytes,
-              "m0 frame pool exceeds 128 MiB QEMU RAM");
+static_assert(sizeof(Rv64IommuBacking) <= 0x0020'0000ull, "m0 IOMMU backing exceeds 2 MiB window");
+static_assert(kM0IommuPa + sizeof(Rv64IommuBacking) <= kRv64RamBase + kWxDefaultRamBytes,
+              "m0 IOMMU backing exceeds 128 MiB QEMU RAM");
 static_assert(kM0PtPoolPa >= kM0ArenasPa + sizeof(Rv64ArenaBacking) &&
               kM0PhysPoolPa >= kM0PtPoolPa + kMaxPtPages * kPageSize &&
-              kFdtCopyPa >= kM0PhysPoolPa + kMaxFrames * kPageSize,
+              kFdtCopyPa >= kM0PhysPoolPa + kMaxFrames * kPageSize &&
+              kM0IommuPa >= kFdtCopyPa + quark::arch::kFdtWindowBytes,
               "m0 memory windows overlap");
 
 inline Rv64ArenaBacking& arenas_backing() noexcept {
@@ -254,6 +260,9 @@ struct Rv64Hw {
   Array<u8, kMaxPlicIrqs> irq_to_line{};  // 0 = unrouted, else slot_index + 1
   u64 ecam_base{0};
   u8 ecam_max_bus{0};
+#ifdef QUARK_CAPACITY_M0
+  Rv64IommuDriver iommu{};
+#endif
   u64 next_epoch{0};
   u32 umode_timer_irqs{0};
   u32 idle_timer_irqs{0};
@@ -644,7 +653,28 @@ struct Rv64Hw {
     return IoSyncToken{0};
   }
 
-  // No IOMMU driver on QEMU virt bringup yet; do NOT claim DMA confinement!
+#ifdef QUARK_CAPACITY_M0
+  IoCaps io_caps() const noexcept { return iommu.io_caps(); }
+  Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag> dctx, Rid rid) noexcept {
+    return iommu.io_bind(dctx, rid);
+  }
+  Expected<void, ResourceError> io_map(
+      SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg, PhysFrame frame, DeviceAccess access) noexcept {
+    auto pa = frame_to_pa(frame);
+    if (!pa) return Unexpected{ResourceError::ArenaExhausted};
+    return iommu.io_map(dctx, iova_pg, *pa, access);
+  }
+  void io_unmap(SlotIdx<DeviceCtxTag> dctx, IoPage iova_pg) noexcept {
+    iommu.io_unmap(dctx, iova_pg);
+  }
+  IoSyncToken io_block(SlotIdx<DeviceCtxTag> dctx) noexcept { return iommu.io_block(dctx); }
+  IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> dctx) noexcept {
+    return iommu.io_invalidate(dctx);
+  }
+  SyncStatus sync_status(IoSyncToken tok) const noexcept { return iommu.sync_status(tok); }
+  Optional<IoFault> io_next_fault() noexcept { return iommu.io_next_fault(); }
+#else
+  // No IOMMU driver on bench-1 smoke profile; do NOT claim DMA confinement!
   IoCaps io_caps() const noexcept { return IoCaps{false, 38u, false}; }
   Expected<void, ResourceError> io_bind(SlotIdx<DeviceCtxTag>, Rid) noexcept { return {}; }
   Expected<void, ResourceError> io_map(
@@ -656,6 +686,7 @@ struct Rv64Hw {
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag>) noexcept { return IoSyncToken{0}; }
   SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
   Optional<IoFault> io_next_fault() noexcept { return nullopt; }
+#endif
 
   // -------------------------------------------------------------------------
   // HwDevice: Thread state (General GPRs + FP f0..f31/fcsr)
@@ -791,18 +822,20 @@ KernelWxLayout make_rv64_wx_layout() noexcept {
 }
 
 bool verify_rv64_root_l2() noexcept {
-  const u64 mmio = g_kern_l2[0];
-  if ((mmio & (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW)) !=
-          (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW) ||
-      (mmio & (Rv64KernelWxTraits::kU | Rv64KernelWxTraits::kX)) != 0u) {
-    return false;
+  for (usize idx = 0u; idx < 2u; ++idx) {
+    const u64 mmio = g_kern_l2[idx];
+    if ((mmio & (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW)) !=
+            (Rv64KernelWxTraits::kV | Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW) ||
+        (mmio & (Rv64KernelWxTraits::kU | Rv64KernelWxTraits::kX)) != 0u) {
+      return false;
+    }
   }
   if (!Rv64KernelWxTraits::is_valid_dir(g_kern_l2[2], true) ||
       Rv64KernelWxTraits::dir_target_pa(g_kern_l2[2]) != reinterpret_cast<u64>(g_kern_l1)) {
     return false;
   }
   for (usize i = 0; i < 512; ++i) {
-    if (i == 0u || i == 2u) continue;
+    if (i == 0u || i == 1u || i == 2u) continue;
     if (g_kern_l2[i] != 0u) return false;
   }
   return true;
@@ -813,6 +846,10 @@ bool init_and_verify_kernel_wx() noexcept {
   if (!build_kernel_wx_tables<Rv64KernelWxTraits>(layout, g_kern_l1, g_kern_l0)) return false;
 
   g_kern_l2[0] = boot_l2_table[0];  // 0x0000'0000..0x3FFF'FFFF: MMIO RW+NX, U=0, G=1
+  // 0x4000'0000..0x7FFF'FFFF: PCI MMIO window RW+NX, U=0, G=1 (for RISC-V IOMMU BAR0)
+  g_kern_l2[1] = ((kRv64PciMmioBase >> 12u) << 10u) | Rv64KernelWxTraits::kV |
+                 Rv64KernelWxTraits::kR | Rv64KernelWxTraits::kW | Rv64KernelWxTraits::kG |
+                 Rv64KernelWxTraits::kA | Rv64KernelWxTraits::kD;
   g_kern_l2[2] = Rv64KernelWxTraits::encode_fine_dir(reinterpret_cast<u64>(g_kern_l1), true);
 
   // Verify the entire page table BEFORE switching satp!
@@ -946,6 +983,16 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
         [](Rid r, u16 o, AccessWidth w) noexcept { return g_hw.config_read(r, o, w); },
         [](Rid r, u16 o, AccessWidth w, u32 v) noexcept { g_hw.config_write(r, o, w, v); },
         kRv64PciMmioBase, kRv64PciMmioLen);
+    // K4: Probe & initialize RISC-V IOMMU v1.0 PCI device if attached
+    const u64 iommu_bar0 = quark::arch::riscv_iommu::probe_pci_riscv_iommu_bar0(
+        [](Rid r, u16 o, AccessWidth w) noexcept { return g_hw.config_read(r, o, w); },
+        [](Rid r, u16 o, AccessWidth w, u32 v) noexcept { g_hw.config_write(r, o, w, v); });
+    if (iommu_bar0 >= kRv64PciMmioBase && iommu_bar0 + 0x1000ull <= kRv64PciMmioBase + kRv64PciMmioLen) {
+      if (g_hw.iommu.init(quark::arch::riscv_iommu::DirectRiscvIommuMmio{iommu_bar0},
+                          reinterpret_cast<Rv64IommuBacking*>(kM0IommuPa))) {
+        console.console_write("QUARK-RV64 IOMMU OK\n");
+      }
+    }
   }
 #endif
 
