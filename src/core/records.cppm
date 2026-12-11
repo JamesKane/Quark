@@ -506,7 +506,7 @@ struct ThreadRecord {
 
 struct SuspendRecord {
   GenId<ThreadTag> target;
-  SlotIdx<DomainTag> charged;
+  GenId<DomainTag> charged;  // generation too: the token can outlive this domain
   SuspendMode mode{SuspendMode::Immediate};
   constexpr bool operator==(const SuspendRecord&) const noexcept = default;
 };

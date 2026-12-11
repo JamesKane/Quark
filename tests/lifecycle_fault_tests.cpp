@@ -1702,4 +1702,79 @@ QTEST(cap_destroy_through_a_stale_handle_is_refused) {
         MemoryRights::all().bits);
 }
 
+// A suspend token that outlives its suspender must not refund whoever reuses the domain slot.
+QTEST(suspend_token_never_refunds_the_slots_next_domain) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  const auto child_dom = SlotIdx<DomainTag>::from_raw(1).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  const u64 self = HandleId::self_handle().raw();
+
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 12u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 d_h = dc->comp.r0;
+  QREQUIRE(hw.map(child_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF001'0000ull}}, PageProt::ReadWrite,
+                  CoherenceClass::Cached).has_value());
+
+  const auto give = [&](u64 src, u16 mask) -> u64 {  // copy a root handle into the child
+    Array<u8, CopyItem::kSize> item{};
+    write_u16_le(Span<u8>(item), 0x04, mask);
+    write_u64_le(Span<u8>(item), 0x08, src);
+    QEXPECT(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+    auto r = invoke_syscall(k, hw, syscall::kCapCopy, {d_h, kScratchVa, 1u, 0, 0, 0});
+    QEXPECT(r.has_value() && r->comp.r0 == 1u);
+    QEXPECT(hw.read_user(root_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+    return read_u64_le(Span<u8>(item), 0x10);
+  };
+
+  // A root thread to be suspended, and a higher-priority child thread to do the suspending.
+  auto target = invoke_syscall(k, hw, syscall::kThreadCreate, {self, pc, sp, 0u, 0, 0});
+  QREQUIRE(target.has_value() && target->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {target->comp.r0, h.root_sched.raw(), 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  const u64 target_in_d = give(target->comp.r0, ThreadRights::all().bits);
+  const u64 root_in_d = give(self, DomainRights::all().bits);
+  auto worker = invoke_syscall(k, hw, syscall::kThreadCreate, {d_h, pc, sp, 0u, 0, 0});
+  QREQUIRE(worker.has_value() && worker->comp.status == Status::Ok);
+  auto prio = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(prio.has_value());
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {worker->comp.r0, *prio, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+
+  auto sus = invoke_syscall(k, hw, syscall::kThreadSuspend, {target_in_d, 0u, 0, 0, 0, 0});
+  QREQUIRE(sus.has_value() && sus->comp.status == Status::Ok);
+  Array<u8, CopyItem::kSize> item{};
+  write_u16_le(Span<u8>(item), 0x04, TokenRights::all().bits);
+  write_u64_le(Span<u8>(item), 0x08, sus->comp.r0);
+  QREQUIRE(hw.write_user(child_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+  auto tr = invoke_syscall(k, hw, syscall::kCapTransfer, {root_in_d, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(tr.has_value() && tr->comp.r0 == 1u);
+  QREQUIRE(hw.read_user(child_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+  const u64 token = read_u64_le(Span<u8>(item), 0x10);
+  (void)sim_entry(k, hw, CpuId::boot(), EntrySyscall{syscall::kThreadExit, {0, 0, 0, 0, 0, 0}});
+
+  auto next = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(next.has_value() && next->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadCreate, {next->comp.r0, pc, sp, 0u, 0, 0})->comp.status ==
+           Status::Ok);
+  const auto* nd = k.arenas().domains.get_idx(child_dom);
+  QREQUIRE(nd != nullptr);  // the new domain took the dead one's slot
+  const u32 used = nd->budget.objects.used().raw;
+
+  Array<u8, CloseItem::kSize> cl{};
+  write_u64_le(Span<u8>(cl), 0x08, token);
+  QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), cl).has_value());
+  auto closed = invoke_syscall(k, hw, syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0});
+  QREQUIRE(closed.has_value() && closed->comp.r0 == 1u);
+  QEXPECT(k.arenas().domains.get_idx(child_dom)->budget.objects.used().raw == used);
+}
+
 QTEST_MAIN("lifecycle_fault")

@@ -554,7 +554,8 @@ class KernelLifecycleBase : protected KernelHwBase {
     if (!rec_res) return;
     const SuspendRecord rec = **rec_res;
     arenas_.suspends.release(id.idx);
-    refund_objects(rec.charged, 1u);
+    // C++ deviation: a dead suspender is not refunded through whatever reuses its slot.
+    if (arenas_.domains.names(rec.charged)) refund_objects(rec.charged.idx, 1u);
 
     if (auto t = arenas_.threads.get_mut(rec.target)) {
       const Priority prio = (*t)->prio.effective();
@@ -1561,7 +1562,7 @@ class KernelLifecycleBase : protected KernelHwBase {
               const u16 next_cnt = static_cast<u16>(cur_cnt + 1u);
 
               if (auto c = charge_objects(dom.idx, 1u); !c) { err(c.error()); return; }
-              auto tok_id = arenas_.suspends.alloc(SuspendRecord{tres->id, dom.idx, r.mode});
+              auto tok_id = arenas_.suspends.alloc(SuspendRecord{tres->id, dom, r.mode});
               if (!tok_id) { refund_objects(dom.idx, 1u); err(tok_id.error()); return; }
               auto h = cap_insert(dom.idx, SuspendCap{*tok_id, TokenRights::all()});
               if (!h) {

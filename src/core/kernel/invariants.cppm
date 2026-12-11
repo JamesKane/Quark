@@ -442,7 +442,7 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
         }
         for (usize j = 0; j < arenas_.suspends.high_water(); ++j) {
           auto sidx = *SlotIdx<SuspendTag>::from_raw(static_cast<u32>(j));
-          if (const auto* sr = arenas_.suspends.get_idx(sidx); sr != nullptr && sr->charged == didx) {
+          if (const auto* sr = arenas_.suspends.get_idx(sidx); sr != nullptr && sr->charged.idx == didx && arenas_.domains.names(sr->charged)) {
             ++actual_objects;
           }
         }
