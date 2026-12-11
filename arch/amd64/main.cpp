@@ -836,7 +836,7 @@ struct Amd64Hw {
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> dctx) noexcept {
     return vtd.io_invalidate(dctx);
   }
-  SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
+  SyncStatus sync_status(IoSyncToken tok) const noexcept { return vtd.sync_status(tok); }
   Optional<IoFault> io_next_fault() noexcept { return vtd.io_next_fault(); }
 #else
   // No IOMMU driver on bench-1 smoke profile; do NOT claim DMA confinement!

@@ -177,8 +177,12 @@ class VtdDriver {
     backing_->ctx_rid[ci] = rid.raw;
     mmio_.barrier();
 
-    (void)invalidate_context_global();
-    (void)invalidate_iotlb_domain(did);
+    if (!invalidate_context_global() || !invalidate_iotlb_domain(did)) {
+      // Stale translations may survive: leave the device blocked rather than report success.
+      backing_->bus0_ctx[devfn] = ContextEntry{};
+      mmio_.barrier();
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     return {};
   }
 
@@ -209,23 +213,31 @@ class VtdDriver {
 
   quark::abi::IoSyncToken io_invalidate(
       quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx) noexcept {
+    bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx) {
       mmio_.barrier();
-      (void)invalidate_iotlb_domain(static_cast<u16>(dctx.index() + 1u));
+      ok = invalidate_iotlb_domain(static_cast<u16>(dctx.index() + 1u));
     }
-    return quark::abi::IoSyncToken{++next_token_};
+    return make_token(ok);
   }
 
   quark::abi::IoSyncToken io_block(
       quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx) noexcept {
+    bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx && backing_->ctx_bound[dctx.index()]) {
       const usize devfn = static_cast<usize>(backing_->ctx_rid[dctx.index()] & 0xFFu);
       backing_->bus0_ctx[devfn] = ContextEntry{};  // P = 0 -> block all DMA
       mmio_.barrier();
-      (void)invalidate_context_global();
-      (void)invalidate_iotlb_domain(static_cast<u16>(dctx.index() + 1u));
+      ok = invalidate_context_global();
+      ok = invalidate_iotlb_domain(static_cast<u16>(dctx.index() + 1u)) && ok;
     }
-    return quark::abi::IoSyncToken{++next_token_};
+    return make_token(ok);
+  }
+
+  // Invalidations complete (or time out) before the token is returned, so its low bit carries the
+  // outcome. A raw 0 (no IOMMU work, e.g. line_unroute) reads as Done.
+  quark::core::SyncStatus sync_status(quark::abi::IoSyncToken tok) const noexcept {
+    return (tok.raw & 1u) != 0u ? quark::core::SyncStatus::Failed : quark::core::SyncStatus::Done;
   }
 
   qstd::Optional<quark::core::IoFault> io_next_fault() noexcept {
@@ -292,32 +304,37 @@ class VtdDriver {
   }
 
   bool invalidate_context_global() noexcept {
+    if (!wait_clear63(kRegCcmd)) return false;
     // ICC(63) | CIRG=01 (Global, bits 62:61)
     mmio_.write64(kRegCcmd, (1ull << 63u) | (1ull << 61u));
-    for (u32 spin = 0u; spin < 1'000'000u; ++spin) {
-      if ((mmio_.read64(kRegCcmd) & (1ull << 63u)) == 0u) return true;
-    }
-    return false;
+    return wait_clear63(kRegCcmd);
   }
 
   bool invalidate_iotlb_global() noexcept {
+    if (!wait_clear63(iro_off_ + 8u)) return false;
     // IVT(63) | IIRG=01 (Global, bits 61:60) | DR(49) | DW(48)
     mmio_.write64(iro_off_ + 8u, (1ull << 63u) | (1ull << 60u) | (1ull << 49u) | (1ull << 48u));
-    for (u32 spin = 0u; spin < 1'000'000u; ++spin) {
-      if ((mmio_.read64(iro_off_ + 8u) & (1ull << 63u)) == 0u) return true;
-    }
-    return false;
+    return wait_clear63(iro_off_ + 8u);
   }
 
   bool invalidate_iotlb_domain(u16 did) noexcept {
     // IVT(63) | IIRG=10 (Domain-selective, bits 61:60) | DR(49) | DW(48) | DID(47:32)
     const u64 val = (1ull << 63u) | (2ull << 60u) | (1ull << 49u) | (1ull << 48u) |
                     (static_cast<u64>(did) << 32u);
+    if (!wait_clear63(iro_off_ + 8u)) return false;
     mmio_.write64(iro_off_ + 8u, val);
+    return wait_clear63(iro_off_ + 8u);
+  }
+
+  bool wait_clear63(u32 off) const noexcept {
     for (u32 spin = 0u; spin < 1'000'000u; ++spin) {
-      if ((mmio_.read64(iro_off_ + 8u) & (1ull << 63u)) == 0u) return true;
+      if ((mmio_.read64(off) & (1ull << 63u)) == 0u) return true;
     }
     return false;
+  }
+
+  quark::abi::IoSyncToken make_token(bool ok) noexcept {
+    return quark::abi::IoSyncToken{(++next_token_ << 1u) | (ok ? 0u : 1u)};
   }
 
   u64* alloc_pt() noexcept {

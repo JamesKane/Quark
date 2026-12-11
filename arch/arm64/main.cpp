@@ -10,6 +10,7 @@ import quark.core;
 
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
+#include "fdt_window.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
 #include "smmuv3.hpp"
@@ -333,6 +334,10 @@ using Arm64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
     kMaxHwObjects, kMaxWaitSets>;
 
+// Dedicated window for the boot FDT copy. Both profiles leave this RAM otherwise unused.
+constexpr u64 kFdtCopyPa = kArm64RamBase + 0x0560'0000ull;
+static_assert(kFdtCopyPa + quark::arch::kFdtWindowBytes <= kArm64RamBase + kWxDefaultRamBytes);
+
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
 // fine-grained kernel W^X window (0x4080'0000..0x4800'0000, already mapped by build_kernel_wx_tables).
@@ -348,6 +353,11 @@ static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 M
 static_assert(sizeof(Arm64SmmuBacking) <= 0x0020'0000ull, "m0 SMMUv3 backing exceeds 2 MiB window");
 static_assert(kM0IommuPa + sizeof(Arm64SmmuBacking) <= kArm64RamBase + kWxDefaultRamBytes,
               "m0 SMMUv3 backing exceeds 128 MiB QEMU RAM");
+static_assert(kM0PtPoolPa >= kM0ArenasPa + sizeof(Arm64ArenaBacking) &&
+              kM0PhysPoolPa >= kM0PtPoolPa + kMaxPtPages * kPageSize &&
+              kM0IommuPa >= kM0PhysPoolPa + kMaxFrames * kPageSize &&
+              kFdtCopyPa >= kM0IommuPa + 0x0020'0000ull,
+              "m0 memory windows overlap");
 
 inline Arm64ArenaBacking& arenas_backing() noexcept {
   return *reinterpret_cast<Arm64ArenaBacking*>(kM0ArenasPa);
@@ -794,7 +804,7 @@ struct Arm64Hw {
   IoSyncToken io_invalidate(SlotIdx<DeviceCtxTag> dctx) noexcept {
     return smmu.io_invalidate(dctx);
   }
-  SyncStatus sync_status(IoSyncToken) const noexcept { return SyncStatus::Done; }
+  SyncStatus sync_status(IoSyncToken tok) const noexcept { return smmu.sync_status(tok); }
   Optional<IoFault> io_next_fault() noexcept { return smmu.io_next_fault(); }
 #else
   IoCaps io_caps() const noexcept { return IoCaps{false, 48, false}; }
@@ -1196,14 +1206,24 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
   // and expose a page-aligned read-only copy via board_mmio1.
   {
     auto try_fdt = [](u64 pa, u32& out_tsz) noexcept -> bool {
+      const PaRange reserved[] = {
+          {reinterpret_cast<u64>(__text_start), reinterpret_cast<u64>(__rw_end)},
+#ifdef QUARK_CAPACITY_M0
+          // Already zeroed for kernel use. The PT and frame pools are still untouched here.
+          {kM0ArenasPa, kM0PtPoolPa},
+          {kM0IommuPa, kM0IommuPa + 0x0020'0000ull},
+#endif
+      };
       if (pa < kArm64RamBase || pa + 64u > kArm64RamBase + kWxDefaultRamBytes) return false;
       const auto* dtb = reinterpret_cast<const u8*>(pa);
       const u32 magic = (static_cast<u32>(dtb[0]) << 24u) | (static_cast<u32>(dtb[1]) << 16u) |
                         (static_cast<u32>(dtb[2]) << 8u) | static_cast<u32>(dtb[3]);
       const u32 tsz = (static_cast<u32>(dtb[4]) << 24u) | (static_cast<u32>(dtb[5]) << 16u) |
                       (static_cast<u32>(dtb[6]) << 8u) | static_cast<u32>(dtb[7]);
-      if (magic != 0xD00D'FEEDu || tsz < 40u || tsz > 0x20'0000u) return false;
-      if (pa + tsz > kArm64RamBase + kWxDefaultRamBytes) return false;
+      if (magic != 0xD00D'FEEDu || tsz < 40u) return false;
+      if (!fdt_source_ok(pa, tsz, {kArm64RamBase, kArm64RamBase + kWxDefaultRamBytes}, reserved)) {
+        return false;
+      }
       out_tsz = tsz;
       return true;
     };
@@ -1227,16 +1247,13 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
     }
     if (found_pa != 0u) {
       const u64 aligned = (static_cast<u64>(found_tsz) + 4095ull) & ~4095ull;
-      u64 expose_pa = found_pa;
-      if ((found_pa & 4095ull) != 0u ||
-          (found_pa >= kM0ArenasPa && found_pa < kM0PhysPoolPa + phys_pool_bytes())) {
-        constexpr u64 kM0FdtCopyPa = kArm64RamBase + 0x0540'0000ull;
-        const auto* src = reinterpret_cast<const u8*>(found_pa);
-        auto* dst = reinterpret_cast<u8*>(kM0FdtCopyPa);
-        for (u32 i = 0u; i < found_tsz; ++i) dst[i] = src[i];
-        expose_pa = kM0FdtCopyPa;
+      copy_fdt(reinterpret_cast<u8*>(kFdtCopyPa), reinterpret_cast<const u8*>(found_pa), found_tsz);
+      // User space maps the window as Device memory, so push the copy out of the D-cache.
+      for (u64 line = kFdtCopyPa; line < kFdtCopyPa + aligned; line += 64u) {
+        asm volatile("dc cvac, %0" ::"r"(line) : "memory");
       }
-      cfg.board_mmio1 = PhysRange::create(PhysAddr{expose_pa}, aligned);
+      asm volatile("dsb sy" ::: "memory");
+      cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, aligned);
     }
   }
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kArm64PciMmioBase}, kArm64PciMmioSize);

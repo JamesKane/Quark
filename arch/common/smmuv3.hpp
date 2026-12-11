@@ -265,9 +265,9 @@ class SmmuV3Driver {
     mmio_.write32(kRegCr0, q_en);
     if (!wait_reg_eq(kRegCr0Ack, q_en)) return false;
 
-    (void)submit_cmd(make_cmd_cfgi_all());
-    (void)submit_cmd(make_cmd_tlbi_all());
-    if (!sync_cmdq()) return false;
+    if (!submit_cmd(make_cmd_cfgi_all()) || !submit_cmd(make_cmd_tlbi_all()) || !sync_cmdq()) {
+      return false;
+    }
 
     const u32 all_en = kCr0SmmuEn | kCr0CmdqEn | kCr0EventqEn;
     mmio_.write32(kRegCr0, all_en);
@@ -309,10 +309,15 @@ class SmmuV3Driver {
     backing_->ctx_rid[ci] = rid.raw;
     mmio_.barrier_full();
 
-    (void)submit_cmd(make_cmd_cfgi_ste(rid.raw, true));
-    (void)submit_cmd(make_cmd_cfgi_cd(rid.raw));
-    (void)submit_cmd(make_cmd_tlbi_asid(asid));
-    (void)sync_cmdq();
+    bool ok = submit_cmd(make_cmd_cfgi_ste(rid.raw, true));
+    ok = ok && submit_cmd(make_cmd_cfgi_cd(rid.raw));
+    ok = ok && submit_cmd(make_cmd_tlbi_asid(asid));
+    if (!ok || !sync_cmdq()) {
+      // Stale translations may survive: leave the stream aborting rather than report success.
+      backing_->strtab[rid.raw] = StreamTableEntry{};
+      mmio_.barrier_full();
+      return qstd::Unexpected{quark::abi::ResourceError::ArenaExhausted};
+    }
     return {};
   }
 
@@ -343,25 +348,32 @@ class SmmuV3Driver {
 
   quark::abi::IoSyncToken io_invalidate(
       quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx) noexcept {
+    bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx) {
       mmio_.barrier_full();
-      (void)submit_cmd(make_cmd_tlbi_asid(static_cast<u16>(dctx.index() + 1u)));
-      (void)sync_cmdq();
+      ok = submit_cmd(make_cmd_tlbi_asid(static_cast<u16>(dctx.index() + 1u))) && sync_cmdq();
     }
-    return quark::abi::IoSyncToken{++next_token_};
+    return make_token(ok);
   }
 
   quark::abi::IoSyncToken io_block(
       quark::abi::SlotIdx<quark::abi::DeviceCtxTag> dctx) noexcept {
+    bool ok = true;
     if (active_ && backing_ != nullptr && dctx.index() < MaxCtx && backing_->ctx_bound[dctx.index()]) {
       const u16 sid = backing_->ctx_rid[dctx.index()];
       backing_->strtab[sid] = StreamTableEntry{};  // V = 0 -> abort all DMA
       mmio_.barrier_full();
-      (void)submit_cmd(make_cmd_cfgi_ste(sid, true));
-      (void)submit_cmd(make_cmd_tlbi_asid(static_cast<u16>(dctx.index() + 1u)));
-      (void)sync_cmdq();
+      ok = submit_cmd(make_cmd_cfgi_ste(sid, true));
+      ok = ok && submit_cmd(make_cmd_tlbi_asid(static_cast<u16>(dctx.index() + 1u)));
+      ok = ok && sync_cmdq();
     }
-    return quark::abi::IoSyncToken{++next_token_};
+    return make_token(ok);
+  }
+
+  // Invalidations complete (or time out) before the token is returned, so its low bit carries the
+  // outcome. A raw 0 (no IOMMU work, e.g. line_unroute) reads as Done.
+  quark::core::SyncStatus sync_status(quark::abi::IoSyncToken tok) const noexcept {
+    return (tok.raw & 1u) != 0u ? quark::core::SyncStatus::Failed : quark::core::SyncStatus::Done;
   }
 
   qstd::Optional<quark::core::IoFault> io_next_fault() noexcept {
@@ -425,11 +437,13 @@ class SmmuV3Driver {
   bool submit_cmd(const CommandEntry& cmd) noexcept {
     const u32 next_prod = advance_qidx(cmdq_prod_, kCmdqLog2);
     const u32 wrap_bit = 1u << kCmdqLog2;
-    for (u32 spin = 0u; spin < 1'000'000u; ++spin) {
+    bool space = false;
+    for (u32 spin = 0u; spin < 1'000'000u && !space; ++spin) {
       const u32 cons = mmio_.read32(kRegCmdqCons) & ((1u << (kCmdqLog2 + 1u)) - 1u);
       // Full iff index matches and wrap bit differs
-      if (((cmdq_prod_ ^ cons) != wrap_bit)) break;
+      space = (cmdq_prod_ ^ cons) != wrap_bit;
     }
+    if (!space) return false;
     backing_->cmdq[cmdq_prod_ & (kCmdqEntries - 1u)] = cmd;
     mmio_.barrier_write();
     cmdq_prod_ = next_prod;
@@ -438,12 +452,16 @@ class SmmuV3Driver {
   }
 
   bool sync_cmdq() noexcept {
-    (void)submit_cmd(make_cmd_sync());
+    if (!submit_cmd(make_cmd_sync())) return false;
     const u32 mask = (1u << (kCmdqLog2 + 1u)) - 1u;
     for (u32 spin = 0u; spin < 1'000'000u; ++spin) {
       if ((mmio_.read32(kRegCmdqCons) & mask) == cmdq_prod_) return true;
     }
     return false;
+  }
+
+  quark::abi::IoSyncToken make_token(bool ok) noexcept {
+    return quark::abi::IoSyncToken{(++next_token_ << 1u) | (ok ? 0u : 1u)};
   }
 
   u64* alloc_pt() noexcept {

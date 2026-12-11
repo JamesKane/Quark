@@ -10,6 +10,7 @@ import quark.core;
 
 #include "bare_metal_arenas.hpp"
 #include "bare_metal_runtime.hpp"
+#include "fdt_window.hpp"
 #include "kernel_wx.hpp"
 #include "pci_ecam.hpp"
 #include "syscall_abi.hpp"
@@ -165,6 +166,10 @@ using Rv64ArenaBacking = quark::arch::BareMetalArenaBacking<
     kMaxCapChunks, kMaxCapDirs, kMaxFrames, kMaxEndpoints, kMaxSignals, kMaxScheds, kMaxSuspends,
     kMaxHwObjects, kMaxWaitSets>;
 
+// Dedicated window for the boot FDT copy. Both profiles leave this RAM otherwise unused.
+constexpr u64 kFdtCopyPa = kRv64RamBase + 0x0540'0000ull;
+static_assert(kFdtCopyPa + quark::arch::kFdtWindowBytes <= kRv64RamBase + kWxDefaultRamBytes);
+
 #ifdef QUARK_CAPACITY_M0
 // K1 m0 profile: place large arenas, PT pool, and 64 MiB frame pool in RW+NX RAM above the 8 MiB
 // fine-grained kernel W^X window (0x8080'0000..0x8800'0000, mapped by build_kernel_wx_tables).
@@ -175,6 +180,10 @@ static_assert(sizeof(Rv64ArenaBacking) <= 0x0080'0000ull, "m0 arenas exceed 8 Mi
 static_assert(kMaxPtPages * kPageSize <= 0x0040'0000ull, "m0 PT pool exceeds 4 MiB window");
 static_assert(kM0PhysPoolPa + kMaxFrames * kPageSize <= kRv64RamBase + kWxDefaultRamBytes,
               "m0 frame pool exceeds 128 MiB QEMU RAM");
+static_assert(kM0PtPoolPa >= kM0ArenasPa + sizeof(Rv64ArenaBacking) &&
+              kM0PhysPoolPa >= kM0PtPoolPa + kMaxPtPages * kPageSize &&
+              kFdtCopyPa >= kM0PhysPoolPa + kMaxFrames * kPageSize,
+              "m0 memory windows overlap");
 
 inline Rv64ArenaBacking& arenas_backing() noexcept {
   return *reinterpret_cast<Rv64ArenaBacking*>(kM0ArenasPa);
@@ -956,18 +965,17 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
                       (static_cast<u32>(dtb[2]) << 8u) | static_cast<u32>(dtb[3]);
     const u32 tsz = (static_cast<u32>(dtb[4]) << 24u) | (static_cast<u32>(dtb[5]) << 16u) |
                     (static_cast<u32>(dtb[6]) << 8u) | static_cast<u32>(dtb[7]);
-    if (magic == 0xD00D'FEEDu && tsz >= 40u && tsz <= 0x20'0000u &&
-        dtb_pa + tsz <= kRv64RamBase + kWxDefaultRamBytes) {
+    const PaRange reserved[] = {
+        {kRv64RamBase, reinterpret_cast<u64>(__rw_end)},  // firmware and kernel image
+#ifdef QUARK_CAPACITY_M0
+        {kM0ArenasPa, kM0PtPoolPa},  // already zeroed; the pools above are still untouched here
+#endif
+    };
+    if (magic == 0xD00D'FEEDu && tsz >= 40u &&
+        fdt_source_ok(dtb_pa, tsz, {kRv64RamBase, kRv64RamBase + kWxDefaultRamBytes}, reserved)) {
       const u64 aligned = (static_cast<u64>(tsz) + 4095ull) & ~4095ull;
-      u64 expose_pa = dtb_pa;
-      if ((dtb_pa & 4095ull) != 0u || dtb_pa < kM0PhysPoolPa + phys_pool_bytes()) {
-        // Copy into a dedicated page-aligned buffer above the 64 MiB user frame pool
-        constexpr u64 kM0FdtCopyPa = kRv64RamBase + 0x0540'0000ull;
-        auto* dst = reinterpret_cast<u8*>(kM0FdtCopyPa);
-        for (u32 i = 0u; i < tsz; ++i) dst[i] = dtb[i];
-        expose_pa = kM0FdtCopyPa;
-      }
-      cfg.board_mmio1 = PhysRange::create(PhysAddr{expose_pa}, aligned);
+      copy_fdt(reinterpret_cast<u8*>(kFdtCopyPa), dtb, tsz);
+      cfg.board_mmio1 = PhysRange::create(PhysAddr{kFdtCopyPa}, aligned);
     }
   }
   if (bootfs_img.size() > 0u) {

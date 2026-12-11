@@ -20,6 +20,7 @@ void arch_console_write(const char*) {}
 }
 
 #include "bare_metal_runtime.hpp"
+#include "fdt_window.hpp"
 #include "pci_ecam.hpp"
 #include "smmuv3.hpp"
 #include "vtd.hpp"
@@ -309,6 +310,8 @@ void test_k4_smmuv3_and_vtd_drivers() {
     u32 eventq_cons{0};
     u64 strtab_base{0};
     u32 cmds_executed{0};
+    const bool* stuck{nullptr};  // CMDQ stops consuming
+    u32* published{nullptr};     // last CMDQ_PROD the driver wrote
 
     u32 read32(u32 off) const noexcept {
       switch (off) {
@@ -327,7 +330,8 @@ void test_k4_smmuv3_and_vtd_drivers() {
         case quark::arch::smmuv3::kRegIrqCtrl: irq_ctrl = val; break;
         case quark::arch::smmuv3::kRegCmdqProd:
           cmdq_prod = val;
-          cmdq_cons = val;  // Synchronous execution in mock
+          if (published) *published = val;
+          if (!stuck || !*stuck) cmdq_cons = val;  // Synchronous execution in mock
           ++cmds_executed;
           break;
         case quark::arch::smmuv3::kRegEventqCons: eventq_cons = val; break;
@@ -342,7 +346,11 @@ void test_k4_smmuv3_and_vtd_drivers() {
   };
 
   auto* smmu_backing = new quark::arch::smmuv3::SmmuV3Backing<8u, 32u>{};
+  bool smmu_stuck = false;
+  u32 smmu_prod = 0u;
   MockSmmuMmio smmu_mmio{};
+  smmu_mmio.stuck = &smmu_stuck;
+  smmu_mmio.published = &smmu_prod;
   quark::arch::smmuv3::SmmuV3Driver<8u, 32u, MockSmmuMmio> smmu{};
   CHECK(smmu.init(smmu_mmio, smmu_backing));
   CHECK(smmu.active());
@@ -357,8 +365,16 @@ void test_k4_smmuv3_and_vtd_drivers() {
   CHECK((pte & quark::arch::smmuv3::kPteApRw) != 0u);
   smmu.io_unmap(dctx0, IoPage{0x100u});
   CHECK(smmu.debug_read_pte(0u, 0x0010'0000ull) == 0ull);
-  (void)smmu.io_invalidate(dctx0);
-  (void)smmu.io_block(dctx0);
+  CHECK(smmu.sync_status(IoSyncToken{0}) == SyncStatus::Done);  // line_unroute token
+  CHECK(smmu.sync_status(smmu.io_invalidate(dctx0)) == SyncStatus::Done);
+  smmu_stuck = true;
+  const u32 stuck_at = smmu_prod;
+  CHECK(smmu.sync_status(smmu.io_invalidate(dctx0)) == SyncStatus::Failed);
+  CHECK(!smmu.io_bind(dctx0, Rid{0x10u}).has_value());
+  CHECK((smmu_backing->strtab[0x10u].dw[0] & 1ull) == 0ull);  // failed bind leaves V=0
+  for (u32 i = 0u; i < 40u; ++i) (void)smmu.io_invalidate(dctx0);
+  CHECK(((smmu_prod - stuck_at) & 127u) == 64u);  // a full queue is never overwritten
+  CHECK(smmu.sync_status(smmu.io_block(dctx0)) == SyncStatus::Failed);
   CHECK((smmu_backing->strtab[0x10u].dw[0] & 1ull) == 0ull);  // V=0 fail-closed
   delete smmu_backing;
 
@@ -371,6 +387,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
     u64 rtaddr{0};
     u64 ccmd{0};
     u64 iotlb{0};
+    const bool* stuck{nullptr};  // IVT never clears
 
     u32 read32(u32 off) const noexcept {
       if (off == quark::arch::vtd::kRegVer) return ver;
@@ -381,7 +398,7 @@ void test_k4_smmuv3_and_vtd_drivers() {
       if (off == quark::arch::vtd::kRegCap) return cap;
       if (off == quark::arch::vtd::kRegEcap) return ecap;
       if (off == quark::arch::vtd::kRegCcmd) return ccmd & ~(1ull << 63u);
-      if (off == 0x208u) return iotlb & ~(1ull << 63u);
+      if (off == 0x208u) return (stuck && *stuck) ? iotlb : iotlb & ~(1ull << 63u);
       return 0ull;
     }
     void write32(u32 off, u32 val) noexcept {
@@ -396,7 +413,9 @@ void test_k4_smmuv3_and_vtd_drivers() {
   };
 
   auto* vtd_backing = new quark::arch::vtd::VtdBacking<8u, 32u>{};
+  bool vtd_stuck = false;
   MockVtdMmio vtd_mmio{};
+  vtd_mmio.stuck = &vtd_stuck;
   quark::arch::vtd::VtdDriver<8u, 32u, MockVtdMmio> vtd{};
   CHECK(vtd.init(vtd_mmio, vtd_backing));
   CHECK(vtd.active() && vtd.four_level());
@@ -411,15 +430,41 @@ void test_k4_smmuv3_and_vtd_drivers() {
         quark::arch::vtd::kSlptRead);
   vtd.io_unmap(dctx0, IoPage{0x200u});
   CHECK(vtd.debug_read_pte(0u, 0x0020'0000ull) == 0ull);
-  (void)vtd.io_invalidate(dctx0);
-  (void)vtd.io_block(dctx0);
+  CHECK(vtd.sync_status(IoSyncToken{0}) == SyncStatus::Done);
+  CHECK(vtd.sync_status(vtd.io_invalidate(dctx0)) == SyncStatus::Done);
+  CHECK(vtd.sync_status(vtd.io_block(dctx0)) == SyncStatus::Done);
   CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 0ull);
+  vtd_stuck = true;
+  CHECK(vtd.sync_status(vtd.io_invalidate(dctx0)) == SyncStatus::Failed);
+  CHECK(!vtd.io_bind(dctx0, Rid{0x18u}).has_value());
+  CHECK((vtd_backing->bus0_ctx[0x18u].lo & 1ull) == 0ull);
+  CHECK(vtd.sync_status(vtd.io_block(dctx0)) == SyncStatus::Failed);
   delete vtd_backing;
 }
 
 }  // namespace
 
+void test_k8_fdt_placement() {
+  using namespace quark::arch;
+  const PaRange ram{0x4000'0000ull, 0x4800'0000ull};
+  const PaRange reserved[] = {{0x4008'0000ull, 0x4020'0000ull}, {0x4080'0000ull, 0x4560'0000ull}};
+  CHECK(fdt_source_ok(0x4000'0000ull, 0x8'0000ull, ram, reserved));  // ends at the kernel
+  CHECK(!fdt_source_ok(0x4000'0000ull, 0x10'0000ull, ram, reserved));  // runs into the kernel
+  CHECK(!fdt_source_ok(0x4007'FF00ull, 0x101ull, ram, reserved));     // page rounding counts
+  CHECK(!fdt_source_ok(0x4070'0000ull, 0x20'0000ull, ram, reserved)); // tail in the arenas
+  CHECK(!fdt_source_ok(0x47FF'F000ull, 0x2000ull, ram, reserved));    // past RAM end
+  CHECK(!fdt_source_ok(0x4600'0000ull, kFdtWindowBytes + 1u, ram, reserved));
+  CHECK(fdt_source_ok(0x4600'0000ull, kFdtWindowBytes, ram, reserved));
+
+  std::vector<qstd::u8> buf(8192u, 0xAAu);
+  for (qstd::usize i = 0; i < 100u; ++i) buf[i] = static_cast<qstd::u8>(i);
+  copy_fdt(buf.data() + 10, buf.data(), 100u);  // overlapping, dst above src
+  CHECK(buf[10] == 0u && buf[109] == 99u);
+  CHECK(buf[110] == 0u && buf[10u + 4095u] == 0u && buf[10u + 4096u] == 0xAAu);
+}
+
 int main() {
+  test_k8_fdt_placement();
   test_k8_board_lease_and_root_image();
   test_k4_pci_ecam_and_boot_config();
   test_k4_smmuv3_and_vtd_drivers();
