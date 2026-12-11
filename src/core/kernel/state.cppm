@@ -816,7 +816,10 @@ class KernelStateBase {
     // Busy is time a thread was running on this CPU; everything else is idle.
     const auto* ct = cur ? arenas_.threads.get_idx(cur->idx) : nullptr;
     const auto* cact = ct ? ct->lifecycle.get_if<ThreadActive>() : nullptr;
-    if (cact != nullptr && cact->exec.holds<ExecRunning>()) stats.busy_ns += elapsed;
+    if (cact != nullptr && cact->exec.holds<ExecRunning>()) {
+      stats.busy_ns += elapsed;
+      if (auto* mt = arenas_.threads.get_idx_mut(cur->idx)) mt->stats.run_ns += elapsed;
+    }
     else stats.idle_ns += elapsed;
     if (!cur) return;
     auto t = arenas_.threads.get(*cur);
@@ -1440,6 +1443,10 @@ class KernelStateBase {
       if (auto gid = arenas_.threads.gen_id(*best)) {
         current_[cpu.index()] = *gid;
         ++cpu_stats_[cpu.index()].context_switches;
+        if (auto* t2 = arenas_.threads.get_idx_mut(*best)) {
+          ++t2->stats.switches_in;
+          t2->stats.last_dispatch_ns = now_.ns;
+        }
         return ExitRun{*gid};
       }
     }

@@ -486,6 +486,14 @@ struct Completion {
   constexpr bool operator==(const Completion&) const noexcept = default;
 };
 
+/// Observability counters for one thread (THREAD_INFO `TIMES`). Never part of equality.
+struct ThreadStats {
+  u64 run_ns{0};              // CPU time while running (accounted at each entry)
+  u64 last_dispatch_ns{0};    // when it was last given a CPU
+  u64 switches_in{0};         // times it was given a CPU
+  constexpr bool operator==(const ThreadStats&) const noexcept { return true; }
+};
+
 struct ThreadRecord {
   GenId<DomainTag> domain;
   CpuPlacement placement{PlacementFloating{CpuId::boot()}};
@@ -512,6 +520,7 @@ struct ThreadRecord {
   bool rv_on{false};
   OwnerLink<ThreadTag> rv_link{};
   qstd::Optional<SlotIdx<EndpointTag>> rv_ep{};
+  ThreadStats stats{};  // observability only
   constexpr bool operator==(const ThreadRecord&) const noexcept = default;
 };
 

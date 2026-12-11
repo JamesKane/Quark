@@ -187,6 +187,7 @@ syscall 0x3F PART_REVOKE
 syscall 0x40 LINE_ACK
 syscall 0x41 LEASE_ADD_RANGE
 syscall 0x46 KSTATS
+syscall 0x4A THREAD_INFO
 struct quark_msg_block_t size=304 align=8
 field quark_msg_block_t.tag offset=0x0
 field quark_msg_block_t.data_len offset=0x8

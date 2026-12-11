@@ -1784,6 +1784,71 @@ class KernelLifecycleBase : protected KernelHwBase {
               apply_fault_disposition(hw, fres->id, r.disposition);
             },
 
+            // THREAD_INFO (docs/05 §7.1): read-only queries on one thread. `Exit` needs the death
+            // records of §12, which do not exist yet, so it is UNSUPPORTED.
+            [&](const req::ThreadInfo& r) noexcept {
+              auto tres = resolve_thread(dom.idx, r.thread, ThreadRights(ThreadRight::StateRead));
+              if (!tres) { err(tres.error()); return; }
+              const auto* t = arenas_.threads.get_idx(tres->id.idx);
+              if (t == nullptr || !arenas_.threads.get(tres->id)) { err(CapError::Revoked); return; }
+              const auto* act = t->lifecycle.get_if<ThreadActive>();
+              switch (r.query) {
+                case ThreadQuery::State: {
+                  u64 life = 0, exec = 0, stop = 0, tokens = 0, block = 0;
+                  u64 cpu = ~u64{0};
+                  if (act != nullptr) {
+                    life = 1;
+                    if (const auto* rn = act->exec.get_if<ExecRunning>()) {
+                      exec = 1; cpu = rn->cpu.index();
+                    } else if (const auto* bl = act->exec.get_if<ExecBlocked>()) {
+                      exec = 2;
+                      // 1 IpcReply, 2 IpcReceive, 3 WaitSet, 4 AddrWait, 5 Stopped; this
+                      // implementation adds 6 Throttled and 7 Suspending. Bits 63:8 are the
+                      // slot index of the call, endpoint, wait set or address record.
+                      u64 code = 0, index = 0;
+                      if (const auto* b_reply = bl->reason.get_if<BlockIpcReply>()) { code = 1; index = b_reply->call.idx.raw(); }
+                      else if (const auto* b_recv = bl->reason.get_if<BlockIpcReceive>()) { code = 2; index = b_recv->endpoint.idx.raw(); }
+                      else if (const auto* b_ws = bl->reason.get_if<BlockWaitSet>()) { code = 3; index = b_ws->waitset.idx.raw(); }
+                      else if (const auto* b_addr = bl->reason.get_if<BlockAddrWait>()) { code = 4; index = b_addr->rec.raw(); }
+                      else if (bl->reason.holds<BlockStopped>()) code = 5;
+                      else if (const auto* b_thr = bl->reason.get_if<BlockThrottled>()) { code = 6; index = b_thr->charged.raw(); }
+                      else if (const auto* b_susp = bl->reason.get_if<BlockSuspending>()) { code = 7; index = b_susp->target.idx.raw(); }
+                      block = code | (index << 8u);
+                    } else if (act->exec.holds<ExecInFault>()) {
+                      exec = 3;
+                    }
+                    if (act->stop.holds<StopStopping>()) stop = 1;
+                    else if (act->stop.holds<StopStopped>()) stop = 2;
+                    tokens = stop_count(act->stop);
+                  } else if (t->lifecycle.holds<ThreadDying>()) {
+                    life = 2;
+                  }
+                  ok(life | (exec << 8u) | (stop << 16u) | (tokens << 24u), block, cpu);
+                  break;
+                }
+                case ThreadQuery::Times:
+                  ok(t->stats.run_ns, t->stats.last_dispatch_ns, t->stats.switches_in);
+                  break;
+                case ThreadQuery::Sched: {
+                  u64 sched_id = 0;
+                  if (act != nullptr && act->sched) {
+                    if (auto sid = arenas_.scheds.gen_id(*act->sched)) sched_id = sid->object_id();
+                  }
+                  ok(sched_id, t->prio.effective().raw, t->prio.base.raw);
+                  break;
+                }
+                case ThreadQuery::Owner: {
+                  u64 fault_ep = 0;
+                  if (t->fault_binding) fault_ep = t->fault_binding->endpoint.object_id();
+                  ok(t->domain.object_id(), tres->id.object_id(), fault_ep);
+                  break;
+                }
+                case ThreadQuery::Exit:
+                  err(ValidationError::Unsupported);
+                  break;
+              }
+            },
+
             // KSTATS (docs/05 §9). The kernel-global sets need a `Debug` capability whose object is
             // the root domain; the check is on the object, never on the caller. The `Domain` set
             // needs `Debug` on the handle's domain only, and `DomainPolicy.debug == Deny` blocks it.

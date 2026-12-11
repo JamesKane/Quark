@@ -154,6 +154,7 @@ SYSCALLS = [
     (0x40, "LINE_ACK"),
     (0x41, "LEASE_ADD_RANGE"),
     (0x46, "KSTATS"),
+    (0x4A, "THREAD_INFO"),
 ]
 
 STRUCT_LAYOUTS = [

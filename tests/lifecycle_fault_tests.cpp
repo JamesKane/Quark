@@ -1955,6 +1955,94 @@ QTEST(subregion_handle_cannot_exceed_its_parents_map_rights) {
 }
 
 // ---------------------------------------------------------------------------
+// THREAD_INFO (docs/05 §7.1)
+// ---------------------------------------------------------------------------
+QTEST(thread_info_queries) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const u64 self = HandleId::self_handle().raw();
+  auto info = [&](u64 thr, u64 q) { return invoke_syscall(k, hw, syscall::kThreadInfo, {thr, q, 0, 0, 0, 0}); };
+  auto object_id = [&](u64 handle) {
+    auto r = invoke_syscall(k, hw, syscall::kCapInfo, {handle, 0, 0, 0, 0, 0});
+    return (r.has_value() && r->comp.status == Status::Ok) ? r->comp.r2 : ~u64{0};
+  };
+
+  // The boot thread: Active, Running on CPU 0, not stopped, dispatched once at boot.
+  const u64 root_thr = h.init_thread.raw();
+  auto st = info(root_thr, 0);
+  QREQUIRE(st.has_value() && st->comp.status == Status::Ok);
+  QEXPECT((st->comp.r0 & 0xFFu) == 1u);           // Active
+  QEXPECT(((st->comp.r0 >> 8u) & 0xFFu) == 1u);   // Running
+  QEXPECT(((st->comp.r0 >> 16u) & 0xFFu) == 0u);  // not stopped
+  QEXPECT(st->comp.r1 == 0u && st->comp.r2 == 0u);
+  auto tm = info(root_thr, 1);
+  QREQUIRE(tm.has_value() && tm->comp.status == Status::Ok);
+  QEXPECT(tm->comp.r2 == 1u);
+  auto sc = info(root_thr, 2);
+  QREQUIRE(sc.has_value() && sc->comp.status == Status::Ok);
+  QEXPECT(sc->comp.r0 == object_id(h.root_sched.raw()));
+  QEXPECT(sc->comp.r1 == sc->comp.r2);  // no inheritance
+  auto ow = info(root_thr, 3);
+  QREQUIRE(ow.has_value() && ow->comp.status == Status::Ok);
+  QEXPECT(ow->comp.r0 == object_id(self));
+  QEXPECT(ow->comp.r1 == object_id(root_thr));
+  QEXPECT(ow->comp.r2 == 0u);  // no fault binding
+
+  // A created thread is not Active yet; once started at a lower priority it is Ready.
+  auto sc_20 = make_sched_with_prio(k, hw, h.root_sched, 20u);
+  QREQUIRE(sc_20.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto tc = invoke_syscall(k, hw, syscall::kThreadCreate, {self, pc, sp, 0x5555u, 0, 0});
+  QREQUIRE(tc.has_value() && tc->comp.status == Status::Ok);
+  const u64 thr = tc->comp.r0;
+  auto created = info(thr, 0);
+  QREQUIRE(created.has_value() && created->comp.status == Status::Ok);
+  QEXPECT((created->comp.r0 & 0xFFu) == 0u && created->comp.r2 == ~u64{0});
+  QEXPECT(info(thr, 2)->comp.r0 == 0u);  // no scheduling context yet
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {thr, *sc_20, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  auto ready = info(thr, 0);
+  QREQUIRE(ready.has_value() && ready->comp.status == Status::Ok);
+  QEXPECT((ready->comp.r0 & 0xFFu) == 1u && ((ready->comp.r0 >> 8u) & 0xFFu) == 0u);
+  QEXPECT(ready->comp.r2 == ~u64{0});
+  QEXPECT(info(thr, 1)->comp.r2 == 0u);  // never dispatched
+  QEXPECT(info(thr, 2)->comp.r2 == 20u);
+
+  // Suspending it stops it: stop overlay 2, one token, block reason 5.
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadSuspend, {thr, 0u, 0, 0, 0, 0})->comp.status == Status::Ok);
+  auto stopped = info(thr, 0);
+  QREQUIRE(stopped.has_value() && stopped->comp.status == Status::Ok);
+  QEXPECT(((stopped->comp.r0 >> 16u) & 0xFFu) == 2u);
+  QEXPECT(((stopped->comp.r0 >> 24u) & 0xFFFFu) == 1u);
+  QEXPECT(((stopped->comp.r0 >> 8u) & 0xFFu) == 2u && (stopped->comp.r1 & 0xFFu) == 5u);
+
+  // A fault-bound endpoint is reported by OWNER.
+  auto ep = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {thr, ep->comp.r0, 0, 0, 0, 0})->comp.status == Status::Ok);
+  QEXPECT(info(thr, 3)->comp.r2 == object_id(ep->comp.r0));
+
+  // EXIT needs death records (not implemented); bad queries and nonzero tail arguments fail.
+  QEXPECT(info(thr, 4)->comp.status == Status::Unsupported);
+  QEXPECT(info(thr, 5)->comp.status != Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kThreadInfo, {thr, 0u, 1u, 0, 0, 0})->comp.status != Status::Ok);
+
+  // StateRead is required, and a non-thread handle is a kind mismatch.
+  auto nostate = dup_attenuated(k, hw, root_dom, thr, 0x0001u);
+  QREQUIRE(nostate.has_value());
+  QEXPECT(info(*nostate, 0)->comp.status == Status::NoRights);
+  QEXPECT(info(h.root_region.raw(), 0)->comp.status != Status::Ok);
+}
+
+// ---------------------------------------------------------------------------
 // KSTATS (docs/05 §9): arena and frame statistics, root-object Debug authority
 // ---------------------------------------------------------------------------
 QTEST(kstats_arena_and_frames_sets) {
@@ -2113,6 +2201,14 @@ QTEST(kstats_cpu_set_counts_entries_by_kind) {
   QREQUIRE(read_cpu(0, s1).has_value());
   QEXPECT(s1.v[Sw] - s0.v[Sw] == 1u);
   QEXPECT(s1.v[IpiS] > s0.v[IpiS]);  // CPU 1 was kicked to run the other ready thread
+
+  // THREAD_INFO agrees: the new thread was dispatched once, and is running on CPU 0.
+  auto tinfo = invoke_syscall(k, hw, syscall::kThreadInfo, {tc->comp.r0, 1u, 0, 0, 0, 0});
+  QREQUIRE(tinfo.has_value() && tinfo->comp.status == Status::Ok);
+  QEXPECT(tinfo->comp.r2 == 1u);
+  auto tstate = invoke_syscall(k, hw, syscall::kThreadInfo, {tc->comp.r0, 0u, 0, 0, 0, 0});
+  QREQUIRE(tstate.has_value() && tstate->comp.status == Status::Ok);
+  QEXPECT(((tstate->comp.r0 >> 8u) & 0xFFu) == 1u && tstate->comp.r2 == 0u);
 }
 
 QTEST(kstats_domain_set_and_debug_policy) {

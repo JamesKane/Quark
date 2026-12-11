@@ -367,6 +367,7 @@ qstd::Expected<Kernel::BootResult, SyscallError> Kernel::boot(
       .last_completion = Completion{},
       .fault_slot = root_slots->fault,
       .fault_call_slot = root_slots->call,
+      .stats = ThreadStats{0, k.now_.ns, 1},  // the boot thread starts running at boot
   });
   if (!thr_res) return qstd::Unexpected{SyscallError{thr_res.error()}};
   k.link_owned(k.arenas_.threads, &OwnedHeads::threads, root_dom.idx, thr_res->idx);

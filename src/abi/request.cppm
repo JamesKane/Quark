@@ -59,6 +59,8 @@ using SchedConfigOp = qstd::Variant<
 enum class SchedQuery : u8 { Time = 0, Class = 1, Feedback = 2 };
 /// `KSTATS` statistic sets (docs/05 §9).
 enum class KStatSet : u8 { Arena = 0, Frames = 1, Cpu = 2, Domain = 3 };
+/// `THREAD_INFO` queries (docs/05 §7.1).
+enum class ThreadQuery : u8 { State = 0, Times = 1, Sched = 2, Owner = 3, Exit = 4 };
 enum class WordWidth : u8 { U32 = 0, U64 = 1 };
 enum class AddrScope : u8 { Private = 0, Shared = 1 };
 enum class StateFlavor : u8 { General = 0, Float = 1 };
@@ -276,6 +278,7 @@ struct StreamQueryReq { HandleId stream; StreamQuery query; constexpr bool opera
 struct TrapQuery { HandleId trap; constexpr bool operator==(const TrapQuery&) const noexcept = default; };
 struct PartRevoke { HandleId lease; Rid rid; constexpr bool operator==(const PartRevoke&) const noexcept = default; };
 struct LeaseAddRange { HandleId parent; HandleId child; PhysAddr base; u64 len; constexpr bool operator==(const LeaseAddRange&) const noexcept = default; };
+struct ThreadInfo { HandleId thread; ThreadQuery query; constexpr bool operator==(const ThreadInfo&) const noexcept = default; };
 struct KStats { HandleId dom; KStatSet set; u32 index; qstd::Optional<UserPtr> buf; u32 len; constexpr bool operator==(const KStats&) const noexcept = default; };
 struct LineAck { Batch batch; constexpr bool operator==(const LineAck&) const noexcept = default; };
 }  // namespace req
@@ -295,7 +298,7 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats>;
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo>;
 
 namespace detail {
 
@@ -1182,6 +1185,21 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       auto child = req_handle(a[1]);
       if (!child) return fail(child.error());
       return Request{req::LeaseAddRange{*parent, *child, PhysAddr{a[2]}, a[3]}};
+    }
+    case syscall::kThreadInfo: {
+      if (auto r = mbz(a, 2); !r) return fail(r.error());
+      ThreadQuery q{};
+      switch (a[1]) {
+        case 0: q = ThreadQuery::State; break;
+        case 1: q = ThreadQuery::Times; break;
+        case 2: q = ThreadQuery::Sched; break;
+        case 3: q = ThreadQuery::Owner; break;
+        case 4: q = ThreadQuery::Exit; break;
+        default: return fail(ValidationError::InvalidOpcode);
+      }
+      auto t = req_handle(a[0]);
+      if (!t) return fail(t.error());
+      return Request{req::ThreadInfo{*t, q}};
     }
     case syscall::kKstats: {
       if (auto r = mbz(a, 5); !r) return fail(r.error());

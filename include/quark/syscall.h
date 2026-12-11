@@ -73,6 +73,7 @@
 #define QUARK_SYS_LINE_ACK 0x40u
 #define QUARK_SYS_LEASE_ADD_RANGE 0x41u
 #define QUARK_SYS_KSTATS 0x46u
+#define QUARK_SYS_THREAD_INFO 0x4Au
 
 typedef struct {
   uint64_t status;

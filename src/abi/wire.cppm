@@ -100,6 +100,7 @@ inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
 inline constexpr u32 kKstats = 0x46;
+inline constexpr u32 kThreadInfo = 0x4A;
 }  // namespace syscall
 
 // ---------------------------------------------------------------------------

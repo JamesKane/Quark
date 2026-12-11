@@ -248,6 +248,8 @@ All counters are monotonic `u64`. Consumers compute deltas.
 
 ### 7.1 `THREAD_INFO` (`0x4A`)
 
+> **Implemented** for `STATE`, `TIMES`, `SCHED` and `OWNER`. `EXIT` decodes but returns `UNSUPPORTED`, because it needs the death records of §12. Differences and additions: lifecycle `3` (Dead) is never reported, since a dead thread's slot is released and its handle then resolves to `REVOKED`; a thread that has been created but not started reports lifecycle `0` and exec `Ready`, and a `Dying` one reports `2`. Block reasons `6` (throttled) and `7` (waiting for another thread to stop) are added to the five listed, and the index in bits 63:8 is the slot index of the call (`1`), endpoint (`2`), wait set (`3`), address record (`4`), throttling scheduling context (`6`) or target thread (`7`). `TIMES.r0` is the time the thread ran, accounted at each kernel entry, so it lags a running thread by the time since that CPU's last entry. `TIMES.r1` is the kernel clock when it was last given a CPU, and `TIMES.r2` the number of times it was; the boot thread counts as dispatched once, at boot. `SCHED.r0` is `0` for a thread with no scheduling context (not started, or its context was destroyed). Like `KSTATS`, the counters live in the thread record and never take part in equality. Tests: `thread_info_queries`, and the dispatch checks in `kstats_cpu_set_counts_entries_by_kind`.
+
 ```
 THREAD_INFO(thread_h, query) -> (r0, r1, r2)
 ```
