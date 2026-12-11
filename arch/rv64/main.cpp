@@ -950,6 +950,7 @@ extern "C" [[noreturn]] void kmain(uint64_t dtb_pa) {
 #endif
 
   BootConfig cfg{};
+  cfg.cap_chunks_per_domain = kMaxCapChunks / kMaxDomains;
   cfg.user_va_limit = kRv64VaLimit;
 #ifdef QUARK_CAPACITY_M0
   cfg.pci_mmio0 = PhysRange::create(PhysAddr{kRv64PciMmioBase}, kRv64PciMmioLen);

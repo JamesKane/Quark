@@ -1225,6 +1225,7 @@ extern "C" [[noreturn]] void kmain(void) {
 #endif
 
   BootConfig cfg{};
+  cfg.cap_chunks_per_domain = kMaxCapChunks / kMaxDomains;
   cfg.user_va_limit = kAmd64VaLimit;
 #ifdef QUARK_INIT_ELF_EMBEDDED
   const Span<const u8> init_elf{quark_init_elf_start,

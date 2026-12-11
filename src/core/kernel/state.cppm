@@ -442,6 +442,10 @@ class KernelStateBase {
     if (dom == nullptr || dom->phase != DomainPhase::Alive) {
       return qstd::Unexpected{SyscallError{StateError::PeerDead}};
     }
+    // The chunk limit also bounds the domain's directory records.
+    if (!dom->cap_table.free && dom->cap_table.chunks >= config_.cap_chunks_per_domain) {
+      return qstd::Unexpected{SyscallError{ResourceError::ArenaExhausted}};
+    }
     auto h = cap_table_insert(dom->cap_table, arenas_.cap_chunks, arenas_.cap_dirs, cap);
     if (!h) return qstd::Unexpected{SyscallError{h.error()}};
     ++dom->live_caps;

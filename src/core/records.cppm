@@ -1078,6 +1078,9 @@ struct BootConfig {
   /// TimeConstraint admission: summed density (budget / constraint, ppm) of all TimeConstraint
   /// contexts may not exceed this times `cpus` (Swift `tcDensityPpm`).
   u32 tc_density_ppm{700'000};
+  /// Capability-table chunks (16 slots each) one domain may hold, so it cannot drain the shared
+  /// pool. The default imposes no limit, as in Swift; the bare-metal kernels set one (deviation).
+  u16 cap_chunks_per_domain{0xFFFFu};
   /// Optional K4 root PCI MMIO0 window & wire IRQ range overrides (defaults preserve Swift tests).
   qstd::Optional<PhysRange> pci_mmio0{};
   qstd::Optional<WireRange> pci_wire_range{};

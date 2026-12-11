@@ -1777,4 +1777,37 @@ QTEST(suspend_token_never_refunds_the_slots_next_domain) {
   QEXPECT(k.arenas().domains.get_idx(child_dom)->budget.objects.used().raw == used);
 }
 
+// One domain filling its capability table must leave the shared pool for the others.
+QTEST(one_domain_cannot_drain_the_capability_pool) {
+  HostKernelCapacities caps = HostKernelCapacities::standard();
+  caps.cap_chunks = 4;
+  HostKernelBacking backing(caps);
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  cfg.cap_chunks_per_domain = 2;  // 32 slots
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 64u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  u32 given = 0;
+  for (; given < 128u; ++given) {
+    Array<u8, CopyItem::kSize> item{};
+    write_u16_le(Span<u8>(item), 0x04, DomainRights::all().bits);
+    write_u64_le(Span<u8>(item), 0x08, HandleId::self_handle().raw());
+    QREQUIRE(hw.write_user(root_dom, UserPtr::from_raw(kScratchVa).value(), item).has_value());
+    auto r = invoke_syscall(k, hw, syscall::kCapCopy, {dc->comp.r0, kScratchVa, 1u, 0, 0, 0});
+    QREQUIRE(r.has_value());
+    if (r->comp.r0 != 1u) break;
+  }
+  QEXPECT(given == 31u);  // 32 slots, one already in use
+  // The root domain can still grow into a second chunk.
+  for (u32 i = 0; i < 16u; ++i) {
+    QEXPECT(invoke_syscall(k, hw, syscall::kSignalCreate)->comp.status == Status::Ok);
+  }
+}
+
 QTEST_MAIN("lifecycle_fault")
