@@ -175,6 +175,16 @@ struct TeardownStep {
   constexpr bool operator==(const TeardownStep&) const noexcept = default;
 };
 
+/// Observability counters for one domain (KSTATS `Domain` set). They never take part in equality
+/// or clones that matter: two records that differ only here compare equal.
+struct DomainStats {
+  u32 frames_high_water{0};
+  u32 objects_high_water{0};
+  u64 faults_delivered{0};   // faults raised by this domain's threads that entered the fault pipeline
+  u64 bad_handle_events{0};  // syscalls by this domain that completed with BAD_HANDLE
+  constexpr bool operator==(const DomainStats&) const noexcept { return true; }
+};
+
 struct DomainRecord {
   qstd::Optional<SlotIdx<DomainTag>> parent{};
   u32 children{0};
@@ -190,6 +200,7 @@ struct DomainRecord {
   TeardownStep teardown{};       // meaningful while Dying
   bool dy_on{false};             // on the dying list (Swift `dy` membership)
   OwnerLink<DomainTag> dy_link{};
+  DomainStats stats{};           // observability only
 
   constexpr bool operator==(const DomainRecord&) const noexcept = default;
 };

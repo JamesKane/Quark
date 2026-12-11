@@ -1288,6 +1288,9 @@ class KernelStateBase {
     auto next = dom->budget.objects.charge(ObjectCount{count});
     if (!next) return qstd::Unexpected{SyscallError{ResourceError::BudgetExceeded}};
     dom->budget.objects = *next;
+    if (const u32 used = dom->budget.objects.used().raw; used > dom->stats.objects_high_water) {
+      dom->stats.objects_high_water = used;
+    }
     return {};
   }
 
@@ -1305,6 +1308,9 @@ class KernelStateBase {
     auto next = dom->budget.frames.charge(FrameCount{count});
     if (!next) return qstd::Unexpected{SyscallError{ResourceError::BudgetExceeded}};
     dom->budget.frames = *next;
+    if (const u32 used = dom->budget.frames.used().raw; used > dom->stats.frames_high_water) {
+      dom->stats.frames_high_water = used;
+    }
     return {};
   }
 

@@ -217,12 +217,13 @@ field quark_lease_spec_t.ports offset=0x50
 field quark_lease_spec_t.wire_lo offset=0x58
 field quark_lease_spec_t.wire_hi offset=0x5A
 field quark_lease_spec_t.reserved offset=0x5C
-struct quark_domain_policy_t size=8 align=4
+struct quark_domain_policy_t size=8 align=1
 field quark_domain_policy_t.exec_mint offset=0x0
 field quark_domain_policy_t.spawn_domain offset=0x1
 field quark_domain_policy_t.hardware_lease offset=0x2
 field quark_domain_policy_t.bad_handle offset=0x3
-field quark_domain_policy_t.reserved offset=0x4
+field quark_domain_policy_t.debug offset=0x4
+field quark_domain_policy_t.reserved offset=0x5
 struct quark_fault_info_t size=32 align=8
 field quark_fault_info_t.fault_class offset=0x0
 field quark_fault_info_t.access offset=0x4

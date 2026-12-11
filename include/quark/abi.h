@@ -15,7 +15,7 @@
 #endif
 
 #define QUARK_ABI_VERSION 1u
-#define QUARK_ABI_SHA256 "c5a4891f098ba42363b133a1c0d94a650ce69fa6d33ac7022e1082c68822e2f6"
+#define QUARK_ABI_SHA256 "bbd088032cc599fae4f9b155b81d8efa93377b171721916b003d29ef192d9c0a"
 #define QUARK_BOOT_MAGIC UINT64_C(0x515541524B424F4F)
 #define QUARK_HANDLE_SELF (UINT64_C(1) << 32)
 #define QUARK_MAX_BATCH 64u
@@ -202,7 +202,8 @@ typedef struct {
   uint8_t spawn_domain;
   uint8_t hardware_lease;
   uint8_t bad_handle;
-  uint32_t reserved;
+  uint8_t debug;
+  uint8_t reserved[3];
 } quark_domain_policy_t;
 
 typedef struct {
@@ -292,12 +293,13 @@ QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, wire_lo) == 0x58, "quark_lease_
 QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, wire_hi) == 0x5A, "quark_lease_spec_t.wire_hi offset");
 QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, reserved) == 0x5C, "quark_lease_spec_t.reserved offset");
 QUARK_STATIC_ASSERT(sizeof(quark_domain_policy_t) == 8, "quark_domain_policy_t size");
-QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_domain_policy_t) == 4, "quark_domain_policy_t align");
+QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_domain_policy_t) == 1, "quark_domain_policy_t align");
 QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, exec_mint) == 0x0, "quark_domain_policy_t.exec_mint offset");
 QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, spawn_domain) == 0x1, "quark_domain_policy_t.spawn_domain offset");
 QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, hardware_lease) == 0x2, "quark_domain_policy_t.hardware_lease offset");
 QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, bad_handle) == 0x3, "quark_domain_policy_t.bad_handle offset");
-QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, reserved) == 0x4, "quark_domain_policy_t.reserved offset");
+QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, debug) == 0x4, "quark_domain_policy_t.debug offset");
+QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, reserved) == 0x5, "quark_domain_policy_t.reserved offset");
 QUARK_STATIC_ASSERT(sizeof(quark_fault_info_t) == 32, "quark_fault_info_t size");
 QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_fault_info_t) == 8, "quark_fault_info_t align");
 QUARK_STATIC_ASSERT(offsetof(quark_fault_info_t, fault_class) == 0x0, "quark_fault_info_t.fault_class offset");

@@ -202,6 +202,9 @@ class Kernel : protected KernelInvariantsBase {
 
     dispatch_syscall(hw, cpu, number, args);
 
+    if (caller && bad_handle_seen_) {
+      if (auto* d = arenas_.domains.get_idx_mut(*caller)) ++d->stats.bad_handle_events;
+    }
     if (caller && bad_handle_seen_ && kill_on_bad_handle) {
       begin_domain_teardown(hw, *caller);
     }

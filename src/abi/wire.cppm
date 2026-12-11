@@ -127,6 +127,7 @@ constexpr void write_u16_le(qstd::Span<u8> buf, usize off, u16 v) noexcept {
 // KSTATS (docs/05 §9) struct sizes and arena count. Arena ids follow `KernelArenas` order.
 inline constexpr usize kKStatArenaSize = 32;
 inline constexpr usize kKStatFramesSize = 48;
+inline constexpr usize kKStatDomainSize = 48;
 inline constexpr usize kKStatCpuSize = 112;
 inline constexpr usize kKStatMax = 112;
 inline constexpr u32 kKStatArenaCount = 24;
@@ -336,10 +337,13 @@ struct DomainPolicyWire {
   u8 spawn_domain{0};
   u8 hardware_lease{0};
   u8 bad_handle{0};
-  u32 reserved{0};
+  u8 debug{0};         // offset 4 (was reserved; 0 decodes to Allow, so old images keep their meaning)
+  u32 reserved{0};     // offsets 5..7, must be zero
 
   static constexpr DomainPolicyWire from_bytes(qstd::Span<const u8> buf) noexcept {
-    return DomainPolicyWire{buf[0], buf[1], buf[2], buf[3], read_u32_le(buf, 4)};
+    return DomainPolicyWire{buf[0], buf[1], buf[2], buf[3], buf[4],
+                            static_cast<u32>(buf[5]) | (static_cast<u32>(buf[6]) << 8u) |
+                                (static_cast<u32>(buf[7]) << 16u)};
   }
 
   constexpr qstd::Array<u8, kSize> to_bytes() const noexcept {
@@ -348,7 +352,10 @@ struct DomainPolicyWire {
     out[1] = spawn_domain;
     out[2] = hardware_lease;
     out[3] = bad_handle;
-    write_u32_le(out, 4, reserved);
+    out[4] = debug;
+    out[5] = static_cast<u8>(reserved & 0xFFu);
+    out[6] = static_cast<u8>((reserved >> 8u) & 0xFFu);
+    out[7] = static_cast<u8>((reserved >> 16u) & 0xFFu);
     return out;
   }
 

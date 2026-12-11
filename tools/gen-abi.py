@@ -170,9 +170,9 @@ STRUCT_LAYOUTS = [
         ("bus_hi", 0x45), ("msi_budget", 0x46), ("flags", 0x48), ("object_quota", 0x4C),
         ("ports", 0x50), ("wire_lo", 0x58), ("wire_hi", 0x5A), ("reserved", 0x5C),
     ]),
-    ("quark_domain_policy_t", 8, 4, [
+    ("quark_domain_policy_t", 8, 1, [
         ("exec_mint", 0x00), ("spawn_domain", 0x01), ("hardware_lease", 0x02),
-        ("bad_handle", 0x03), ("reserved", 0x04),
+        ("bad_handle", 0x03), ("debug", 0x04), ("reserved", 0x05),
     ]),
     ("quark_fault_info_t", 32, 8, [
         ("fault_class", 0x00), ("access", 0x04), ("address", 0x08), ("pc", 0x10), ("code", 0x18),
@@ -319,7 +319,8 @@ typedef struct {
   uint8_t spawn_domain;
   uint8_t hardware_lease;
   uint8_t bad_handle;
-  uint32_t reserved;
+  uint8_t debug;
+  uint8_t reserved[3];
 } quark_domain_policy_t;
 
 typedef struct {

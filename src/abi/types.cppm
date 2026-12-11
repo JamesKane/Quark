@@ -777,6 +777,8 @@ struct DomainPolicy {
   PolicyRule spawn_domain{PolicyRule::Allow};
   PolicyRule hardware_lease{PolicyRule::Allow};
   BadHandleAction bad_handle{BadHandleAction::ReturnError};
+  /// Who may debug this domain (docs/05 §3.3): `Allow` or `Deny` only. Fixed at creation.
+  PolicyRule debug{PolicyRule::Allow};
 
   static constexpr DomainPolicy root() noexcept { return DomainPolicy{}; }
 
@@ -784,7 +786,8 @@ struct DomainPolicy {
     return static_cast<u8>(exec_mint) >= static_cast<u8>(parent.exec_mint) &&
            static_cast<u8>(spawn_domain) >= static_cast<u8>(parent.spawn_domain) &&
            static_cast<u8>(hardware_lease) >= static_cast<u8>(parent.hardware_lease) &&
-           static_cast<u8>(bad_handle) >= static_cast<u8>(parent.bad_handle);
+           static_cast<u8>(bad_handle) >= static_cast<u8>(parent.bad_handle) &&
+           static_cast<u8>(debug) >= static_cast<u8>(parent.debug);
   }
 
   constexpr bool operator==(const DomainPolicy&) const noexcept = default;

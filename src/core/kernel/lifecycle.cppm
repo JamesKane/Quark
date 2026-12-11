@@ -761,6 +761,9 @@ class KernelLifecycleBase : protected KernelHwBase {
         if (try_handle_cow_write_fault(hw, t->domain.idx, info.address)) return;
       }
     }
+    if (auto* t = arenas_.threads.get_idx(tid.idx)) {
+      if (auto* d = arenas_.domains.get_idx_mut(t->domain.idx)) ++d->stats.faults_delivered;
+    }
     current_[cpu.index()].reset();
     deliver_fault_stage(hw, tid, info, FaultStage::Thread);
   }
@@ -1128,10 +1131,12 @@ class KernelLifecycleBase : protected KernelHwBase {
                 auto sd = policy_rule_from_wire(pw.spawn_domain);
                 auto hl = policy_rule_from_wire(pw.hardware_lease);
                 auto bh = bad_handle_action_from_wire(pw.bad_handle);
-                if (!em || !sd || !hl || !bh || pw.reserved != 0) {
+                // `debug` takes Allow or Deny; DenyAndKill would let a target kill its debugger.
+                if (!em || !sd || !hl || !bh || pw.reserved != 0 || pw.debug > 1u) {
                   err(ValidationError::InvalidFlags); return;
                 }
-                child_pol = DomainPolicy{*em, *sd, *hl, *bh};
+                child_pol = DomainPolicy{*em, *sd, *hl, *bh,
+                                         pw.debug == 0u ? PolicyRule::Allow : PolicyRule::Deny};
                 if (!child_pol.narrows(parent->policy)) {
                   err(PolicyError::Denied); return;
                 }
@@ -1249,12 +1254,14 @@ class KernelLifecycleBase : protected KernelHwBase {
               auto sd = policy_rule_from_wire(pw.spawn_domain);
               auto hl = policy_rule_from_wire(pw.hardware_lease);
               auto bh = bad_handle_action_from_wire(pw.bad_handle);
-              if (!em || !sd || !hl || !bh || pw.reserved != 0) {
+              if (!em || !sd || !hl || !bh || pw.reserved != 0 || pw.debug > 1u) {
                 err(ValidationError::InvalidFlags); return;
               }
-              const DomainPolicy new_pol{*em, *sd, *hl, *bh};
               auto d = arenas_.domains.get_mut(dres->id);
               if (!d) { err(CapError::Revoked); return; }
+              // `debug` is fixed at creation: a debuggee must not lock out its debugger.
+              if (pw.debug != static_cast<u8>((*d)->policy.debug)) { err(ValidationError::Conflict); return; }
+              const DomainPolicy new_pol{*em, *sd, *hl, *bh, (*d)->policy.debug};
               if (!new_pol.narrows((*d)->policy)) { err(PolicyError::Denied); return; }
               (*d)->policy = new_pol;
               ok();
@@ -1778,15 +1785,14 @@ class KernelLifecycleBase : protected KernelHwBase {
             },
 
             // KSTATS (docs/05 §9). The kernel-global sets need a `Debug` capability whose object is
-            // the root domain; the check is on the object, never on the caller. `Domain` is not
-            // implemented yet and returns UNSUPPORTED.
+            // the root domain; the check is on the object, never on the caller. The `Domain` set
+            // needs `Debug` on the handle's domain only, and `DomainPolicy.debug == Deny` blocks it.
             [&](const req::KStats& r) noexcept {
               auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
               if (!dres) { err(dres.error()); return; }
-              if (r.set == KStatSet::Domain) {
-                err(ValidationError::Unsupported); return;
+              if (r.set != KStatSet::Domain && !(dres->id == root_domain_)) {
+                err(CapError::InsufficientRights); return;
               }
-              if (!(dres->id == root_domain_)) { err(CapError::InsufficientRights); return; }
               qstd::Array<u8, kKStatMax> img{};
               usize size = 0;
               u64 count = 0;
@@ -1831,6 +1837,29 @@ class KernelLifecycleBase : protected KernelHwBase {
                   case 22: fill(arenas_.traps); break;
                   default: fill(arenas_.parts); break;
                 }
+              } else if (r.set == KStatSet::Domain) {
+                count = 1;
+                if (r.index != 0) { err(ValidationError::OutOfRange); return; }
+                const auto* d = arenas_.domains.get_idx(dres->id.idx);
+                if (d == nullptr) { err(CapError::Revoked); return; }
+                if (d->policy.debug != PolicyRule::Allow) { err(PolicyError::Denied); return; }
+                size = kKStatDomainSize;
+                // An unlimited quota is not tracked: its used and high-water are 0 and its quota
+                // reads 0xFFFFFFFF.
+                const auto lim = [](const auto& quota) noexcept -> u32 {
+                  return quota.limit() ? quota.limit()->raw : 0xFFFF'FFFFu;
+                };
+                qstd::Span<u8> o(img.data(), size);
+                write_u32_le(o, 0x00, d->budget.frames.used().raw);
+                write_u32_le(o, 0x04, lim(d->budget.frames));
+                write_u32_le(o, 0x08, d->stats.frames_high_water);
+                write_u32_le(o, 0x0C, d->budget.objects.used().raw);
+                write_u32_le(o, 0x10, lim(d->budget.objects));
+                write_u32_le(o, 0x14, d->stats.objects_high_water);
+                write_u32_le(o, 0x18, d->phase == DomainPhase::Alive ? d->live_threads : 0u);
+                write_u32_le(o, 0x1C, d->live_caps);
+                write_u64_le(o, 0x20, d->stats.faults_delivered);
+                write_u64_le(o, 0x28, d->stats.bad_handle_events);
               } else if (r.set == KStatSet::Cpu) {
                 count = config_.cpus;
                 if (r.index >= config_.cpus) { err(ValidationError::OutOfRange); return; }

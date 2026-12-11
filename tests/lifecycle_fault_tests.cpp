@@ -2042,8 +2042,6 @@ QTEST(kstats_arena_and_frames_sets) {
               ->comp.status != Status::Ok);
   QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 0u, 0u, kScratchVa, 32u, 1u})
               ->comp.status != Status::Ok);
-  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 3u, 0u, kScratchVa, 48u, 0u})
-              ->comp.status == Status::Unsupported);
 }
 
 QTEST(kstats_cpu_set_counts_entries_by_kind) {
@@ -2116,6 +2114,124 @@ QTEST(kstats_cpu_set_counts_entries_by_kind) {
   QEXPECT(s1.v[Sw] - s0.v[Sw] == 1u);
   QEXPECT(s1.v[IpiS] > s0.v[IpiS]);  // CPU 1 was kicked to run the other ready thread
 }
+
+QTEST(kstats_domain_set_and_debug_policy) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const BootHandles h = booted->handles;
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+  const auto scratch_ptr = UserPtr::from_raw(kScratchVa).value();
+  const u64 self = HandleId::self_handle().raw();
+  Array<u8, 64> raw{};
+
+  struct Dom { u32 frames_used, frames_quota, frames_hw, objects_used, objects_quota, objects_hw,
+               live_threads, cap_slots; u64 faults, bad_handles; };
+  auto read_dom = [&](u64 dom_h, Dom& d) -> Optional<SyscallResult> {
+    auto r = invoke_syscall(k, hw, syscall::kKstats, {dom_h, 3u, 0u, kScratchVa, 48u, 0u});
+    if (!r.has_value() || r->comp.status != Status::Ok) return r;
+    if (!hw.read_user(root_dom, scratch_ptr, Span<u8>(raw.data(), 48)).has_value()) return nullopt;
+    const Span<u8> b(raw.data(), 48);
+    d = Dom{read_u32_le(b, 0x00), read_u32_le(b, 0x04), read_u32_le(b, 0x08), read_u32_le(b, 0x0C),
+            read_u32_le(b, 0x10), read_u32_le(b, 0x14), read_u32_le(b, 0x18), read_u32_le(b, 0x1C),
+            read_u64_le(b, 0x20), read_u64_le(b, 0x28)};
+    return r;
+  };
+
+  // The root domain: unlimited quotas read 0xFFFFFFFF, one thread, some capabilities.
+  Dom rd{};
+  auto rr = read_dom(self, rd);
+  QREQUIRE(rr.has_value() && rr->comp.status == Status::Ok);
+  QEXPECT(rr->comp.r0 == kKStatDomainSize && rr->comp.r1 == 1u);
+  QEXPECT(rd.frames_quota == 0xFFFF'FFFFu && rd.objects_quota == 0xFFFF'FFFFu);
+  QEXPECT(rd.live_threads == 1u && rd.cap_slots >= 1u);
+  QEXPECT(rd.faults == 0u && rd.bad_handles == 0u);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {self, 3u, 1u, kScratchVa, 48u, 0u})
+              ->comp.status == Status::OutOfRange);
+
+  // A syscall on a handle that was never valid counts as a bad-handle event.
+  QEXPECT(invoke_syscall(k, hw, syscall::kCapInfo, {kForgedHandle, 0, 0, 0, 0, 0})
+              ->comp.status == Status::BadHandle);
+  QREQUIRE(read_dom(self, rd).has_value());
+  QEXPECT(rd.bad_handles == 1u);
+
+  // A child with its own quotas, fault endpoints and a thread that faults twice.
+  auto ep = invoke_syscall(k, hw, syscall::kEndpointCreate, {0u, 0, 0, 0, 0, 0});
+  QREQUIRE(ep.has_value() && ep->comp.status == Status::Ok);
+  auto dc = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, 0u, 0, 0, 0});
+  QREQUIRE(dc.has_value() && dc->comp.status == Status::Ok);
+  const u64 child = dc->comp.r0;
+  Dom cd{};
+  QREQUIRE(read_dom(child, cd).has_value());
+  QEXPECT(cd.frames_quota == 4u && cd.objects_quota == 8u);
+  QEXPECT(cd.faults == 0u && cd.live_threads == 0u);
+  auto sc_70 = make_sched_with_prio(k, hw, h.root_sched, 70u);
+  QREQUIRE(sc_70.has_value());
+  const u64 pc = cfg.user.base.raw + 0x20000u;
+  const u64 sp = cfg.user.base.raw + 0x30000u;
+  auto ct = invoke_syscall(k, hw, syscall::kThreadCreate, {child, pc, sp, 0x1111u, 0, 0});
+  QREQUIRE(ct.has_value() && ct->comp.status == Status::Ok);
+  // Creating a thread in the child charged the child's quota, and the high-water follows it.
+  QREQUIRE(read_dom(child, cd).has_value());
+  QEXPECT(cd.objects_used > 0u && cd.objects_used <= cd.objects_quota);
+  QEXPECT(cd.objects_hw == cd.objects_used);
+  QEXPECT(cd.live_threads == 1u);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kFaultBind, {ct->comp.r0, ep->comp.r0, 0, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  QREQUIRE(invoke_syscall(k, hw, syscall::kThreadStart, {ct->comp.r0, *sc_70, 0u, 0, 0, 0})
+               ->comp.status == Status::Ok);
+  // The child (priority 70) now runs; the fault below hands the CPU back to root.
+  const FaultInfo finfo{FaultClass::MemoryAccess, 2u, 0xDEAD'BEEFull, pc, 0x14u};
+  (void)sim_entry(k, hw, CpuId::boot(), EntryFault{finfo});
+  QREQUIRE(k.current_thread(CpuId::boot()) == h.root_thread);
+  QREQUIRE(read_dom(child, cd).has_value());
+  QEXPECT(cd.faults == 1u && cd.live_threads == 1u);
+  QEXPECT(rd.faults == 0u);  // the fault is the child's, not the root's
+
+  // `DomainPolicy.debug`: a Deny child refuses the Domain set, even through its parent's handle.
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  auto dd = invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0});
+  QREQUIRE(dd.has_value() && dd->comp.status == Status::Ok);
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {dd->comp.r0, 3u, 0u, kScratchVa, 48u, 0u})
+              ->comp.status == Status::PolicyDenied);
+  // It is fixed at creation: DOMAIN_SET_POLICY must pass the current value, or it conflicts.
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {dd->comp.r0, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Ok);
+  DomainPolicyWire allow{};
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, allow.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {dd->comp.r0, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Conflict);
+  // Allow -> Deny on an Allow domain is also a change.
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainSetPolicy, {child, kScratchVa, 0, 0, 0, 0})
+              ->comp.status == Status::Conflict);
+  // DenyAndKill is not a valid debug rule; nor are bytes 5..7.
+  pol.debug = static_cast<u8>(PolicyRule::DenyAndKill);
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0})
+              ->comp.status != Status::Ok);
+  pol.debug = 0u;
+  pol.reserved = 1u;
+  QREQUIRE(hw.write_user(root_dom, scratch_ptr, pol.to_bytes()).has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kDomainCreate, {4u, 8u, kScratchVa, 0, 0, 0})
+              ->comp.status != Status::Ok);
+
+  // The Debug right is required, and attenuating it away refuses the call.
+  auto nodbg = dup_attenuated(k, hw, root_dom, child, 0x00FFu);
+  QREQUIRE(nodbg.has_value());
+  QEXPECT(invoke_syscall(k, hw, syscall::kKstats, {*nodbg, 3u, 0u, kScratchVa, 48u, 0u})
+              ->comp.status == Status::NoRights);
+}
+
+static_assert(DomainPolicy{.debug = PolicyRule::Deny}.narrows(DomainPolicy{.debug = PolicyRule::Allow}));
+static_assert(!DomainPolicy{.debug = PolicyRule::Allow}.narrows(DomainPolicy{.debug = PolicyRule::Deny}));
 
 QTEST(kstats_needs_debug_on_the_root_domain_object) {
   HostKernelBacking backing{};
