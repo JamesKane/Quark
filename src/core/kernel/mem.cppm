@@ -291,6 +291,10 @@ class KernelMemBase : protected KernelStateBase {
       qstd::Optional<HandleId> target) noexcept {
     auto resolved = resolve_memory(dom.idx, src_h, MemoryRights(MemoryRight::Clone));
     if (!resolved) return qstd::Unexpected{resolved.error()};
+    // C++ deviation: every clone needs Read, as the clone's handle can be mapped and read.
+    if (!resolved->rights.contains(MemoryRight::Read)) {
+      return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    }
     GenId<DomainTag> owner_dom = dom;
     if (target) {
       auto td = resolve_domain(dom.idx, *target, DomainRights(DomainRight::Install));
@@ -302,11 +306,8 @@ class KernelMemBase : protected KernelStateBase {
     const MemoryRecord src = **src_mem_res;
     const PageProt out_prot = req_prot.value_or(src.max_prot);
 
-    // W^X exec minting requires Read right + DomainPolicy::exec_mint == Allow
+    // W^X exec minting also requires DomainPolicy::exec_mint == Allow
     if (out_prot == PageProt::ReadExec && src.max_prot != PageProt::ReadExec) {
-      if (!resolved->rights.contains(MemoryRight::Read)) {
-        return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
-      }
       const auto* d = arenas_.domains.get_idx(dom.idx);
       if (d == nullptr || policy_denies(dom.idx, d->policy.exec_mint)) {
         return qstd::Unexpected{SyscallError{PolicyError::Denied}};

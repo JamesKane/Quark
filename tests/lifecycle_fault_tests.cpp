@@ -1837,4 +1837,32 @@ QTEST(sched_create_cannot_escape_an_ancestors_budget) {
           Status::Ok);
 }
 
+// Clone rights alone must not turn into read access to the contents.
+QTEST(mem_clone_needs_read_on_the_source) {
+  HostKernelBacking backing{};
+  SimHw hw(Granule::K4);
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  const auto root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  install_scratch_pages(hw, root_dom);
+
+  auto m = invoke_syscall(k, hw, syscall::kMemCreate,
+                          {1u, static_cast<u64>(PageProt::ReadWrite),
+                           static_cast<u64>(CoherenceClass::Cached), 0, 0, 0});
+  QREQUIRE(m.has_value() && m->comp.status == Status::Ok);
+  auto clone_only = dup_attenuated(k, hw, root_dom, m->comp.r0, MemoryRights(MemoryRight::Clone).bits);
+  QREQUIRE(clone_only.has_value());
+  auto c = invoke_syscall(k, hw, syscall::kMemCloneCow,
+                          {*clone_only, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0});
+  QEXPECT(c.has_value() && c->comp.status == Status::NoRights);
+  auto with_read = dup_attenuated(
+      k, hw, root_dom, m->comp.r0, (MemoryRights(MemoryRight::Clone) | MemoryRights(MemoryRight::Read)).bits);
+  QREQUIRE(with_read.has_value());
+  auto ok = invoke_syscall(k, hw, syscall::kMemCloneCow,
+                           {*with_read, static_cast<u64>(PageProt::ReadWrite), 0, 0, 0, 0});
+  QEXPECT(ok.has_value() && ok->comp.status == Status::Ok);
+}
+
 QTEST_MAIN("lifecycle_fault")
