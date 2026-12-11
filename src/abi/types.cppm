@@ -159,6 +159,7 @@ struct LineTag {};
 struct StreamTag {};
 struct TrapTag {};
 struct PartTag {};
+struct TraceTag {};
 
 struct CapSlotTag {};
 struct CapChunkTag {};
@@ -272,6 +273,7 @@ inline constexpr u64 kLeaseClear = 0x08;
 inline constexpr u64 kLine = 0x10;
 inline constexpr u64 kRevoked = 0x20;
 inline constexpr u64 kStreamFault = 0x40;
+inline constexpr u64 kTraceOverflow = 0x80;
 }  // namespace wire_event
 
 struct EventBits {
@@ -284,6 +286,7 @@ struct EventBits {
   static constexpr EventBits line() noexcept { return EventBits{wire_event::kLine}; }
   static constexpr EventBits revoked() noexcept { return EventBits{wire_event::kRevoked}; }
   static constexpr EventBits stream_fault() noexcept { return EventBits{wire_event::kStreamFault}; }
+  static constexpr EventBits trace_overflow() noexcept { return EventBits{wire_event::kTraceOverflow}; }
 
   constexpr bool empty() const noexcept { return raw == 0; }
   constexpr EventBits union_with(EventBits other) const noexcept { return EventBits{raw | other.raw}; }

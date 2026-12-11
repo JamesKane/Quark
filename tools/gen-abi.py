@@ -63,6 +63,7 @@ KINDS = [
     (0x0F, "STREAM"),
     (0x10, "TRAP"),
     (0x11, "PART"),
+    (0x12, "TRACE"),
 ]
 
 RIGHTS = {
@@ -84,6 +85,7 @@ RIGHTS = {
     "STREAM": ["COPY", "DMA_ATTACH", "WATCH", "RELEASE_Q"],
     "TRAP": ["COPY", "READ", "WRITE"],
     "PART": ["TRANSFER", "CLAIM"],
+    "TRACE": ["COPY", "READ", "CONTROL", "WATCH"],
 }
 
 SYSCALLS = [
@@ -154,7 +156,29 @@ SYSCALLS = [
     (0x40, "LINE_ACK"),
     (0x41, "LEASE_ADD_RANGE"),
     (0x46, "KSTATS"),
+    (0x47, "TRACE_OPEN"),
+    (0x48, "TRACE_CTL"),
+    (0x49, "TRACE_READ"),
     (0x4A, "THREAD_INFO"),
+]
+
+# Pinned enumerations: (enum name, [(value, member), ...]). Emitted as `enum` facts, so the hash
+# covers them. `TRACE_EVENT` values are `(class << 8) | n` (docs/05 §11.4).
+ENUMS = [
+    ("TRACE_EVENT", [
+        (0x0000, "SYSCALL_ENTER"), (0x0001, "SYSCALL_EXIT"),
+        (0x0100, "SCHED_SWITCH"), (0x0101, "SCHED_WAKE"), (0x0102, "SCHED_THROTTLE"),
+        (0x0103, "SCHED_DEADLINE_MISS"),
+        (0x0200, "FAULT_RAISE"), (0x0201, "FAULT_RESOLVE"), (0x0202, "FAULT_ESCALATE"),
+        (0x0300, "IPC_CALL"), (0x0301, "IPC_RECV"), (0x0302, "IPC_REPLY"), (0x0303, "IPC_ABANDON"),
+        (0x0400, "IRQ_LINE"), (0x0401, "IRQ_TIMER"), (0x0402, "IRQ_IPI"),
+        (0x0500, "DOMAIN_CREATE"), (0x0501, "DOMAIN_KILL"), (0x0502, "DOMAIN_DEAD"),
+        (0x0600, "MEMORY_MAP"), (0x0601, "MEMORY_UNMAP"), (0x0602, "MEMORY_COW_BREAK"),
+        (0x0603, "MEMORY_POKE"),
+        (0x0700, "LEASE_PHASE"), (0x0701, "LEASE_QUARANTINE"), (0x0702, "LEASE_FLUSH_FAILED"),
+        (0x0800, "ALLOC_FAIL"),
+        (0x0900, "MARK_MARK"),
+    ]),
 ]
 
 STRUCT_LAYOUTS = [
@@ -170,6 +194,10 @@ STRUCT_LAYOUTS = [
         ("mmio", 0x00), ("rid_lo", 0x40), ("rid_hi", 0x42), ("bus_lo", 0x44),
         ("bus_hi", 0x45), ("msi_budget", 0x46), ("flags", 0x48), ("object_quota", 0x4C),
         ("ports", 0x50), ("wire_lo", 0x58), ("wire_hi", 0x5A), ("reserved", 0x5C),
+    ]),
+    ("quark_trace_record_t", 48, 8, [
+        ("timestamp_ns", 0x00), ("seq", 0x08), ("event", 0x0C), ("cpu", 0x0E),
+        ("subject", 0x10), ("arg0", 0x18), ("arg1", 0x20), ("arg2", 0x28),
     ]),
     ("quark_domain_policy_t", 8, 1, [
         ("exec_mint", 0x00), ("spawn_domain", 0x01), ("hardware_lease", 0x02),
@@ -220,6 +248,9 @@ def build_manifest() -> str:
             lines.append(f"right {kind} {bit} {rname} 0x{1 << bit:04X}")
     for num, name in SYSCALLS:
         lines.append(f"syscall 0x{num:02X} {name}")
+    for ename, members in ENUMS:
+        for val, mname in members:
+            lines.append(f"enum {ename} 0x{val:04X} {mname}")
     for sname, size, align, fields in STRUCT_LAYOUTS:
         lines.append(f"struct {sname} size={size} align={align}")
         for fname, off in fields:
@@ -267,6 +298,11 @@ def build_abi_h(digest: str) -> str:
         for bit, rname in enumerate(bits):
             out.append(f"#define QUARK_RIGHT_{kind}_{rname} (1u << {bit})")
     out.append("")
+    for ename, members in ENUMS:
+        out.append(f"/* Pinned enumeration {ename} */")
+        for val, mname in members:
+            out.append(f"#define QUARK_{ename}_{mname} 0x{val:04X}u")
+        out.append("")
     out.append("""/* Page protection (2-bit discriminant; W^X by construction) */
 #define QUARK_PROT_NONE       0u
 #define QUARK_PROT_READ_ONLY  1u
@@ -314,6 +350,17 @@ typedef struct {
   uint16_t wire_hi;
   uint32_t reserved;
 } quark_lease_spec_t;
+
+typedef struct {
+  uint64_t timestamp_ns;
+  uint32_t seq;
+  uint16_t event;
+  uint16_t cpu;
+  uint64_t subject;
+  uint64_t arg0;
+  uint64_t arg1;
+  uint64_t arg2;
+} quark_trace_record_t;
 
 typedef struct {
   uint8_t exec_mint;

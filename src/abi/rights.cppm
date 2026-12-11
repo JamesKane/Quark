@@ -28,6 +28,7 @@ enum class Kind : u8 {
   Stream = 0x0F,
   Trap = 0x10,
   Part = 0x11,
+  Trace = 0x12,
 };
 
 /// Kind-scoped rights bitset parameterized by a per-kind flag enum and valid bitmask.
@@ -222,6 +223,14 @@ enum class PartRight : u16 {
 };
 using PartRights = RightsSet<PartRight, 0x0003>;
 
+enum class TraceRight : u16 {
+  Copy = 1u << 0,
+  Read = 1u << 1,
+  Control = 1u << 2,
+  Watch = 1u << 3,
+};
+using TraceRights = RightsSet<TraceRight, 0x000F>;
+
 constexpr u16 all_rights_bits(Kind kind) noexcept {
   switch (kind) {
     case Kind::Domain: return DomainRights::kAllMask;
@@ -242,6 +251,7 @@ constexpr u16 all_rights_bits(Kind kind) noexcept {
     case Kind::Stream: return StreamRights::kAllMask;
     case Kind::Trap: return TrapRights::kAllMask;
     case Kind::Part: return PartRights::kAllMask;
+    case Kind::Trace: return TraceRights::kAllMask;
   }
 }
 

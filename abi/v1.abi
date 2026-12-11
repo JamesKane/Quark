@@ -40,6 +40,7 @@ kind 0x0E LINE
 kind 0x0F STREAM
 kind 0x10 TRAP
 kind 0x11 PART
+kind 0x12 TRACE
 right DOMAIN 0 COPY 0x0001
 right DOMAIN 1 KILL 0x0002
 right DOMAIN 2 MAP 0x0004
@@ -120,6 +121,10 @@ right TRAP 1 READ 0x0002
 right TRAP 2 WRITE 0x0004
 right PART 0 TRANSFER 0x0001
 right PART 1 CLAIM 0x0002
+right TRACE 0 COPY 0x0001
+right TRACE 1 READ 0x0002
+right TRACE 2 CONTROL 0x0004
+right TRACE 3 WATCH 0x0008
 syscall 0x00 CAP_CLOSE
 syscall 0x01 CAP_DESTROY
 syscall 0x02 CAP_ATTENUATE
@@ -187,7 +192,38 @@ syscall 0x3F PART_REVOKE
 syscall 0x40 LINE_ACK
 syscall 0x41 LEASE_ADD_RANGE
 syscall 0x46 KSTATS
+syscall 0x47 TRACE_OPEN
+syscall 0x48 TRACE_CTL
+syscall 0x49 TRACE_READ
 syscall 0x4A THREAD_INFO
+enum TRACE_EVENT 0x0000 SYSCALL_ENTER
+enum TRACE_EVENT 0x0001 SYSCALL_EXIT
+enum TRACE_EVENT 0x0100 SCHED_SWITCH
+enum TRACE_EVENT 0x0101 SCHED_WAKE
+enum TRACE_EVENT 0x0102 SCHED_THROTTLE
+enum TRACE_EVENT 0x0103 SCHED_DEADLINE_MISS
+enum TRACE_EVENT 0x0200 FAULT_RAISE
+enum TRACE_EVENT 0x0201 FAULT_RESOLVE
+enum TRACE_EVENT 0x0202 FAULT_ESCALATE
+enum TRACE_EVENT 0x0300 IPC_CALL
+enum TRACE_EVENT 0x0301 IPC_RECV
+enum TRACE_EVENT 0x0302 IPC_REPLY
+enum TRACE_EVENT 0x0303 IPC_ABANDON
+enum TRACE_EVENT 0x0400 IRQ_LINE
+enum TRACE_EVENT 0x0401 IRQ_TIMER
+enum TRACE_EVENT 0x0402 IRQ_IPI
+enum TRACE_EVENT 0x0500 DOMAIN_CREATE
+enum TRACE_EVENT 0x0501 DOMAIN_KILL
+enum TRACE_EVENT 0x0502 DOMAIN_DEAD
+enum TRACE_EVENT 0x0600 MEMORY_MAP
+enum TRACE_EVENT 0x0601 MEMORY_UNMAP
+enum TRACE_EVENT 0x0602 MEMORY_COW_BREAK
+enum TRACE_EVENT 0x0603 MEMORY_POKE
+enum TRACE_EVENT 0x0700 LEASE_PHASE
+enum TRACE_EVENT 0x0701 LEASE_QUARANTINE
+enum TRACE_EVENT 0x0702 LEASE_FLUSH_FAILED
+enum TRACE_EVENT 0x0800 ALLOC_FAIL
+enum TRACE_EVENT 0x0900 MARK_MARK
 struct quark_msg_block_t size=304 align=8
 field quark_msg_block_t.tag offset=0x0
 field quark_msg_block_t.data_len offset=0x8
@@ -218,6 +254,15 @@ field quark_lease_spec_t.ports offset=0x50
 field quark_lease_spec_t.wire_lo offset=0x58
 field quark_lease_spec_t.wire_hi offset=0x5A
 field quark_lease_spec_t.reserved offset=0x5C
+struct quark_trace_record_t size=48 align=8
+field quark_trace_record_t.timestamp_ns offset=0x0
+field quark_trace_record_t.seq offset=0x8
+field quark_trace_record_t.event offset=0xC
+field quark_trace_record_t.cpu offset=0xE
+field quark_trace_record_t.subject offset=0x10
+field quark_trace_record_t.arg0 offset=0x18
+field quark_trace_record_t.arg1 offset=0x20
+field quark_trace_record_t.arg2 offset=0x28
 struct quark_domain_policy_t size=8 align=1
 field quark_domain_policy_t.exec_mint offset=0x0
 field quark_domain_policy_t.spawn_domain offset=0x1

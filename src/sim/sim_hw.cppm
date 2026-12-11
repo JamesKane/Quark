@@ -90,6 +90,8 @@ struct HostKernelCapacities {
   usize loans{64};
   usize traps{32};
   usize parts{32};
+  usize traces{4};                // trace sessions (0 = tracing unsupported)
+  usize trace_ring_records{64};   // records per session ring (small: the model checker clones them)
   usize frames{256};
 
   /// Swift `ArenaCapacities.standard` (what Swift's `SimMachine()` and `quark-bench` use).
@@ -131,6 +133,8 @@ class HostKernelBacking {
         loans_(caps.loans),
         traps_(caps.traps),
         parts_(caps.parts),
+        traces_(caps.traces),
+        trace_ring_(caps.traces * caps.trace_ring_records),
         frames_(caps.frames) {}
 
   /// A backing sized like `src`'s arenas (fill it with `clone_arenas(src)`).
@@ -145,6 +149,8 @@ class HostKernelBacking {
     c.suspends = src.suspends.capacity(); c.faults = src.faults.capacity(); c.leases = src.leases.capacity();
     c.windows = src.windows.capacity(); c.lines = src.lines.capacity(); c.streams = src.streams.capacity();
     c.loans = src.loans.capacity(); c.traps = src.traps.capacity(); c.parts = src.parts.capacity();
+    c.traces = src.traces.capacity();
+    c.trace_ring_records = c.traces == 0 ? 0 : src.trace_ring.size() / c.traces;
     c.frames = src.frames.capacity();
     return c;
   }
@@ -172,6 +178,9 @@ class HostKernelBacking {
     one(windows_, src.windows, a.windows); one(lines_, src.lines, a.lines);
     one(streams_, src.streams, a.streams); one(loans_, src.loans, a.loans);
     one(traps_, src.traps, a.traps); one(parts_, src.parts, a.parts);
+    one(traces_, src.traces, a.traces);
+    for (usize i = 0; i < src.trace_ring.size(); ++i) trace_ring_[i] = src.trace_ring[i];
+    a.trace_ring = qstd::Span<TraceEntry>(trace_ring_.data(), trace_ring_.size());
     const auto ff = src.frames.frames();
     for (usize i = 0; i < ff.size(); ++i) frames_[i] = ff[i];
     a.frames = FrameTable::restore(qstd::Span<FrameView>(frames_.data(), frames_.size()), src.frames.free_head(),
@@ -234,6 +243,9 @@ class HostKernelBacking {
         qstd::Span<Slot<TrapRecord, TrapTag>>(traps_.data(), traps_.size()));
     a.parts = Arena<PartRecord, PartTag>::init(
         qstd::Span<Slot<PartRecord, PartTag>>(parts_.data(), parts_.size()));
+    a.traces = Arena<TraceRecord, TraceTag>::init(
+        qstd::Span<Slot<TraceRecord, TraceTag>>(traces_.data(), traces_.size()));
+    a.trace_ring = qstd::Span<TraceEntry>(trace_ring_.data(), trace_ring_.size());
     a.frames = FrameTable::init(
         qstd::Span<FrameView>(frames_.data(), frames_.size()), granule);
     return a;
@@ -264,6 +276,8 @@ class HostKernelBacking {
   std::vector<Slot<LoanRecord, LoanTag>> loans_;
   std::vector<Slot<TrapRecord, TrapTag>> traps_;
   std::vector<Slot<PartRecord, PartTag>> parts_;
+  std::vector<Slot<TraceRecord, TraceTag>> traces_;
+  std::vector<TraceEntry> trace_ring_;
   std::vector<FrameView> frames_;
 };
 

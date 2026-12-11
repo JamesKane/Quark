@@ -136,6 +136,7 @@ class Kernel : protected KernelInvariantsBase {
     if (unreachable_check_) reap_unreachable_waitables(hw);
     advance_dying_domains(hw);
     tc_sweep();
+    flush_trace_notifications(hw);
     settle_stop(cpu, entry_tid);
     park_unbound(cpu);
     settle_suspend_waiters();
@@ -143,7 +144,10 @@ class Kernel : protected KernelInvariantsBase {
     // budget, and must be throttled before schedule_cpu can pick it.
     throttle_exhausted(cpu);
 
-    const Exit ex = schedule_cpu(hw, cpu);
+    Exit ex = schedule_cpu(hw, cpu);
+    // Events emitted since the flush above (a dispatch, an allocation failure) are announced now;
+    // a waiter that wakes may take this CPU.
+    if (flush_trace_notifications(hw)) ex = schedule_cpu(hw, cpu);
     // This entry answers any kick to this CPU; a thread that must stop here kicks it again.
     kick_[cpu.index()] = false;
     if (auto cur = current_[cpu.index()]) {
@@ -250,6 +254,7 @@ class Kernel : protected KernelInvariantsBase {
     }
     if (const auto* r = decoded->get_if<req::DebugOp>()) {
       if (r->op == 0) {
+        trace_emit(trace_event::kMarkMark, dom.idx, tid.object_id(), r->a, r->b);
         hw.debug_mark(r->a, r->b);
         ok();
       } else if (r->op == 1) {

@@ -183,7 +183,8 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
            a.faults.live_above_high_water() || a.leases.live_above_high_water() ||
            a.windows.live_above_high_water() || a.lines.live_above_high_water() ||
            a.streams.live_above_high_water() || a.loans.live_above_high_water() ||
-           a.traps.live_above_high_water() || a.parts.live_above_high_water();
+           a.traps.live_above_high_water() || a.parts.live_above_high_water() ||
+           a.traces.live_above_high_water();
   }
 
   /// Swift `danglingBlockReason`, `stoppingWithoutKick`, `schedulingInversion`, `cpuNotKicked`.
@@ -690,6 +691,49 @@ class KernelInvariantsBase : protected KernelLifecycleBase {
           return tc != nullptr && tc->id.idx == idx && arenas_.traps.names(tc->id);
         });
         if (actual != tr->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+    }
+    // Tracing (docs/05 §11): session handle counts and ring bounds, the started and global
+    // bitmaps, and each domain's `trace_observers` against the set its ancestry implies.
+    {
+      const usize ring_len = trace_ring_len();
+      u8 live_started = 0, live_global = 0;
+      for (usize i = 0; i < arenas_.traces.high_water(); ++i) {
+        auto idx = *SlotIdx<TraceTag>::from_raw(static_cast<u32>(i));
+        const auto* tr = arenas_.traces.get_idx(idx);
+        if (tr == nullptr) continue;
+        if (idx.raw() >= 8 || tr->count > ring_len || (ring_len != 0 && tr->head >= ring_len) ||
+            tr->watermark < 1 || tr->watermark > ring_len) {
+          return qstd::Unexpected{InvariantError::TraceMalformed};
+        }
+        if (tr->scope == TraceScope::Global && !(tr->scope_domain == root_domain_)) {
+          return qstd::Unexpected{InvariantError::TraceMalformed};
+        }
+        if (tr->started) live_started = static_cast<u8>(live_started | (1u << idx.raw()));
+        if (tr->scope == TraceScope::Global) live_global = static_cast<u8>(live_global | (1u << idx.raw()));
+        const u32 actual = count_cap_refs([&](const Capability& cap) noexcept {
+          const auto* tc = cap.get_if<TraceCap>();
+          return tc != nullptr && tc->id.idx == idx && arenas_.traces.names(tc->id);
+        });
+        if (actual != tr->handle_refs) return qstd::Unexpected{InvariantError::HandleRefsMismatch};
+      }
+      if (live_started != trace_started_ || live_global != trace_global_) {
+        return qstd::Unexpected{InvariantError::TraceMalformed};
+      }
+      for (usize i = 0; i < arenas_.domains.high_water(); ++i) {
+        auto didx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(i));
+        const auto* dm = arenas_.domains.get_idx(didx);
+        if (dm == nullptr) continue;
+        u8 expected = 0;
+        for (usize s = 0; s < arenas_.traces.high_water(); ++s) {
+          const auto* tr = arenas_.traces.get_idx(*SlotIdx<TraceTag>::from_raw(static_cast<u32>(s)));
+          if (tr == nullptr || tr->scope != TraceScope::Subtree) continue;
+          // A scope domain that has been reaped covers nothing: its slot may belong to another domain.
+          if (arenas_.domains.names(tr->scope_domain) && domain_in_subtree(didx, tr->scope_domain.idx)) {
+            expected = static_cast<u8>(expected | (1u << s));
+          }
+        }
+        if (expected != dm->trace_observers) return qstd::Unexpected{InvariantError::TraceObserversMismatch};
       }
     }
     // Verify LeaseRecord tree, range containment & handle counts. The owner may be gone: a

@@ -61,6 +61,9 @@ enum class SchedQuery : u8 { Time = 0, Class = 1, Feedback = 2 };
 enum class KStatSet : u8 { Arena = 0, Frames = 1, Cpu = 2, Domain = 3 };
 /// `THREAD_INFO` queries (docs/05 §7.1).
 enum class ThreadQuery : u8 { State = 0, Times = 1, Sched = 2, Owner = 3, Exit = 4 };
+/// `TRACE_OPEN` scope, `TRACE_CTL` operation (docs/05 §11.2).
+enum class TraceScope : u8 { Subtree = 0, Global = 1 };
+enum class TraceOp : u8 { Start = 0, Stop = 1, SetMask = 2, Reset = 3, SetWatermark = 4, SetMode = 5 };
 enum class WordWidth : u8 { U32 = 0, U64 = 1 };
 enum class AddrScope : u8 { Private = 0, Shared = 1 };
 enum class StateFlavor : u8 { General = 0, Float = 1 };
@@ -278,6 +281,9 @@ struct StreamQueryReq { HandleId stream; StreamQuery query; constexpr bool opera
 struct TrapQuery { HandleId trap; constexpr bool operator==(const TrapQuery&) const noexcept = default; };
 struct PartRevoke { HandleId lease; Rid rid; constexpr bool operator==(const PartRevoke&) const noexcept = default; };
 struct LeaseAddRange { HandleId parent; HandleId child; PhysAddr base; u64 len; constexpr bool operator==(const LeaseAddRange&) const noexcept = default; };
+struct TraceOpen { HandleId dom; TraceScope scope; u16 mask; constexpr bool operator==(const TraceOpen&) const noexcept = default; };
+struct TraceCtl { HandleId trace; TraceOp op; u64 arg; constexpr bool operator==(const TraceCtl&) const noexcept = default; };
+struct TraceRead { HandleId trace; UserPtr buf; u32 max; constexpr bool operator==(const TraceRead&) const noexcept = default; };
 struct ThreadInfo { HandleId thread; ThreadQuery query; constexpr bool operator==(const ThreadInfo&) const noexcept = default; };
 struct KStats { HandleId dom; KStatSet set; u32 index; qstd::Optional<UserPtr> buf; u32 len; constexpr bool operator==(const KStats&) const noexcept = default; };
 struct LineAck { Batch batch; constexpr bool operator==(const LineAck&) const noexcept = default; };
@@ -298,7 +304,8 @@ using Request = qstd::Variant<
     req::LeaseQueryReq, req::PartMint, req::PartClaim, req::HwMintReq, req::HwOpReq,
     req::DmaAttach, req::DmaDetach, req::TimeNow, req::DebugOp,
     req::ThreadInterrupt, req::DomainRootRegion, req::EndpointMint, req::StreamQueryReq,
-    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo>;
+    req::TrapQuery, req::PartRevoke, req::LineAck, req::LeaseAddRange, req::KStats, req::ThreadInfo,
+    req::TraceOpen, req::TraceCtl, req::TraceRead>;
 
 namespace detail {
 
@@ -1185,6 +1192,32 @@ constexpr qstd::Expected<Request, SyscallError> decode(
       auto child = req_handle(a[1]);
       if (!child) return fail(child.error());
       return Request{req::LeaseAddRange{*parent, *child, PhysAddr{a[2]}, a[3]}};
+    }
+    case syscall::kTraceOpen: {
+      if (auto r = mbz(a, 3); !r) return fail(r.error());
+      auto dom = req_handle(a[0]);
+      if (!dom) return fail(dom.error());
+      if (a[1] > 1) return fail(ValidationError::InvalidFlags);
+      if ((a[2] & ~u64{kTraceClassMask}) != 0) return fail(ValidationError::InvalidFlags);
+      return Request{req::TraceOpen{*dom, a[1] == 0 ? TraceScope::Subtree : TraceScope::Global,
+                                    static_cast<u16>(a[2])}};
+    }
+    case syscall::kTraceCtl: {
+      if (auto r = mbz(a, 3); !r) return fail(r.error());
+      auto t = req_handle(a[0]);
+      if (!t) return fail(t.error());
+      if (a[1] > 5) return fail(ValidationError::InvalidOpcode);
+      return Request{req::TraceCtl{*t, static_cast<TraceOp>(a[1]), a[2]}};
+    }
+    case syscall::kTraceRead: {
+      if (auto r = mbz(a, 3); !r) return fail(r.error());
+      auto t = req_handle(a[0]);
+      if (!t) return fail(t.error());
+      auto buf = req_ptr(a[1]);
+      if (!buf) return fail(buf.error());
+      if ((buf->raw() & 7u) != 0) return fail(ValidationError::InvalidRange);
+      if (a[2] < 1 || a[2] > kTraceMaxRead) return fail(ValidationError::InvalidRange);
+      return Request{req::TraceRead{*t, *buf, static_cast<u32>(a[2])}};
     }
     case syscall::kThreadInfo: {
       if (auto r = mbz(a, 2); !r) return fail(r.error());

@@ -214,6 +214,8 @@ class KernelStateBase {
            eq(a.suspends, b.suspends) && eq(a.faults, b.faults) && eq(a.leases, b.leases) &&
            eq(a.windows, b.windows) && eq(a.lines, b.lines) && eq(a.streams, b.streams) &&
            eq(a.loans, b.loans) && eq(a.traps, b.traps) && eq(a.parts, b.parts) &&
+           eq(a.traces, b.traces) && trace_rings_equal(a, b) &&
+           trace_started_ == o.trace_started_ && trace_global_ == o.trace_global_ &&
            config_ == o.config_ && rq_ == o.rq_ && current_ == o.current_ && root_domain_ == o.root_domain_ &&
            halted_ == o.halted_ && spent_check_ == o.spent_check_ && kick_ == o.kick_ &&
            dying_domains_ == o.dying_domains_ && unreachable_check_ == o.unreachable_check_ &&
@@ -259,6 +261,8 @@ class KernelStateBase {
     part_seq_ = o.part_seq_;
     dy_head_ = o.dy_head_;
     sw_head_ = o.sw_head_;
+    trace_started_ = o.trace_started_;
+    trace_global_ = o.trace_global_;
     draining_loans_ = o.draining_loans_;
     failed_loans_ = o.failed_loans_;
     failed_loan_cursor_ = o.failed_loan_cursor_;
@@ -403,6 +407,132 @@ class KernelStateBase {
     return t ? t->rv_link.next : qstd::nullopt;
   }
 
+  // -------------------------------------------------------------------------
+  // Tracing (docs/05 §11)
+  // -------------------------------------------------------------------------
+  static constexpr u16 trace_class_bit(u16 event) noexcept { return static_cast<u16>(1u << (event >> 8u)); }
+
+  /// Entries in one session's ring (every session's ring is the same size).
+  usize trace_ring_len() const noexcept {
+    const usize n = arenas_.traces.capacity();
+    return n == 0 ? 0 : arenas_.trace_ring.size() / n;
+  }
+  qstd::Span<TraceEntry> trace_ring_of(u32 slot) noexcept {
+    const usize len = trace_ring_len();
+    return qstd::Span<TraceEntry>(arenas_.trace_ring.data() + static_cast<usize>(slot) * len, len);
+  }
+  qstd::Span<const TraceEntry> trace_ring_of(u32 slot) const noexcept {
+    const usize len = trace_ring_len();
+    return qstd::Span<const TraceEntry>(arenas_.trace_ring.data() + static_cast<usize>(slot) * len, len);
+  }
+
+  /// Ring contents take part in state equality, because `TRACE_READ` can see them. Only the live
+  /// part of each session's ring counts: the rest is stale storage.
+  static bool trace_rings_equal(const KernelArenas& a, const KernelArenas& b) noexcept {
+    if (a.trace_ring.size() != b.trace_ring.size() || a.traces.capacity() != b.traces.capacity()) return false;
+    const usize n = a.traces.capacity();
+    if (n == 0) return true;
+    const usize len = a.trace_ring.size() / n;
+    for (usize s = 0; s < n; ++s) {
+      const auto* ra = a.traces.get_idx(*SlotIdx<TraceTag>::from_raw(static_cast<u32>(s)));
+      const auto* rb = b.traces.get_idx(*SlotIdx<TraceTag>::from_raw(static_cast<u32>(s)));
+      if (ra == nullptr || rb == nullptr) continue;  // the arena equality covers a missing session
+      for (u32 k = 0; k < ra->count && k < rb->count; ++k) {
+        const usize ia = s * len + (static_cast<usize>(ra->head) + k) % len;
+        const usize ib = s * len + (static_cast<usize>(rb->head) + k) % len;
+        if (!(a.trace_ring[ia] == b.trace_ring[ib])) return false;
+      }
+    }
+    return true;
+  }
+
+  /// Whether `dom` is `root` or one of its descendants.
+  bool domain_in_subtree(SlotIdx<DomainTag> dom, SlotIdx<DomainTag> root) const noexcept {
+    auto cur = qstd::Optional<SlotIdx<DomainTag>>{dom};
+    for (usize depth = 0; cur && depth <= arenas_.domains.capacity(); ++depth) {
+      if (*cur == root) return true;
+      const auto* d = arenas_.domains.get_idx(*cur);
+      cur = d ? d->parent : qstd::nullopt;
+    }
+    return false;
+  }
+
+  /// Sets or clears session `slot`'s bit on every domain in `root`'s subtree (one pass over the
+  /// `domains` arena).
+  void trace_mark_subtree(u32 slot, SlotIdx<DomainTag> root, bool on) noexcept {
+    const u8 bit = static_cast<u8>(1u << slot);
+    for (usize i = 0; i < arenas_.domains.high_water(); ++i) {
+      const auto idx = *SlotIdx<DomainTag>::from_raw(static_cast<u32>(i));
+      auto* d = arenas_.domains.get_idx_mut(idx);
+      if (d == nullptr || !domain_in_subtree(idx, root)) continue;
+      d->trace_observers = on ? static_cast<u8>(d->trace_observers | bit)
+                              : static_cast<u8>(d->trace_observers & ~bit);
+    }
+  }
+
+  /// Stops session `slot`, clears its observer bits and returns its slot. The ring is only reused.
+  void trace_destroy(SlotIdx<TraceTag> slot) noexcept {
+    const u8 bit = static_cast<u8>(1u << slot.raw());
+    if (const auto* t = arenas_.traces.get_idx(slot)) {
+      if (t->scope == TraceScope::Subtree) trace_mark_subtree(slot.raw(), t->scope_domain.idx, false);
+    }
+    trace_started_ = static_cast<u8>(trace_started_ & ~bit);
+    trace_global_ = static_cast<u8>(trace_global_ & ~bit);
+    trace_readable_pending_ = static_cast<u8>(trace_readable_pending_ & ~bit);
+    trace_overflow_pending_ = static_cast<u8>(trace_overflow_pending_ & ~bit);
+    arenas_.traces.release(slot);
+  }
+
+  /// Records one event for every started session that observes it. The fast path with no session
+  /// recording is one branch. `dom` is the subject's domain (none for kernel-only events: only
+  /// GLOBAL sessions see those). A SUBTREE session sees `arg0..arg2` zeroed for a domain whose
+  /// `policy.debug` is not `Allow`.
+  void trace_emit(u16 event, qstd::Optional<SlotIdx<DomainTag>> dom, u64 subject,
+                  u64 a0 = 0, u64 a1 = 0, u64 a2 = 0) noexcept {
+    if (trace_started_ == 0) return;
+    u8 observers = trace_global_;
+    bool redact = false;
+    if (dom) {
+      if (const auto* d = arenas_.domains.get_idx(*dom)) {
+        observers |= d->trace_observers;
+        redact = d->policy.debug != PolicyRule::Allow;
+      }
+    }
+    observers &= trace_started_;
+    const u16 cbit = trace_class_bit(event);
+    for (u32 slot = 0; slot < 8 && observers != 0; ++slot) {
+      const u8 bit = static_cast<u8>(1u << slot);
+      if ((observers & bit) == 0) continue;
+      observers = static_cast<u8>(observers & ~bit);
+      auto* tr = arenas_.traces.get_idx_mut(*SlotIdx<TraceTag>::from_raw(slot));
+      if (tr == nullptr || (tr->class_mask & cbit) == 0) continue;
+      const bool zero = redact && tr->scope == TraceScope::Subtree;
+      auto ring = trace_ring_of(slot);
+      const u32 cap = static_cast<u32>(ring.size());
+      if (cap == 0) continue;
+      const TraceEntry e{now_.ns, tr->next_seq, event, stats_cpu_.raw, subject,
+                         zero ? 0u : a0, zero ? 0u : a1, zero ? 0u : a2};
+      ++tr->next_seq;  // every offered event takes a number, so a reader sees a gap where it lost some
+      if (tr->count == cap) {
+        ++tr->dropped;
+        if (!tr->overflow_raised) {
+          tr->overflow_raised = true;
+          trace_overflow_pending_ = static_cast<u8>(trace_overflow_pending_ | bit);
+        }
+        if (!tr->overwrite) continue;  // drop-newest: keep the lossless prefix
+        ring[tr->head] = e;            // overwrite-oldest: flight recorder
+        tr->head = (tr->head + 1u) % cap;
+      } else {
+        ring[(tr->head + tr->count) % cap] = e;
+        ++tr->count;
+      }
+      if (tr->count >= tr->watermark && !tr->readable_raised) {
+        tr->readable_raised = true;
+        trace_readable_pending_ = static_cast<u8>(trace_readable_pending_ | bit);
+      }
+    }
+  }
+
   void inc_cap_handle_ref(const Capability& cap) noexcept {
     if (const auto* mc = cap.get_if<MemoryCap>()) {
       if (auto* m = arenas_.memories.named_mut(mc->id)) ++m->handle_refs;
@@ -426,6 +556,8 @@ class KernelStateBase {
       if (auto* s = arenas_.streams.named_mut(stc->id)) ++s->handle_refs;
     } else if (const auto* trc = cap.get_if<TrapCap>()) {
       if (auto* t = arenas_.traps.named_mut(trc->id)) ++t->handle_refs;
+    } else if (const auto* tsc = cap.get_if<TraceCap>()) {
+      if (auto* t = arenas_.traces.named_mut(tsc->id)) ++t->handle_refs;
     }
   }
 
@@ -452,6 +584,8 @@ class KernelStateBase {
       if (auto* s = arenas_.streams.named_mut(stc->id); s && s->handle_refs > 0) --s->handle_refs;
     } else if (const auto* trc = cap.get_if<TrapCap>()) {
       if (auto* t = arenas_.traps.named_mut(trc->id); t && t->handle_refs > 0) --t->handle_refs;
+    } else if (const auto* tsc = cap.get_if<TraceCap>()) {
+      if (auto* t = arenas_.traces.named_mut(tsc->id); t && t->handle_refs > 0) --t->handle_refs;
     }
   }
 
@@ -584,6 +718,17 @@ class KernelStateBase {
     if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
     if (!arenas_.scheds.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
     return ResolvedCap<SchedTag, SchedRights>{c->id, c->rights};
+  }
+
+  qstd::Expected<ResolvedCap<TraceTag, TraceRights>, SyscallError> resolve_trace(
+      SlotIdx<DomainTag> dom_idx, HandleId h, TraceRights req) const noexcept {
+    auto cap = cap_lookup(dom_idx, h);
+    if (!cap) return qstd::Unexpected{cap.error()};
+    const auto* c = cap->get_if<TraceCap>();
+    if (c == nullptr) return qstd::Unexpected{SyscallError{CapError::KindMismatch}};
+    if (!c->rights.contains(req)) return qstd::Unexpected{SyscallError{CapError::InsufficientRights}};
+    if (!arenas_.traces.get(c->id)) return qstd::Unexpected{SyscallError{CapError::Revoked}};
+    return ResolvedCap<TraceTag, TraceRights>{c->id, c->rights};
   }
 
   struct ResolvedEndpoint {
@@ -1470,6 +1615,12 @@ class KernelStateBase {
   bool lease_rights_lost_{false};  // some LeaseRecord::rights_lost is set
   // Per-CPU pending kick (hw.notify sent, not yet answered by an entry on that CPU).
   qstd::Array<bool, kMaxCpus> kick_{};
+  // Tracing (§11.4): sessions recording now, and the GLOBAL sessions. Both are session-slot bitmaps.
+  u8 trace_started_{0};
+  u8 trace_global_{0};
+  // Transient within one entry: sessions whose READABLE / TRACE_OVERFLOW the entry end must announce.
+  u8 trace_readable_pending_{0};
+  u8 trace_overflow_pending_{0};
   u32 dying_domains_{0};
   // Per-syscall policy enforcement (reset and applied by Kernel::handle_syscall).
   qstd::Optional<SlotIdx<DomainTag>> policy_kill_{};

@@ -671,6 +671,28 @@ class KernelIpcBase : protected KernelMemBase {
     }
   }
 
+  /// Announces the READABLE / TRACE_OVERFLOW that `trace_emit` flagged during this entry.
+  /// Returns whether it woke any waiter.
+  template <HwDevice H>
+  bool flush_trace_notifications(H& hw) noexcept {
+    const u8 readable = trace_readable_pending_;
+    const u8 overflow = trace_overflow_pending_;
+    trace_readable_pending_ = 0;
+    trace_overflow_pending_ = 0;
+    if ((readable | overflow) == 0) return false;
+    for (u32 slot = 0; slot < 8; ++slot) {
+      const u8 bit = static_cast<u8>(1u << slot);
+      if (((readable | overflow) & bit) == 0) continue;
+      auto id = arenas_.traces.gen_id(*SlotIdx<TraceTag>::from_raw(slot));
+      if (!id) continue;
+      EventBits bits = EventBits::none();
+      if (readable & bit) bits = bits | EventBits::readable();
+      if (overflow & bit) bits = bits | EventBits::trace_overflow();
+      notify_source_event(hw, WaitSource{WaitSourceTrace{*id}}, bits);
+    }
+    return true;
+  }
+
   template <HwDevice H>
   void notify_source_dead(H& hw, const WaitSource& source) noexcept {
     for (usize i = 0; i < arenas_.regs.high_water(); ++i) {
@@ -1236,6 +1258,16 @@ class KernelIpcBase : protected KernelMemBase {
                         if (!stc->rights.contains(StreamRight::Watch)) st = Status::NoRights;
                         else if (auto sr = arenas_.streams.get(stc->id); !sr) st = Status::Revoked;
                         else src = WaitSource{WaitSourceStream{stc->id}};  // no initial bits (Swift)
+                      } else if (const auto* tsc = cap->get_if<TraceCap>()) {
+                        if (!tsc->rights.contains(TraceRight::Watch)) st = Status::NoRights;
+                        else if (auto ts = arenas_.traces.get(tsc->id); !ts) st = Status::Revoked;
+                        else {
+                          src = WaitSource{WaitSourceTrace{tsc->id}};
+                          // Records already buffered, or lost since the last read, are reported now.
+                          if ((*ts)->count >= (*ts)->watermark) init_bits = init_bits | EventBits::readable();
+                          if ((*ts)->overflow_raised) init_bits = init_bits | EventBits::trace_overflow();
+                          init_bits = init_bits.intersect(wi.mask);
+                        }
                       } else {
                         st = Status::KindMismatch;
                       }

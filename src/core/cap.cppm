@@ -35,12 +35,13 @@ struct LineCap { GenId<LineTag> id; LineRights rights; constexpr bool operator==
 struct StreamCap { GenId<StreamTag> id; StreamRights rights; constexpr bool operator==(const StreamCap&) const noexcept = default; };
 struct TrapCap { GenId<TrapTag> id; TrapRights rights; constexpr bool operator==(const TrapCap&) const noexcept = default; };
 struct PartCap { GenId<PartTag> id; PartRights rights; constexpr bool operator==(const PartCap&) const noexcept = default; };
+struct TraceCap { GenId<TraceTag> id; TraceRights rights; constexpr bool operator==(const TraceCap&) const noexcept = default; };
 
 using Capability = qstd::Variant<
     DomainCap, ThreadCap, SchedCap, SuspendCap, FaultCap,
     MemoryCap, RegionCap, LoanCap, EndpointCap, ReplyCap,
     SignalCap, WaitSetCap, LeaseCap, WindowCap, LineCap,
-    StreamCap, TrapCap, PartCap>;
+    StreamCap, TrapCap, PartCap, TraceCap>;
 
 constexpr Kind cap_kind(const Capability& cap) noexcept {
   return qstd::visit(
@@ -63,6 +64,7 @@ constexpr Kind cap_kind(const Capability& cap) noexcept {
           [](const StreamCap&) noexcept { return Kind::Stream; },
           [](const TrapCap&) noexcept { return Kind::Trap; },
           [](const PartCap&) noexcept { return Kind::Part; },
+          [](const TraceCap&) noexcept { return Kind::Trace; },
       },
       cap);
 }
@@ -98,6 +100,7 @@ constexpr bool cap_can_copy(const Capability& cap) noexcept {
           [](const LineCap& c) noexcept { return c.rights.contains(LineRight::Copy); },
           [](const StreamCap& c) noexcept { return c.rights.contains(StreamRight::Copy); },
           [](const TrapCap& c) noexcept { return c.rights.contains(TrapRight::Copy); },
+          [](const TraceCap& c) noexcept { return c.rights.contains(TraceRight::Copy); },
           // Affine protocol tokens are never copyable (Q.4)
           [](const SuspendCap&) noexcept { return false; },
           [](const FaultCap&) noexcept { return false; },
@@ -145,6 +148,7 @@ constexpr qstd::Optional<Capability> cap_attenuate_bits(const Capability& cap, u
           [mask](const StreamCap& c) noexcept -> Capability { return StreamCap{c.id, StreamRights(static_cast<u16>(c.rights.bits & mask))}; },
           [mask](const TrapCap& c) noexcept -> Capability { return TrapCap{c.id, TrapRights(static_cast<u16>(c.rights.bits & mask))}; },
           [mask](const PartCap& c) noexcept -> Capability { return PartCap{c.id, PartRights(static_cast<u16>(c.rights.bits & mask))}; },
+          [mask](const TraceCap& c) noexcept -> Capability { return TraceCap{c.id, TraceRights(static_cast<u16>(c.rights.bits & mask))}; },
       },
       cap);
 }

@@ -2,7 +2,24 @@
 #pragma once
 // Requires prior module imports: `import quark.std; import quark.abi; import quark.core;`
 
+// Tracing capacity (docs/05 §4). `QUARK_TRACE_SESSIONS` is 0..8 (0 compiles tracing out: TRACE_OPEN
+// returns UNSUPPORTED); `QUARK_TRACE_RING_RECORDS` is the number of 48-byte records per session ring.
+#ifndef QUARK_TRACE_SESSIONS
+#define QUARK_TRACE_SESSIONS 4
+#endif
+#ifndef QUARK_TRACE_RING_RECORDS
+#define QUARK_TRACE_RING_RECORDS 1024
+#endif
+static_assert(QUARK_TRACE_SESSIONS >= 0 && QUARK_TRACE_SESSIONS <= 8,
+              "QUARK_TRACE_SESSIONS is the width of the trace_observers bitmap: 0..8");
+static_assert(QUARK_TRACE_RING_RECORDS >= 1, "QUARK_TRACE_RING_RECORDS must be at least 1");
+
 namespace quark::arch {
+
+inline constexpr qstd::usize kTraceSessions = QUARK_TRACE_SESSIONS;
+inline constexpr qstd::usize kTraceRingRecords = QUARK_TRACE_RING_RECORDS;
+// A zero-length array is not allowed, so storage is at least one session; the arena says how many are used.
+inline constexpr qstd::usize kTraceStore = kTraceSessions != 0 ? kTraceSessions : 1;
 
 // Zero-initialized static .bss backing for bare-metal KernelArenas.
 // All fields default-initialize to zero so CheckNoRuntimeBloat keeps .data minimal.
@@ -58,6 +75,8 @@ struct BareMetalArenaBacking {
       traps{};
   qstd::Array<quark::core::Slot<quark::core::PartRecord, quark::core::PartTag>, MaxHwObjects>
       parts{};
+  qstd::Array<quark::core::Slot<quark::core::TraceRecord, quark::core::TraceTag>, kTraceStore> traces{};
+  qstd::Array<quark::core::TraceEntry, kTraceStore * kTraceRingRecords> trace_ring{};
   qstd::Array<quark::core::FrameView, MaxFrames> frames{};
 
   quark::core::KernelArenas init(quark::abi::Granule g = quark::abi::Granule::K4) noexcept {
@@ -87,6 +106,9 @@ struct BareMetalArenaBacking {
     a.loans = Arena<LoanRecord, LoanTag>::init(loans);
     a.traps = Arena<TrapRecord, TrapTag>::init(traps);
     a.parts = Arena<PartRecord, PartTag>::init(parts);
+    a.traces = Arena<TraceRecord, TraceTag>::init(
+        qstd::Span<Slot<TraceRecord, TraceTag>>(traces.data(), kTraceSessions));
+    a.trace_ring = qstd::Span<TraceEntry>(trace_ring.data(), kTraceSessions * kTraceRingRecords);
     a.frames = FrameTable::init(frames, g);
     return a;
   }

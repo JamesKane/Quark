@@ -2077,6 +2077,11 @@ QTEST(kstats_arena_and_frames_sets) {
     QEXPECT(r->comp.r0 == kKStatArenaSize && r->comp.r1 == kKStatArenaCount);
     QREQUIRE(hw.read_user(root_dom, scratch_ptr, Span<u8>(buf.data(), 32)).has_value());
     const u32 capacity = read_u32_le(buf, 0x00);
+    if (idx == 24u) {  // debug_states (docs/05 §5) does not exist: an all-zero record
+      QEXPECT(capacity == 0u && read_u64_le(buf, 0x18) == 0u);
+      continue;
+    }
+    if (idx == 25u) QEXPECT(capacity == 4u);  // traces
     const u32 live = read_u32_le(buf, 0x04);
     const u32 unnamed = read_u32_le(buf, 0x08);
     const u32 retired = read_u32_le(buf, 0x0C);

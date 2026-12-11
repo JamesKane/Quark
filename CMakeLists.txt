@@ -98,6 +98,7 @@ if(QUARK_HOST_BUILD)
   quark_add_host_test(quark_vertical_slice_tests tests/vertical_slice_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_ipc_tests tests/ipc_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_lifecycle_fault_tests tests/lifecycle_fault_tests.cpp quark_sim quark_core quark_abi quark_std)
+  quark_add_host_test(quark_trace_tests tests/trace_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_hw_caps_tests tests/hw_caps_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_swift_parity_tests tests/swift_parity_tests.cpp quark_sim quark_core quark_abi quark_std)
   quark_add_host_test(quark_kernel_wx_tests tests/kernel_wx_tests.cpp quark_std)
@@ -157,6 +158,17 @@ set(QUARK_CAPACITY_PROFILE "bench-1" CACHE STRING "Kernel arena capacity profile
 set_property(CACHE QUARK_CAPACITY_PROFILE PROPERTY STRINGS bench-1 m0)
 if(NOT QUARK_CAPACITY_PROFILE MATCHES "^(bench-1|m0)$")
   message(FATAL_ERROR "QUARK_CAPACITY_PROFILE must be bench-1 or m0 (got '${QUARK_CAPACITY_PROFILE}')")
+endif()
+
+# Tracing capacity (docs/05 §4): sessions (0..8; 0 compiles tracing out, so TRACE_OPEN returns
+# UNSUPPORTED) and 48-byte records per session ring. The rings are static .bss.
+set(QUARK_TRACE_SESSIONS "4" CACHE STRING "Trace session slots, 0..8 (0 = tracing unsupported)")
+set(QUARK_TRACE_RING_RECORDS "1024" CACHE STRING "Records per trace session ring")
+if(NOT QUARK_TRACE_SESSIONS MATCHES "^[0-8]$")
+  message(FATAL_ERROR "QUARK_TRACE_SESSIONS must be 0..8 (got '${QUARK_TRACE_SESSIONS}')")
+endif()
+if(NOT QUARK_TRACE_RING_RECORDS MATCHES "^[1-9][0-9]*$")
+  message(FATAL_ERROR "QUARK_TRACE_RING_RECORDS must be a positive integer (got '${QUARK_TRACE_RING_RECORDS}')")
 endif()
 
 # User program embedded in the image:
@@ -293,6 +305,8 @@ endif()
 target_compile_definitions(kernel.elf PRIVATE
   QUARK_GIT_COMMIT="${QUARK_GIT_COMMIT}"
   QUARK_OPT_PROFILE="${QUARK_OPT_PROFILE}"
+  QUARK_TRACE_SESSIONS=${QUARK_TRACE_SESSIONS}
+  QUARK_TRACE_RING_RECORDS=${QUARK_TRACE_RING_RECORDS}
   $<$<STREQUAL:${QUARK_CAPACITY_PROFILE},m0>:QUARK_CAPACITY_M0=1>
   $<$<BOOL:${QUARK_INIT_ELF}>:QUARK_INIT_ELF_EMBEDDED=1>
   $<$<BOOL:${QUARK_USER_BLOB}>:QUARK_CUSTOM_USER_BLOB=1>)

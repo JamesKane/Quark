@@ -201,6 +201,7 @@ struct DomainRecord {
   bool dy_on{false};             // on the dying list (Swift `dy` membership)
   OwnerLink<DomainTag> dy_link{};
   DomainStats stats{};           // observability only
+  u8 trace_observers{0};         // session slots whose SUBTREE scope covers this domain (§11.4)
 
   constexpr bool operator==(const DomainRecord&) const noexcept = default;
 };
@@ -654,9 +655,13 @@ struct WaitSourceStream {
   GenId<StreamTag> id;
   constexpr bool operator==(const WaitSourceStream&) const noexcept = default;
 };
+struct WaitSourceTrace {
+  GenId<TraceTag> id;
+  constexpr bool operator==(const WaitSourceTrace&) const noexcept = default;
+};
 using WaitSource = qstd::Variant<
     WaitSourceSignal, WaitSourceEndpoint, WaitSourceDomain,
-    WaitSourceLease, WaitSourceLine, WaitSourceStream>;
+    WaitSourceLease, WaitSourceLine, WaitSourceStream, WaitSourceTrace>;
 
 constexpr Kind wait_source_kind(const WaitSource& s) noexcept {
   if (s.holds<WaitSourceSignal>()) return Kind::Signal;
@@ -664,6 +669,7 @@ constexpr Kind wait_source_kind(const WaitSource& s) noexcept {
   if (s.holds<WaitSourceDomain>()) return Kind::Domain;
   if (s.holds<WaitSourceLease>()) return Kind::Lease;
   if (s.holds<WaitSourceLine>()) return Kind::Line;
+  if (s.holds<WaitSourceTrace>()) return Kind::Trace;
   return Kind::Stream;
 }
 
@@ -1184,6 +1190,8 @@ enum class InvariantError : u8 {
   BudgetViolation = 26,
   LiveAboveHighWater = 27,
   DanglingBlockReason = 28,
+  TraceObserversMismatch = 29,
+  TraceMalformed = 30,
 };
 
 constexpr const char* invariant_error_name(InvariantError e) noexcept {
@@ -1216,6 +1224,8 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
     case InvariantError::BudgetViolation: return "BudgetViolation";
     case InvariantError::LiveAboveHighWater: return "LiveAboveHighWater";
     case InvariantError::DanglingBlockReason: return "DanglingBlockReason";
+    case InvariantError::TraceObserversMismatch: return "TraceObserversMismatch";
+    case InvariantError::TraceMalformed: return "TraceMalformed";
   }
   return "Unknown";
 }
@@ -1223,6 +1233,40 @@ constexpr const char* invariant_error_name(InvariantError e) noexcept {
 // ---------------------------------------------------------------------------
 // KernelArenas (move-only bundle of boot-sized arenas)
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Tracing (docs/05 §11): one ring entry (the wire `quark_trace_record_t`) and one session.
+// ---------------------------------------------------------------------------
+struct TraceEntry {
+  u64 timestamp_ns{0};
+  u32 seq{0};
+  u16 event{0};
+  u16 cpu{0};
+  u64 subject{0};
+  u64 arg0{0};
+  u64 arg1{0};
+  u64 arg2{0};
+  constexpr bool operator==(const TraceEntry&) const noexcept = default;
+};
+static_assert(sizeof(TraceEntry) == kTraceRecordSize);
+
+/// A trace session. Its ring is the `slot`-th slice of `KernelArenas::trace_ring`.
+struct TraceRecord {
+  TraceScope scope{TraceScope::Subtree};
+  GenId<DomainTag> scope_domain;     // SUBTREE root; the root domain for GLOBAL
+  u16 class_mask{0};
+  bool started{false};
+  bool overwrite{false};             // flight-recorder mode (§11.2 SET_MODE 1)
+  u32 watermark{1};                  // buffered records at which READABLE is raised
+  u32 head{0};                       // ring index of the oldest record
+  u32 count{0};                      // buffered records
+  u32 next_seq{0};                   // sequence number of the next event offered
+  u64 dropped{0};                    // records lost since the last read
+  bool overflow_raised{false};       // TRACE_OVERFLOW already raised since the last read
+  bool readable_raised{false};       // READABLE already raised since the count last fell below
+  u32 handle_refs{0};
+  constexpr bool operator==(const TraceRecord&) const noexcept = default;
+};
+
 struct KernelArenas {
   Arena<DomainRecord, DomainTag> domains{};
   Arena<ThreadRecord, ThreadTag> threads{};
@@ -1248,6 +1292,9 @@ struct KernelArenas {
   Arena<LoanRecord, LoanTag> loans{};
   Arena<TrapRecord, TrapTag> traps{};
   Arena<PartRecord, PartTag> parts{};
+  Arena<TraceRecord, TraceTag> traces{};
+  // Backing for every session's ring: `traces.capacity()` slices of `size() / capacity()` entries.
+  qstd::Span<TraceEntry> trace_ring{};
   FrameTable frames{};
 
   KernelArenas() noexcept = default;

@@ -100,6 +100,9 @@ inline constexpr u32 kPartRevoke = 0x3F;
 inline constexpr u32 kLineAck = 0x40;
 inline constexpr u32 kLeaseAddRange = 0x41;
 inline constexpr u32 kKstats = 0x46;
+inline constexpr u32 kTraceOpen = 0x47;
+inline constexpr u32 kTraceCtl = 0x48;
+inline constexpr u32 kTraceRead = 0x49;
 inline constexpr u32 kThreadInfo = 0x4A;
 }  // namespace syscall
 
@@ -128,10 +131,30 @@ constexpr void write_u16_le(qstd::Span<u8> buf, usize off, u16 v) noexcept {
 // KSTATS (docs/05 §9) struct sizes and arena count. Arena ids follow `KernelArenas` order.
 inline constexpr usize kKStatArenaSize = 32;
 inline constexpr usize kKStatFramesSize = 48;
+// Tracing (docs/05 §11): record size and limits. Event numbers are `(class << 8) | n`.
+inline constexpr usize kTraceRecordSize = 48;
+inline constexpr u32 kTraceMaxRead = 64;
+inline constexpr u16 kTraceClassMask = 0x03FF;  // ten classes, bits 0..9
+
+/// Trace event numbers, `(class << 8) | n` (docs/05 §11.4). Pinned by `enum TRACE_EVENT` in the manifest.
+namespace trace_event {
+inline constexpr u16 kSyscallEnter = 0x0000, kSyscallExit = 0x0001;
+inline constexpr u16 kSchedSwitch = 0x0100, kSchedWake = 0x0101, kSchedThrottle = 0x0102,
+                     kSchedDeadlineMiss = 0x0103;
+inline constexpr u16 kFaultRaise = 0x0200, kFaultResolve = 0x0201, kFaultEscalate = 0x0202;
+inline constexpr u16 kIpcCall = 0x0300, kIpcRecv = 0x0301, kIpcReply = 0x0302, kIpcAbandon = 0x0303;
+inline constexpr u16 kIrqLine = 0x0400, kIrqTimer = 0x0401, kIrqIpi = 0x0402;
+inline constexpr u16 kDomainCreate = 0x0500, kDomainKill = 0x0501, kDomainDead = 0x0502;
+inline constexpr u16 kMemoryMap = 0x0600, kMemoryUnmap = 0x0601, kMemoryCowBreak = 0x0602,
+                     kMemoryPoke = 0x0603;
+inline constexpr u16 kLeasePhase = 0x0700, kLeaseQuarantine = 0x0701, kLeaseFlushFailed = 0x0702;
+inline constexpr u16 kAllocFail = 0x0800;
+inline constexpr u16 kMarkMark = 0x0900;
+}  // namespace trace_event
 inline constexpr usize kKStatDomainSize = 48;
 inline constexpr usize kKStatCpuSize = 112;
 inline constexpr usize kKStatMax = 112;
-inline constexpr u32 kKStatArenaCount = 24;
+inline constexpr u32 kKStatArenaCount = 26;
 
 constexpr void write_u32_le(qstd::Span<u8> buf, usize off, u32 v) noexcept {
   buf[off] = static_cast<u8>(v & 0xFFu);

@@ -807,6 +807,13 @@ class KernelLifecycleBase : protected KernelHwBase {
       if (auto tr = arenas_.traps.get(trc->id); tr && (*tr)->handle_refs == 0) {
         destroy_trap(trc->id.idx);
       }
+    } else if (const auto* tsc = cap.get_if<TraceCap>()) {
+      // The last handle stops the session and frees its slot, in this entry: its observer bits are
+      // clear before the slot can be opened again, so it is never visible as draining.
+      if (auto ts = arenas_.traces.get(tsc->id); ts && (*ts)->handle_refs == 0) {
+        notify_source_dead(hw, WaitSource{WaitSourceTrace{tsc->id}});
+        trace_destroy(tsc->id.idx);
+      }
     }
   }
 
@@ -1160,6 +1167,7 @@ class KernelLifecycleBase : protected KernelHwBase {
                   .live_caps = 0,
                   .live_threads = 0,
                   .phase = DomainPhase::Alive,
+                  .trace_observers = parent->trace_observers,  // a session over the parent covers the child
               });
               if (!child_id) {
                 refund_frames(dom.idx, r.frames.raw);
@@ -1784,6 +1792,126 @@ class KernelLifecycleBase : protected KernelHwBase {
               apply_fault_disposition(hw, fres->id, r.disposition);
             },
 
+            // TRACE_OPEN / TRACE_CTL / TRACE_READ (docs/05 §11.2).
+            [&](const req::TraceOpen& r) noexcept {
+              if (arenas_.traces.capacity() == 0) { err(ValidationError::Unsupported); return; }
+              auto dres = resolve_domain(dom.idx, r.dom, DomainRights(DomainRight::Debug));
+              if (!dres) { err(dres.error()); return; }
+              if (r.scope == TraceScope::Global && !(dres->id == root_domain_)) {
+                err(CapError::InsufficientRights); return;
+              }
+              auto sid = arenas_.traces.alloc(TraceRecord{
+                  .scope = r.scope, .scope_domain = dres->id, .class_mask = r.mask});
+              if (!sid || sid->idx.raw() >= 8) {
+                if (sid) arenas_.traces.release(sid->idx);
+                err(StateError::Busy); return;
+              }
+              auto h = cap_insert(dom.idx, TraceCap{*sid, TraceRights::all()});
+              if (!h) {
+                arenas_.traces.release(sid->idx);
+                err(h.error()); return;
+              }
+              if (r.scope == TraceScope::Subtree) {
+                trace_mark_subtree(sid->idx.raw(), dres->id.idx, true);
+              } else {
+                trace_global_ = static_cast<u8>(trace_global_ | (1u << sid->idx.raw()));
+              }
+              ok(h->raw());
+            },
+
+            [&](const req::TraceCtl& r) noexcept {
+              auto tres = resolve_trace(dom.idx, r.trace, TraceRights(TraceRight::Control));
+              if (!tres) { err(tres.error()); return; }
+              auto* t = arenas_.traces.get_idx_mut(tres->id.idx);
+              if (t == nullptr) { err(CapError::Revoked); return; }
+              const u32 slot = tres->id.idx.raw();
+              const u8 bit = static_cast<u8>(1u << slot);
+              const u64 ring = trace_ring_len();
+              switch (r.op) {
+                case TraceOp::Start:
+                case TraceOp::Stop:
+                case TraceOp::Reset:
+                  if (r.arg != 0) { err(ValidationError::InvalidFlags); return; }
+                  break;
+                case TraceOp::SetMask:
+                  if ((r.arg & ~u64{kTraceClassMask}) != 0) { err(ValidationError::InvalidFlags); return; }
+                  break;
+                case TraceOp::SetWatermark:
+                  if (r.arg < 1 || r.arg > ring) { err(ValidationError::InvalidRange); return; }
+                  break;
+                case TraceOp::SetMode:
+                  if (r.arg > 1) { err(ValidationError::InvalidFlags); return; }
+                  break;
+              }
+              switch (r.op) {
+                case TraceOp::Start:
+                  t->started = true;
+                  trace_started_ = static_cast<u8>(trace_started_ | bit);
+                  break;
+                case TraceOp::Stop:
+                  t->started = false;
+                  trace_started_ = static_cast<u8>(trace_started_ & ~bit);
+                  break;
+                case TraceOp::SetMask: t->class_mask = static_cast<u16>(r.arg); break;
+                case TraceOp::Reset:
+                  t->head = 0; t->count = 0; t->dropped = 0;
+                  t->overflow_raised = false; t->readable_raised = false;
+                  break;
+                case TraceOp::SetWatermark:
+                  t->watermark = static_cast<u32>(r.arg);
+                  if (t->count >= t->watermark && !t->readable_raised) {
+                    t->readable_raised = true;
+                    trace_readable_pending_ = static_cast<u8>(trace_readable_pending_ | bit);
+                  }
+                  break;
+                case TraceOp::SetMode: t->overwrite = r.arg == 1; break;
+              }
+              ok();
+            },
+
+            [&](const req::TraceRead& r) noexcept {
+              auto tres = resolve_trace(dom.idx, r.trace, TraceRights(TraceRight::Read));
+              if (!tres) { err(tres.error()); return; }
+              auto* t = arenas_.traces.get_idx_mut(tres->id.idx);
+              if (t == nullptr) { err(CapError::Revoked); return; }
+              auto ring = trace_ring_of(tres->id.idx.raw());
+              const u32 cap = static_cast<u32>(ring.size());
+              constexpr u32 kChunk = 8;
+              u32 copied = 0;
+              const u32 want = r.max < t->count ? r.max : t->count;
+              while (copied < want) {
+                const u32 n = (want - copied) < kChunk ? (want - copied) : kChunk;
+                qstd::Array<u8, kChunk * kTraceRecordSize> buf{};
+                for (u32 k = 0; k < n; ++k) {
+                  const TraceEntry& e = ring[(t->head + k) % cap];
+                  qstd::Span<u8> o(buf.data() + k * kTraceRecordSize, kTraceRecordSize);
+                  write_u64_le(o, 0x00, e.timestamp_ns);
+                  write_u32_le(o, 0x08, e.seq);
+                  o[0x0C] = static_cast<u8>(e.event & 0xFFu);
+                  o[0x0D] = static_cast<u8>(e.event >> 8u);
+                  o[0x0E] = static_cast<u8>(e.cpu & 0xFFu);
+                  o[0x0F] = static_cast<u8>(e.cpu >> 8u);
+                  write_u64_le(o, 0x10, e.subject);
+                  write_u64_le(o, 0x18, e.arg0);
+                  write_u64_le(o, 0x20, e.arg1);
+                  write_u64_le(o, 0x28, e.arg2);
+                }
+                auto dst = r.buf.checked_add(static_cast<u64>(copied) * kTraceRecordSize);
+                if (!dst || !hw.write_user(dom.idx, *dst, qstd::Span<const u8>(buf.data(), n * kTraceRecordSize))) {
+                  if (copied == 0) { err(ValidationError::InvalidRange); return; }
+                  break;  // a short read: what was copied is consumed, the rest stays buffered
+                }
+                t->head = (t->head + n) % cap;
+                t->count -= n;
+                copied += n;
+              }
+              const u64 dropped = t->dropped;
+              t->dropped = 0;
+              t->overflow_raised = false;
+              if (t->count < t->watermark) t->readable_raised = false;
+              ok(copied, dropped, t->next_seq);
+            },
+
             // THREAD_INFO (docs/05 §7.1): read-only queries on one thread. `Exit` needs the death
             // records of §12, which do not exist yet, so it is UNSUPPORTED.
             [&](const req::ThreadInfo& r) noexcept {
@@ -1900,7 +2028,9 @@ class KernelLifecycleBase : protected KernelHwBase {
                   case 20: fill(arenas_.streams); break;
                   case 21: fill(arenas_.loans); break;
                   case 22: fill(arenas_.traps); break;
-                  default: fill(arenas_.parts); break;
+                  case 23: fill(arenas_.parts); break;
+                  case 24: break;  // debug_states (§5): not present, reported as all zero
+                  default: fill(arenas_.traces); break;
                 }
               } else if (r.set == KStatSet::Domain) {
                 count = 1;

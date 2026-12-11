@@ -15,7 +15,7 @@
 #endif
 
 #define QUARK_ABI_VERSION 1u
-#define QUARK_ABI_SHA256 "ced19f626ea30655ce17c52839b22b42a64ae3d6cd20fdd080a1839e6fbc0e68"
+#define QUARK_ABI_SHA256 "6fc2d20831aea54fe0311307803b0676602bf299528467a2da1a35d284cab6fc"
 #define QUARK_BOOT_MAGIC UINT64_C(0x515541524B424F4F)
 #define QUARK_HANDLE_SELF (UINT64_C(1) << 32)
 #define QUARK_MAX_BATCH 64u
@@ -66,6 +66,7 @@
 #define QUARK_KIND_STREAM 0x0Fu
 #define QUARK_KIND_TRAP 0x10u
 #define QUARK_KIND_PART 0x11u
+#define QUARK_KIND_TRACE 0x12u
 
 /* Per-kind rights masks */
 #define QUARK_RIGHT_DOMAIN_COPY (1u << 0)
@@ -148,6 +149,40 @@
 #define QUARK_RIGHT_TRAP_WRITE (1u << 2)
 #define QUARK_RIGHT_PART_TRANSFER (1u << 0)
 #define QUARK_RIGHT_PART_CLAIM (1u << 1)
+#define QUARK_RIGHT_TRACE_COPY (1u << 0)
+#define QUARK_RIGHT_TRACE_READ (1u << 1)
+#define QUARK_RIGHT_TRACE_CONTROL (1u << 2)
+#define QUARK_RIGHT_TRACE_WATCH (1u << 3)
+
+/* Pinned enumeration TRACE_EVENT */
+#define QUARK_TRACE_EVENT_SYSCALL_ENTER 0x0000u
+#define QUARK_TRACE_EVENT_SYSCALL_EXIT 0x0001u
+#define QUARK_TRACE_EVENT_SCHED_SWITCH 0x0100u
+#define QUARK_TRACE_EVENT_SCHED_WAKE 0x0101u
+#define QUARK_TRACE_EVENT_SCHED_THROTTLE 0x0102u
+#define QUARK_TRACE_EVENT_SCHED_DEADLINE_MISS 0x0103u
+#define QUARK_TRACE_EVENT_FAULT_RAISE 0x0200u
+#define QUARK_TRACE_EVENT_FAULT_RESOLVE 0x0201u
+#define QUARK_TRACE_EVENT_FAULT_ESCALATE 0x0202u
+#define QUARK_TRACE_EVENT_IPC_CALL 0x0300u
+#define QUARK_TRACE_EVENT_IPC_RECV 0x0301u
+#define QUARK_TRACE_EVENT_IPC_REPLY 0x0302u
+#define QUARK_TRACE_EVENT_IPC_ABANDON 0x0303u
+#define QUARK_TRACE_EVENT_IRQ_LINE 0x0400u
+#define QUARK_TRACE_EVENT_IRQ_TIMER 0x0401u
+#define QUARK_TRACE_EVENT_IRQ_IPI 0x0402u
+#define QUARK_TRACE_EVENT_DOMAIN_CREATE 0x0500u
+#define QUARK_TRACE_EVENT_DOMAIN_KILL 0x0501u
+#define QUARK_TRACE_EVENT_DOMAIN_DEAD 0x0502u
+#define QUARK_TRACE_EVENT_MEMORY_MAP 0x0600u
+#define QUARK_TRACE_EVENT_MEMORY_UNMAP 0x0601u
+#define QUARK_TRACE_EVENT_MEMORY_COW_BREAK 0x0602u
+#define QUARK_TRACE_EVENT_MEMORY_POKE 0x0603u
+#define QUARK_TRACE_EVENT_LEASE_PHASE 0x0700u
+#define QUARK_TRACE_EVENT_LEASE_QUARANTINE 0x0701u
+#define QUARK_TRACE_EVENT_LEASE_FLUSH_FAILED 0x0702u
+#define QUARK_TRACE_EVENT_ALLOC_FAIL 0x0800u
+#define QUARK_TRACE_EVENT_MARK_MARK 0x0900u
 
 /* Page protection (2-bit discriminant; W^X by construction) */
 #define QUARK_PROT_NONE       0u
@@ -196,6 +231,17 @@ typedef struct {
   uint16_t wire_hi;
   uint32_t reserved;
 } quark_lease_spec_t;
+
+typedef struct {
+  uint64_t timestamp_ns;
+  uint32_t seq;
+  uint16_t event;
+  uint16_t cpu;
+  uint64_t subject;
+  uint64_t arg0;
+  uint64_t arg1;
+  uint64_t arg2;
+} quark_trace_record_t;
 
 typedef struct {
   uint8_t exec_mint;
@@ -292,6 +338,16 @@ QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, ports) == 0x50, "quark_lease_sp
 QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, wire_lo) == 0x58, "quark_lease_spec_t.wire_lo offset");
 QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, wire_hi) == 0x5A, "quark_lease_spec_t.wire_hi offset");
 QUARK_STATIC_ASSERT(offsetof(quark_lease_spec_t, reserved) == 0x5C, "quark_lease_spec_t.reserved offset");
+QUARK_STATIC_ASSERT(sizeof(quark_trace_record_t) == 48, "quark_trace_record_t size");
+QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_trace_record_t) == 8, "quark_trace_record_t align");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, timestamp_ns) == 0x0, "quark_trace_record_t.timestamp_ns offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, seq) == 0x8, "quark_trace_record_t.seq offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, event) == 0xC, "quark_trace_record_t.event offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, cpu) == 0xE, "quark_trace_record_t.cpu offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, subject) == 0x10, "quark_trace_record_t.subject offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, arg0) == 0x18, "quark_trace_record_t.arg0 offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, arg1) == 0x20, "quark_trace_record_t.arg1 offset");
+QUARK_STATIC_ASSERT(offsetof(quark_trace_record_t, arg2) == 0x28, "quark_trace_record_t.arg2 offset");
 QUARK_STATIC_ASSERT(sizeof(quark_domain_policy_t) == 8, "quark_domain_policy_t size");
 QUARK_STATIC_ASSERT(QUARK_ALIGNOF(quark_domain_policy_t) == 1, "quark_domain_policy_t align");
 QUARK_STATIC_ASSERT(offsetof(quark_domain_policy_t, exec_mint) == 0x0, "quark_domain_policy_t.exec_mint offset");

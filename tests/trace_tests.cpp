@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: BSD-2-Clause
+// Host tests for kernel event tracing (docs/05 §11): the TRACE capability kind, TRACE_OPEN /
+// TRACE_CTL / TRACE_READ, the per-session rings, scoping and redaction, wait-set events, and the
+// events each kernel subsystem emits.
+#include "qtest.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+
+import quark.std;
+import quark.abi;
+import quark.core;
+import quark.sim;
+
+using namespace qstd;
+using namespace quark::abi;
+using namespace quark::core;
+using namespace quark::sim;
+
+namespace {
+
+constexpr u64 kScratchVa = 0x0002'0000'0000ull;
+constexpr u64 kMsgVa2 = 0x0002'0000'1000ull;
+constexpr u16 kAllClasses = kTraceClassMask;
+constexpr u16 kMarkClass = 1u << 9;
+
+struct SyscallResult {
+  Exit exit;
+  Completion comp;
+};
+
+struct Rec {
+  u64 ts{0};
+  u32 seq{0};
+  u16 event{0};
+  u16 cpu{0};
+  u64 subject{0};
+  u64 a0{0}, a1{0}, a2{0};
+};
+
+struct ReadResult {
+  Status status{Status::Ok};
+  u64 n{0};
+  u64 dropped{0};
+  u64 next_seq{0};
+  std::vector<Rec> recs;
+};
+
+// One kernel with a scratch page pair mapped into the root domain.
+struct Fx {
+  HostKernelBacking backing{};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  BootHandles h{};  // before `k`: boot_kernel fills it while `k` is being constructed
+  Kernel k;
+  SlotIdx<DomainTag> root_dom = SlotIdx<DomainTag>::from_raw(0).value();
+  u64 self = HandleId::self_handle().raw();
+
+  static Kernel boot_kernel(Fx& f) {
+    auto booted = sim_boot(f.hw, f.cfg, f.backing.make_arenas(f.cfg.granule));
+    f.h = booted->handles;
+    return move(booted->kernel);
+  }
+  Fx() : k(boot_kernel(*this)) {
+    (void)hw.map(root_dom, Va{kScratchVa}, PhysFrame{PhysAddr{0xF000'0000ull}}, PageProt::ReadWrite,
+                 CoherenceClass::Cached);
+    (void)hw.map(root_dom, Va{kMsgVa2}, PhysFrame{PhysAddr{0xF000'1000ull}}, PageProt::ReadWrite,
+                 CoherenceClass::Cached);
+  }
+
+  Optional<SyscallResult> sys(u32 num, Array<u64, 6> args = {0, 0, 0, 0, 0, 0}, CpuId cpu = CpuId::boot()) {
+    auto cur = k.current_thread(cpu);
+    if (!cur.has_value()) return nullopt;
+    const GenId<ThreadTag> caller = *cur;
+    Exit ex = sim_entry(k, hw, cpu, EntrySyscall{num, args});
+    auto comp = k.last_completion(caller);
+    if (!comp.has_value()) return nullopt;
+    if (auto inv = k.check_invariants(); !inv.has_value()) {
+      std::fprintf(stderr, "  syscall 0x%x: invariant failed: %s\n", num, invariant_error_name(inv.error()));
+      return nullopt;
+    }
+    return SyscallResult{ex, *comp};
+  }
+  Status st(u32 num, Array<u64, 6> args) {
+    auto r = sys(num, args);
+    return r.has_value() ? r->comp.status : Status::Invalid;
+  }
+
+  u64 object_id(u64 handle) {
+    auto r = sys(syscall::kCapInfo, {handle, 0, 0, 0, 0, 0});
+    return (r.has_value() && r->comp.status == Status::Ok) ? r->comp.r2 : ~u64{0};
+  }
+
+  void mark(u64 a, u64 b = 0) { (void)sys(syscall::kDebugOp, {0u, a, b, 0, 0, 0}); }
+
+  u64 open(u64 dom, u64 scope, u64 mask) {
+    auto r = sys(syscall::kTraceOpen, {dom, scope, mask, 0, 0, 0});
+    return (r.has_value() && r->comp.status == Status::Ok) ? r->comp.r0 : 0;
+  }
+  Status ctl(u64 t, TraceOp op, u64 arg = 0) {
+    return st(syscall::kTraceCtl, {t, static_cast<u64>(op), arg, 0, 0, 0});
+  }
+
+  ReadResult read(u64 t, u64 max) {
+    ReadResult out{};
+    auto r = sys(syscall::kTraceRead, {t, kScratchVa, max, 0, 0, 0});
+    if (!r.has_value()) { out.status = Status::Invalid; return out; }
+    out.status = r->comp.status;
+    if (r->comp.status != Status::Ok) return out;
+    out.n = r->comp.r0; out.dropped = r->comp.r1; out.next_seq = r->comp.r2;
+    Array<u8, 64 * kTraceRecordSize> raw{};
+    (void)hw.read_user(root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(raw.data(), out.n * kTraceRecordSize));
+    for (u64 i = 0; i < out.n; ++i) {
+      const Span<u8> b(raw.data() + i * kTraceRecordSize, kTraceRecordSize);
+      out.recs.push_back(Rec{read_u64_le(b, 0x00), read_u32_le(b, 0x08),
+                             static_cast<u16>(b[0x0C] | (b[0x0D] << 8)), static_cast<u16>(b[0x0E] | (b[0x0F] << 8)),
+                             read_u64_le(b, 0x10), read_u64_le(b, 0x18), read_u64_le(b, 0x20), read_u64_le(b, 0x28)});
+    }
+    return out;
+  }
+
+  Optional<u64> make_sched(u8 prio) {
+    auto sc = sys(syscall::kSchedCreate, {h.root_sched.raw(), 0u, 0u, 0x2u, 0, 0});
+    if (!sc.has_value() || sc->comp.status != Status::Ok) return nullopt;
+    auto cfgr = sys(syscall::kSchedConfigure, {sc->comp.r0, 0u, prio, 0, 0, 0});
+    if (!cfgr.has_value() || cfgr->comp.status != Status::Ok) return nullopt;
+    return sc->comp.r0;
+  }
+
+  // A child domain, optionally with a policy image. Returns its handle.
+  u64 make_child(Optional<DomainPolicyWire> pol = nullopt) {
+    u64 pp = 0;
+    if (pol) {
+      (void)hw.write_user(root_dom, UserPtr::from_raw(kMsgVa2).value(), pol->to_bytes());
+      pp = kMsgVa2;
+    }
+    auto dc = sys(syscall::kDomainCreate, {4u, 12u, pp, 0, 0, 0});
+    return (dc.has_value() && dc->comp.status == Status::Ok) ? dc->comp.r0 : 0;
+  }
+
+  // Starts a high-priority thread in `child`: it becomes the current thread. Returns its object id.
+  u64 run_thread_in(u64 child) {
+    auto sc = make_sched(70u);
+    if (!sc) return 0;
+    const u64 pc = cfg.user.base.raw + 0x20000u, sp = cfg.user.base.raw + 0x30000u;
+    auto ct = sys(syscall::kThreadCreate, {child, pc, sp, 0x1111u, 0, 0});
+    if (!ct.has_value() || ct->comp.status != Status::Ok) return 0;
+    const u64 oid = object_id(ct->comp.r0);
+    if (st(syscall::kThreadStart, {ct->comp.r0, *sc, 0u, 0, 0, 0}) != Status::Ok) return 0;
+    return oid;
+  }
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// The basic cycle: open, start, record, read, consume
+// ---------------------------------------------------------------------------
+QTEST(open_start_read_marks_and_consume) {
+  Fx f;
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  // A new session starts stopped: nothing is recorded.
+  f.mark(1);
+  QEXPECT(f.read(t, 8).n == 0u);
+  QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+  f.mark(0x11, 0x22);
+  f.mark(0x33, 0x44);
+  auto r = f.read(t, 8);
+  QREQUIRE(r.status == Status::Ok && r.n == 2u);
+  QEXPECT(r.recs[0].event == trace_event::kMarkMark && r.recs[1].event == trace_event::kMarkMark);
+  QEXPECT(r.recs[0].a0 == 0x11u && r.recs[0].a1 == 0x22u && r.recs[0].a2 == 0u);
+  QEXPECT(r.recs[1].a0 == 0x33u && r.recs[1].a1 == 0x44u);
+  QEXPECT(r.recs[0].seq == 0u && r.recs[1].seq == 1u && r.next_seq == 2u);
+  QEXPECT(r.recs[0].subject == f.object_id(f.h.init_thread.raw()));
+  QEXPECT(r.recs[0].cpu == 0u && r.dropped == 0u);
+  QEXPECT(r.recs[1].ts >= r.recs[0].ts);
+  // Reading consumed them.
+  QEXPECT(f.read(t, 8).n == 0u);
+  // Stop, then nothing more is recorded; RESET discards what is buffered.
+  f.mark(5);
+  QREQUIRE(f.ctl(t, TraceOp::Stop) == Status::Ok);
+  f.mark(6);
+  auto s = f.read(t, 8);
+  QEXPECT(s.n == 1u && s.recs[0].a0 == 5u);
+  QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+  f.mark(7);
+  QREQUIRE(f.ctl(t, TraceOp::Reset) == Status::Ok);
+  QEXPECT(f.read(t, 8).n == 0u);
+  // The class mask selects: a session for another class records no marks.
+  QREQUIRE(f.ctl(t, TraceOp::SetMask, 1u << 0) == Status::Ok);
+  f.mark(8);
+  QEXPECT(f.read(t, 8).n == 0u);
+  QREQUIRE(f.ctl(t, TraceOp::SetMask, kMarkClass) == Status::Ok);
+  f.mark(9);
+  QEXPECT(f.read(t, 8).n == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// A full ring: drop-newest keeps the prefix, overwrite-oldest keeps the suffix
+// ---------------------------------------------------------------------------
+QTEST(full_ring_drop_newest_and_overwrite_oldest) {
+  Fx f;
+  const u64 ring = 64;  // HostKernelCapacities::trace_ring_records
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+  for (u64 i = 0; i < ring + 6; ++i) f.mark(i);
+  auto a = f.read(t, 64);
+  QREQUIRE(a.status == Status::Ok && a.n == 64u);
+  QEXPECT(a.dropped == 6u);
+  QEXPECT(a.recs[0].a0 == 0u && a.recs[63].a0 == 63u);  // the lossless prefix
+  QEXPECT(a.recs[63].seq == 63u && a.next_seq == ring + 6);
+  // The dropped count was reset by the read.
+  QEXPECT(f.read(t, 64).dropped == 0u);
+
+  QREQUIRE(f.ctl(t, TraceOp::SetMode, 1u) == Status::Ok);
+  for (u64 i = 0; i < ring + 6; ++i) f.mark(1000 + i);
+  auto b = f.read(t, 64);
+  QREQUIRE(b.status == Status::Ok && b.n == 64u);
+  QEXPECT(b.dropped == 6u);
+  QEXPECT(b.recs[0].a0 == 1006u && b.recs[63].a0 == 1000u + ring + 5);  // the flight recorder
+  QEXPECT(b.recs[0].seq + 63u == b.recs[63].seq);
+  // A read of fewer records leaves the rest.
+  f.mark(1);
+  f.mark(2);
+  f.mark(3);
+  QEXPECT(f.read(t, 2).n == 2u);
+  QEXPECT(f.read(t, 8).n == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Authority, capacity and lifetime
+// ---------------------------------------------------------------------------
+QTEST(open_authority_busy_and_last_handle_frees_the_slot) {
+  Fx f;
+  const u64 child = f.make_child();
+  QREQUIRE(child != 0u);
+  // A SUBTREE session needs Debug on the domain handle.
+  QEXPECT(f.open(child, 0u, kAllClasses) != 0u);
+  // GLOBAL needs Debug on the root domain object: a child handle is refused, the root's is not.
+  QEXPECT(f.st(syscall::kTraceOpen, {child, 1u, kAllClasses, 0, 0, 0}) == Status::NoRights);
+  const u64 g = f.open(f.self, 1u, kAllClasses);
+  QEXPECT(g != 0u);
+  // Bad scope, mask bits outside the ten classes, and a non-domain handle fail.
+  QEXPECT(f.st(syscall::kTraceOpen, {f.self, 2u, 1u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceOpen, {f.self, 0u, 0x400u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceOpen, {f.h.root_region.raw(), 0u, 1u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceOpen, {f.self, 0u, 1u, 1u, 0, 0}) != Status::Ok);  // a3 must be zero
+
+  // Every slot in use is BUSY (four slots: the child's, the global one, two more).
+  const u64 s3 = f.open(f.self, 0u, 1u);
+  const u64 s4 = f.open(f.self, 0u, 1u);
+  QEXPECT(s3 != 0u && s4 != 0u);
+  QEXPECT(f.st(syscall::kTraceOpen, {f.self, 0u, 1u, 0, 0, 0}) == Status::Busy);
+
+  // Closing the only handle frees the slot.
+  CloseItem item{};
+  item.h = s4;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+  QREQUIRE(f.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  QEXPECT(f.read(s4, 1).status != Status::Ok);  // the handle is gone
+  const u64 s5 = f.open(f.self, 0u, 1u);
+  QEXPECT(s5 != 0u);  // the slot was reused
+}
+
+QTEST(session_survives_until_its_last_handle_closes) {
+  Fx f;
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+  // Copy the handle (CAP_COPY item: mask in bits, source handle at 0x08).
+  Array<u8, CopyItem::kSize> ci{};
+  Span<u8> sp(ci);
+  write_u16_le(sp, 0x04, TraceRights::all().bits);
+  write_u64_le(sp, 0x08, t);
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), sp).has_value());
+  QREQUIRE(f.sys(syscall::kCapCopy, {f.self, kScratchVa, 1u, 0, 0, 0})->comp.r0 == 1u);
+  Array<u8, CopyItem::kSize> back{};
+  QREQUIRE(f.hw.read_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(back)).has_value());
+  const u64 copy = read_u64_le(Span<u8>(back), 0x10);
+  QREQUIRE(copy != 0u);
+  CloseItem item{};
+  item.h = t;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+  QREQUIRE(f.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  f.mark(42);
+  auto r = f.read(copy, 4);  // still recording, through the copy
+  QEXPECT(r.status == Status::Ok && r.n == 1u && r.recs[0].a0 == 42u);
+  item.h = copy;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), item.to_bytes()).has_value());
+  QREQUIRE(f.sys(syscall::kCapClose, {kScratchVa, 1u, 0, 0, 0, 0})->comp.r0 == 1u);
+  // Gone: nothing is observing, and a fresh session sees only new events.
+  const u64 t2 = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t2 != 0u && f.ctl(t2, TraceOp::Start) == Status::Ok);
+  QEXPECT(f.read(t2, 4).n == 0u);
+}
+
+// ---------------------------------------------------------------------------
+// Rights
+// ---------------------------------------------------------------------------
+QTEST(trace_rights_gate_ctl_and_read) {
+  Fx f;
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  auto attenuate = [&](u16 mask) -> u64 {
+    Array<u8, CopyItem::kSize> ci{};
+    Span<u8> sp(ci);
+    write_u16_le(sp, 0x04, mask);
+    write_u64_le(sp, 0x08, t);
+    (void)f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), sp);
+    auto r = f.sys(syscall::kCapCopy, {f.self, kScratchVa, 1u, 0, 0, 0});
+    if (!r.has_value() || r->comp.r0 != 1u) return 0;
+    Array<u8, CopyItem::kSize> back{};
+    (void)f.hw.read_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), Span<u8>(back));
+    return read_u64_le(Span<u8>(back), 0x10);
+  };
+  const u64 read_only = attenuate(TraceRights(TraceRight::Read).bits | TraceRights(TraceRight::Copy).bits);
+  const u64 ctl_only = attenuate(TraceRights(TraceRight::Control).bits | TraceRights(TraceRight::Copy).bits);
+  QREQUIRE(read_only != 0u && ctl_only != 0u);
+  QEXPECT(f.ctl(read_only, TraceOp::Start) == Status::NoRights);
+  QEXPECT(f.read(ctl_only, 1).status == Status::NoRights);
+  QEXPECT(f.ctl(ctl_only, TraceOp::Start) == Status::Ok);
+  f.mark(1);
+  QEXPECT(f.read(read_only, 1).n == 1u);
+  // Rights outside the kind's four bits cannot be kept.
+  QEXPECT(f.read(f.h.root_region.raw(), 1).status != Status::Ok);
+}
+
+// ---------------------------------------------------------------------------
+// Decoder limits
+// ---------------------------------------------------------------------------
+QTEST(trace_calls_validate_their_arguments) {
+  Fx f;
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  // TRACE_READ: max_records 1..=64, an 8-byte-aligned buffer, a3.. zero.
+  QEXPECT(f.st(syscall::kTraceRead, {t, kScratchVa, 0u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceRead, {t, kScratchVa, 65u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceRead, {t, kScratchVa + 4u, 1u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceRead, {t, 0u, 1u, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceRead, {t, kScratchVa, 1u, 1u, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceRead, {t, kScratchVa, 1u, 0, 0, 0}) == Status::Ok);
+  // TRACE_CTL: op 0..=5; watermark 1..=ring; mode 0 or 1; mask within the ten classes.
+  QEXPECT(f.st(syscall::kTraceCtl, {t, 6u, 0, 0, 0, 0}) != Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::SetWatermark, 0) != Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::SetWatermark, 65) != Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::SetWatermark, 64) == Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::SetMode, 2) != Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::SetMask, 0x400) != Status::Ok);
+  QEXPECT(f.ctl(t, TraceOp::Start, 1) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceCtl, {t, 0u, 0u, 1u, 0, 0}) != Status::Ok);
+  QEXPECT(f.st(syscall::kTraceCtl, {f.self, 0u, 0u, 0, 0, 0}) == Status::KindMismatch);
+}
+
+// ---------------------------------------------------------------------------
+// Scope: SUBTREE sees its subtree only, GLOBAL sees everything
+// ---------------------------------------------------------------------------
+QTEST(subtree_scope_and_inheritance) {
+  Fx f;
+  const u64 child = f.make_child();
+  QREQUIRE(child != 0u);
+  const u64 sibling = f.make_child();
+  QREQUIRE(sibling != 0u);
+  const u64 on_child = f.open(child, 0u, kMarkClass);
+  const u64 on_sibling = f.open(sibling, 0u, kMarkClass);
+  const u64 on_root = f.open(f.self, 0u, kMarkClass);
+  const u64 global = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(on_child && on_sibling && on_root && global);
+  // The root's own marks reach the root-scoped and the global sessions only.
+  for (u64 t : {on_child, on_sibling, on_root, global}) QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+  f.mark(1);
+  QEXPECT(f.read(on_child, 8).n == 0u);
+  QEXPECT(f.read(on_sibling, 8).n == 0u);
+  QEXPECT(f.read(on_root, 8).n == 1u);
+  QEXPECT(f.read(global, 8).n == 1u);
+
+  // A domain created under a scoped domain is covered from birth; run a thread in the child.
+  const u64 oid = f.run_thread_in(child);
+  QREQUIRE(oid != 0u);
+  QREQUIRE(f.k.current_thread(CpuId::boot()) != Optional<GenId<ThreadTag>>{f.h.root_thread});
+  f.mark(7);  // issued by the child's thread
+  (void)f.sys(syscall::kThreadExit, {0u, 0, 0, 0, 0, 0});  // the child exits; root runs again
+  QREQUIRE(f.k.current_thread(CpuId::boot()) == f.h.root_thread);
+  auto c = f.read(on_child, 8);
+  QREQUIRE(c.n == 1u);
+  QEXPECT(c.recs[0].a0 == 7u && c.recs[0].subject == oid);
+  QEXPECT(f.read(on_sibling, 8).n == 0u);
+  QEXPECT(f.read(on_root, 8).n == 1u);  // the root-scoped session covers its child
+  QEXPECT(f.read(global, 8).n == 1u);
+}
+
+// ---------------------------------------------------------------------------
+// Redaction: a SUBTREE session sees no arguments from a domain that is not debuggable
+// ---------------------------------------------------------------------------
+QTEST(subtree_sessions_redact_arguments_of_non_debuggable_domains) {
+  Fx f;
+  DomainPolicyWire pol{};
+  pol.debug = static_cast<u8>(PolicyRule::Deny);
+  const u64 child = f.make_child(pol);
+  QREQUIRE(child != 0u);
+  const u64 sub = f.open(f.self, 0u, kMarkClass);
+  const u64 global = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(sub && global);
+  QREQUIRE(f.ctl(sub, TraceOp::Start) == Status::Ok && f.ctl(global, TraceOp::Start) == Status::Ok);
+  const u64 oid = f.run_thread_in(child);
+  QREQUIRE(oid != 0u);
+  f.mark(0xAAAA, 0xBBBB);
+  (void)f.sys(syscall::kThreadExit, {0u, 0, 0, 0, 0, 0});
+  auto s = f.read(sub, 8);
+  QREQUIRE(s.n == 1u);
+  QEXPECT(s.recs[0].subject == oid && s.recs[0].event == trace_event::kMarkMark);
+  QEXPECT(s.recs[0].a0 == 0u && s.recs[0].a1 == 0u && s.recs[0].a2 == 0u);  // redacted
+  QEXPECT(s.recs[0].seq == 0u && s.recs[0].ts != 0u);                        // the rest is kept
+  auto g = f.read(global, 8);
+  QREQUIRE(g.n == 1u);
+  QEXPECT(g.recs[0].a0 == 0xAAAAu && g.recs[0].a1 == 0xBBBBu);  // GLOBAL is never redacted
+}
+
+// ---------------------------------------------------------------------------
+// Wait sets: READABLE at the watermark, TRACE_OVERFLOW on the first drop
+// ---------------------------------------------------------------------------
+QTEST(waitset_gets_readable_at_the_watermark_and_overflow_on_first_drop) {
+  Fx f;
+  const u64 t = f.open(f.self, 1u, kMarkClass);
+  QREQUIRE(t != 0u);
+  QREQUIRE(f.ctl(t, TraceOp::SetWatermark, 3) == Status::Ok);
+  auto ws = f.sys(syscall::kWaitSetCreate);
+  QREQUIRE(ws.has_value() && ws->comp.status == Status::Ok);
+  WatchItem wi{};
+  wi.source = t;
+  wi.key = 0x7777;
+  wi.mask = wire_event::kReadable | wire_event::kTraceOverflow;
+  QREQUIRE(f.hw.write_user(f.root_dom, UserPtr::from_raw(kScratchVa).value(), wi.to_bytes()).has_value());
+  auto w = f.sys(syscall::kWaitSetWatch, {ws->comp.r0, kScratchVa, 1u, 0, 0, 0});
+  QREQUIRE(w.has_value() && w->comp.status == Status::Ok && w->comp.r0 == 1u);
+  QREQUIRE(f.ctl(t, TraceOp::Start) == Status::Ok);
+
+  auto poll = [&]() { return f.sys(syscall::kWaitSetWait, {ws->comp.r0, kMsgVa2, 4u, 0u, 0, 0}); };
+  auto event_bits = [&]() -> u64 {
+    Array<u8, EventRecord::kSize> raw{};
+    (void)f.hw.read_user(f.root_dom, UserPtr::from_raw(kMsgVa2).value(), raw);
+    const auto e = EventRecord::from_bytes(raw);
+    return e.source_kind == static_cast<u16>(Kind::Trace) && e.key == 0x7777 ? e.bits : ~u64{0};
+  };
+  f.mark(1);
+  f.mark(2);
+  auto none = poll();
+  QEXPECT(none.has_value() && none->comp.status != Status::Ok);  // below the watermark: nothing yet
+  f.mark(3);
+  auto rd = poll();
+  QREQUIRE(rd.has_value() && rd->comp.status == Status::Ok && rd->comp.r0 == 1u);
+  QEXPECT(event_bits() == wire_event::kReadable);
+  // No second READABLE until the buffer drains below the watermark.
+  f.mark(4);
+  auto again = poll();
+  QEXPECT(again.has_value() && again->comp.status != Status::Ok);
+  QEXPECT(f.read(t, 64).n == 4u);
+  f.mark(5);
+  f.mark(6);
+  f.mark(7);
+  auto rd2 = poll();
+  QEXPECT(rd2.has_value() && rd2->comp.status == Status::Ok && event_bits() == wire_event::kReadable);
+  (void)f.read(t, 64);
+  // Fill the ring: the first drop raises TRACE_OVERFLOW, once.
+  for (u64 i = 0; i < 64 + 3; ++i) f.mark(i);
+  auto ov = poll();
+  QREQUIRE(ov.has_value() && ov->comp.status == Status::Ok);
+  const u64 bits = event_bits();
+  QEXPECT((bits & wire_event::kTraceOverflow) != 0u);
+  auto ov2 = poll();
+  QEXPECT(ov2.has_value() && ov2->comp.status != Status::Ok);
+  // The session's death is not announced by a dead source: it outlives what it observes.
+  (void)f.read(t, 64);
+}
+
+// ---------------------------------------------------------------------------
+// QUARK_TRACE_SESSIONS=0: tracing is compiled out
+// ---------------------------------------------------------------------------
+QTEST(a_build_without_trace_sessions_reports_unsupported) {
+  HostKernelCapacities caps{};
+  caps.traces = 0;
+  caps.trace_ring_records = 0;
+  HostKernelBacking backing{caps};
+  SimHw hw{Granule::K4};
+  BootConfig cfg{};
+  auto booted = sim_boot(hw, cfg, backing.make_arenas(cfg.granule));
+  QREQUIRE(booted.has_value());
+  Kernel k = move(booted->kernel);
+  Exit ex = sim_entry(k, hw, CpuId::boot(),
+                      EntrySyscall{syscall::kTraceOpen, {HandleId::self_handle().raw(), 1u, 1u, 0, 0, 0}});
+  (void)ex;
+  auto comp = k.last_completion(*k.current_thread(CpuId::boot()));
+  QREQUIRE(comp.has_value());
+  QEXPECT(comp->status == Status::Unsupported);
+  QEXPECT(k.check_invariants().has_value());
+}
+
+QTEST_MAIN("trace")
